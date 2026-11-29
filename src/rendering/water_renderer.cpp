@@ -1143,18 +1143,26 @@ void WaterRenderer::loadFromTerrain(const pipeline::ADTTerrain& terrain, bool ap
     }
 }
 
-void WaterRenderer::removeTile(int tileX, int tileY) {
-    int removed = 0;
-    auto it = surfaces.begin();
-    while (it != surfaces.end()) {
-        if (it->tileX == tileX && it->tileY == tileY) {
-            destroyWaterMesh(*it);
-            it = surfaces.erase(it);
-            removed++;
-        } else {
-            ++it;
+// In one pass, keeping the order, as TerrainRenderer::removeTile does.
+template <typename Pred>
+size_t WaterRenderer::removeSurfacesIf(Pred matches) {
+    size_t kept = 0;
+    for (size_t i = 0; i < surfaces.size(); ++i) {
+        if (matches(surfaces[i])) {
+            destroyWaterMesh(surfaces[i]);
+            continue;
         }
+        if (kept != i) surfaces[kept] = std::move(surfaces[i]);
+        ++kept;
     }
+    const size_t removed = surfaces.size() - kept;
+    surfaces.erase(surfaces.begin() + static_cast<std::ptrdiff_t>(kept), surfaces.end());
+    return removed;
+}
+
+void WaterRenderer::removeTile(int tileX, int tileY) {
+    const size_t removed = removeSurfacesIf(
+        [&](const WaterSurface& s) { return s.tileX == tileX && s.tileY == tileY; });
     if (removed > 0) {
         LOG_DEBUG("Water: Removed ", removed, " surfaces for tile [", tileX, ",", tileY, "], remaining: ", surfaces.size());
     }
@@ -1285,15 +1293,7 @@ void WaterRenderer::loadFromWMO([[maybe_unused]] const pipeline::WMOLiquid& liqu
 
 void WaterRenderer::removeWMO(uint32_t wmoId) {
     if (wmoId == 0) return;
-    auto it = surfaces.begin();
-    while (it != surfaces.end()) {
-        if (it->wmoId == wmoId) {
-            destroyWaterMesh(*it);
-            it = surfaces.erase(it);
-        } else {
-            ++it;
-        }
-    }
+    removeSurfacesIf([&](const WaterSurface& s) { return s.wmoId == wmoId; });
 }
 
 void WaterRenderer::clear() {

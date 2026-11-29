@@ -247,6 +247,9 @@ private:
     struct ShoreField;
     void createWaterMesh(WaterSurface& surface, const ShoreField* shore = nullptr);
     void destroyWaterMesh(WaterSurface& surface);
+    /// Destroys and drops the surfaces that match; how many.
+    template <typename Pred>
+    size_t removeSurfacesIf(Pred matches);
 
     glm::vec4 getLiquidColor(uint16_t liquidType) const;
     float getLiquidAlpha(uint16_t liquidType) const;

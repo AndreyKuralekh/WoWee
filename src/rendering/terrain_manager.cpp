@@ -13,6 +13,7 @@
 #include "rendering/wmo_renderer.hpp"
 #include "rendering/camera.hpp"
 #include "audio/ambient_sound_manager.hpp"
+#include "core/thread_pool.hpp"
 #include "core/coordinates.hpp"
 #include "pipeline/wowee_terrain_loader.hpp"
 #include "pipeline/wowee_model.hpp"
@@ -1694,7 +1695,13 @@ void TerrainManager::unloadTile(int x, int y) {
         waterRenderer->removeTile(x, y);
     }
 
+    // The tile's own data - the parsed ADT and its mesh, hundreds of vectors and
+    // no GPU objects - is freed on a worker: up to 48 ms for a heavy tile.
+    // Shared, for a task has to be copyable; reset inside, so it ends there
+    // whoever lets go of the task last.
+    std::shared_ptr<TerrainTile> doomed = std::move(it->second);
     loadedTiles.erase(it);
+    core::ThreadPool::ioWorkers().submit([tile = std::move(doomed)]() mutable { tile.reset(); });
 }
 
 void TerrainManager::stopWorkers() {
