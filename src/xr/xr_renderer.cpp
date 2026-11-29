@@ -407,14 +407,29 @@ void Renderer::vrBeginViews() {
             const glm::vec2 ahead(std::cos(yaw), std::sin(yaw));
             const bool inSaddle = mounted && head.z >= followed->z + seat;
             const glm::vec3 riderHead = head - *followed;
+            // The neck is where the mount has it, which a turn of the view on a
+            // standing one does not move; that turn takes the eyes round it.
+            const float mountYaw = glm::radians(characterYaw);
+            const glm::vec2 mountAhead(std::cos(mountYaw), std::sin(mountYaw));
             if (!rearing) {
                 float forward = 0.0f;
                 if (inSaddle) {
-                    forward = std::clamp(glm::dot(glm::vec2(riderHead), ahead) + 0.09f * standing, -0.3f, 0.3f);
+                    forward = std::clamp(glm::dot(glm::vec2(riderHead), mountAhead), -0.3f, 0.3f);
                     vrRiderRest_ = riderHead;
                 }
                 vrRiderForward_ += (forward - vrRiderForward_) * ease;
+                vrRiderEyes_ += ((mounted ? 0.09f * standing : 0.0f) - vrRiderEyes_) * ease;
+                constexpr float kTurnSeconds = 0.1f;
+                vrRiderNeck_ += (mountAhead * vrRiderForward_ - vrRiderNeck_) * (1.0f - std::exp(-dt / kTurnSeconds));
             }
+            const glm::vec2 seated = vrRiderNeck_ + ahead * vrRiderEyes_;
+            // The rider goes with the head as far as vrSettleBody moves it;
+            // further back or aside, it would be seen without a head.
+            constexpr float kLeftBehind = 0.30f;
+            constexpr float kWithAgain = 0.26f;
+            const float away = glm::length(vrHeadOffset_);
+            const bool leaningOver = glm::dot(vrHeadOffset_, mountAhead) > 0.7f * away;
+            vrRiderLeftBehind_ = mounted && !leaningOver && away > (vrRiderLeftBehind_ ? kWithAgain : kLeftBehind);
             // Rearing up - a jump pressed standing still - the rider is thrown
             // a yard back and up while the character stays where it is, and the
             // mount's neck comes to where the eyes were. They go with the head,
@@ -436,7 +451,7 @@ void Renderer::vrBeginViews() {
                 const glm::vec3 along = mountHead - mountNeck;
                 const float alongSq = std::max(glm::dot(along, along), 1e-4f);
                 for (int i = 0; i < 4; ++i) {
-                    const glm::vec3 eyes = glm::vec3(followed->x, followed->y, eyeZ) + glm::vec3(ahead * vrRiderForward_, 0.0f) + shift;
+                    const glm::vec3 eyes = glm::vec3(followed->x, followed->y, eyeZ) + glm::vec3(seated, 0.0f) + shift;
                     const float t = std::clamp(glm::dot(eyes - mountNeck, along) / alongSq, 0.0f, 1.0f);
                     const float clear = glm::length(eyes - (mountNeck + along * t));
                     if (clear >= kClearOfNeck) break;
@@ -445,7 +460,7 @@ void Renderer::vrBeginViews() {
             }
             vrRearShift_ += (shift - vrRearShift_) * (1.0f - std::exp(-dt / (rearing ? kRearSeconds : kReturnSeconds)));
             if (!rearing && glm::dot(vrRearShift_, vrRearShift_) < 1e-6f) vrRearShift_ = glm::vec3(0.0f);
-            eyeShift = ahead * vrRiderForward_ + glm::vec2(vrRearShift_);
+            eyeShift = seated + glm::vec2(vrRearShift_);
             eyeZ += vrRearShift_.z;
         }
         if (xr::system().firstPerson()) {
@@ -456,7 +471,8 @@ void Renderer::vrBeginViews() {
             // Behind the rider's head for as long as the mount rears, and the
             // body would be seen from there, without one.
             constexpr float kBehindHeadSq = 0.1f * 0.1f;
-            const bool behindHead = glm::dot(glm::vec2(vrRearShift_), glm::vec2(vrRearShift_)) > kBehindHeadSq;
+            const bool behindHead = vrRiderLeftBehind_ ||
+                                    glm::dot(glm::vec2(vrRearShift_), glm::vec2(vrRearShift_)) > kBehindHeadSq;
             if (xr::system().showBody() && characterRenderer && characterInstanceId && !behindHead) {
                 cameraController->setPlayerShown(true);
                 characterRenderer->setInstanceHeadless(characterInstanceId, true);
@@ -489,8 +505,8 @@ void Renderer::vrBeginViews() {
 
     const xr::EyeView& center = vrEyes_->views.center;
     camera->setExternalView(center.view, center.projection, center.position);
+    if (vrInCharacterEyes_) vrHeadOffset_ = glm::vec2(center.position - reference);
     if (vrBodyShown_) {
-        vrHeadOffset_ = glm::vec2(center.position - reference);
         const glm::vec3 looks = -glm::vec3(glm::inverse(center.view)[2]);
         const float flat = std::sqrt(looks.x * looks.x + looks.y * looks.y);
         if (flat > 1e-3f) vrHeadForward_ = glm::vec2(looks.x, looks.y) / flat;
@@ -627,6 +643,8 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
     if (!characterRenderer || !characterInstanceId) return;
     // Set here, as the frame is updated, and kept while it is drawn.
     characterRenderer->setInstanceArmsOnly(characterInstanceId, vrBodyShown_ && xr::system().bodyArmsOnly());
+    // Stood on the character for this frame, whoever moves it from there.
+    vrBodyOffset_ = glm::vec2(0.0f);
     if (!vrBodyShown_ || !cameraController) return;
     if (animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) return;
     // Strafing, the legs go the way it walks and the chest is turned back by
@@ -635,7 +653,6 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
                                            glm::vec3(0.0f, 0.0f, glm::radians(cameraController->getYaw() - torsoYawDeg)));
     // The instance was stood on the character for this frame just before.
     glm::vec2 by(0.0f);
-    vrBodyOffset_ = glm::vec2(0.0f);
     if (!vrBodyShift(by)) return;
     vrBodyOffset_ = vrBodyOffsetWithin(by);
     characterRenderer->setInstancePosition(characterInstanceId, characterPosition + glm::vec3(vrBodyOffset_, 0.0f));
@@ -679,7 +696,18 @@ glm::vec2 Renderer::vrBodyOffsetWithin(glm::vec2 offset) {
 // against a view that never is. Placed again once both are this frame's.
 void Renderer::vrSettleBody() {
     if (!characterRenderer || !characterInstanceId || !cameraController) return;
-    if (animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) return;
+    if (animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) {
+        // The saddle has placed the rider since the last frame. It goes with
+        // the head from there, not so far as to leave the saddle: a head held
+        // further back than it was recentred saw the shoulders come and go
+        // before it at every stride.
+        constexpr float kFurthest = 0.25f;
+        const float away = glm::length(vrHeadOffset_);
+        const glm::vec2 with = away > kFurthest ? vrHeadOffset_ * (kFurthest / away) : vrHeadOffset_;
+        characterRenderer->nudgeInstance(characterInstanceId, glm::vec3(with - vrBodyOffset_, 0.0f));
+        vrBodyOffset_ = with;
+        return;
+    }
     glm::vec2 by(0.0f);
     if (!vrBodyShift(by)) return;
     const glm::vec2 offset = vrBodyOffsetWithin(vrBodyOffset_ + by);

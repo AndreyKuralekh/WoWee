@@ -1082,6 +1082,12 @@ void AnimationController::updateMountedAnimation(float deltaTime) {
     // For taxi flights, use external mountRoll_ set by setMountPitchRoll
     // For ground mounts, use MountFSM's computed lean roll
     float finalRoll = taxiFlight_ ? mountRoll_ : mountOut.mountRoll;
+#ifdef WOWEE_VR
+    // The lean into a turn tips the mount over its feet, the rider two yards up
+    // half a yard off the eyes: from those, the rider swung into view at every
+    // turn. 3.3.5 mounts do not lean on the ground anyway.
+    if (!taxiFlight_ && renderer_->vrInCharacterEyes()) finalRoll = 0.0f;
+#endif
     applyMountPositioning(mountOut.mountBob, finalRoll, characterYaw);
 }
 

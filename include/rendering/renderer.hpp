@@ -572,7 +572,10 @@ private:
     float vrSeatedEyeDrop_ = 0.0f;  // how far a seated character's eyes are under its standing ones
     glm::vec3 vrRiderRest_{0.0f};   // the rider's head from the character, as it sits
     glm::vec3 vrRearShift_{0.0f};   // how far a rearing mount has the eyes from there
-    float vrRiderForward_ = 0.0f;   // the eyes ahead of the character on a mount, in front of the neck
+    float vrRiderForward_ = 0.0f;   // the rider's neck ahead of the character, the way the mount faces
+    glm::vec2 vrRiderNeck_{0.0f};   // and where that is from the character
+    float vrRiderEyes_ = 0.0f;      // the eyes ahead of it, the way the view faces
+    bool vrRiderLeftBehind_ = false;  // the head is further from the rider than it is moved
     float vrSeatHeight_ = 0.0f;     // the mount's seat as of the last frame
     std::chrono::steady_clock::time_point vrMountedAt_{};
     std::chrono::steady_clock::time_point vrEyeDropAt_{};
