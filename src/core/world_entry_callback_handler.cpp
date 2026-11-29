@@ -223,6 +223,7 @@ void WorldEntryCallbackHandler::setupCallbacks() {
             if (renderer_.getCameraController()) {
                 auto* ft = renderer_.getCameraController()->getFollowTargetMutable();
                 if (ft) *ft = renderPos;
+                renderer_.getCameraController()->noteServerPlacement(renderPos.z);
             }
             worldEntryMovementGraceTimer_ = 2.0f;
             taxiLandingClampTimer_ = 0.0f;

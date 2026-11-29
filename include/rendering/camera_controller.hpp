@@ -176,6 +176,24 @@ public:
     void applyServerStandState(uint8_t standState) {
         sitting = (standState >= 1 && standState <= 6) || standState == 8;
         seatedInChair_ = standState == 2 || (standState >= 4 && standState <= 6);
+        // Seated where the server put the character. A click on a chair is a
+        // teleport to the chair's own point, on the floor, and the sit comes a
+        // few frames later: in between the floor pass took the chair - a solid
+        // model now - for the ground, put the feet on its seat, and seated
+        // grounding only ever raises. Back to the server's height, if it was
+        // just given and the floor pass has since lifted the character.
+        if (sitting && followTarget && serverPlacedAge_ < 1.0f &&
+            followTarget->z > serverPlacedZ_ + 0.02f) {
+            followTarget->z = serverPlacedZ_;
+            lastGroundZ = serverPlacedZ_;
+            verticalVelocity = 0.0f;
+        }
+    }
+    /// The server has just placed the character at this height (a teleport):
+    /// applyServerStandState holds a seat to it.
+    void noteServerPlacement(float z) {
+        serverPlacedZ_ = z;
+        serverPlacedAge_ = 0.0f;
     }
     [[nodiscard]] bool isSeatedInChair() const { return seatedInChair_; }
 
@@ -727,6 +745,8 @@ private:
     /// barber's chair. Held apart from `sitting` because only this one means
     /// the character's height is the server's to decide.
     bool seatedInChair_ = false;
+    float serverPlacedZ_ = 0.0f;
+    float serverPlacedAge_ = 1e9f;  // seconds since noteServerPlacement
     bool barberView_ = false;
     float savedBarberYaw_ = 0.0f;
     float savedBarberPitch_ = 0.0f;

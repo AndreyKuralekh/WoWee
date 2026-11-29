@@ -2720,6 +2720,7 @@ void CameraController::updateFreeFlyCamera(float /*deltaTime*/, FrameInput& f) {
 }
 
 void CameraController::update(float deltaTime) {
+    serverPlacedAge_ += deltaTime;
     if (!enabled || !camera) {
         return;
     }
