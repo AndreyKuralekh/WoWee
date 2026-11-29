@@ -810,7 +810,10 @@ void GameHandler::registerCoreOpcodes() {
                             " spell=", getCurrentCastSpellId());
                 return;
             }
-            if (movementHandler_) movementHandler_->clearDismountPending();
+            // The wait is over once the field agrees, not at this packet: it
+            // comes a frame or two ahead of it, and the reconcile believed the
+            // old value in between and put the rider back on.
+            if (movementHandler_ && serverMountDisplay == 0) movementHandler_->clearDismountPending();
         }
         currentMountDisplayId_ = 0;
         if (mountCallback_) mountCallback_(0);

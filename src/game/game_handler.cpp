@@ -449,7 +449,11 @@ if (!(movementHandler_ && movementHandler_->isOnTaxiFlight()) && !taxiMountActiv
     auto playerUnit = std::dynamic_pointer_cast<Unit>(playerEntity);
     if (playerUnit) {
         uint32_t serverMountDisplayId = playerUnit->getMountDisplayId();
-        if (serverMountDisplayId != currentMountDisplayId_) {
+        // A dismount just asked for: the field keeps its old value for a few
+        // frames, and believed here it put the rider back on (MovementHandler::
+        // dismount). Past the grace, a dismount the server refused is put right.
+        const bool staleMount = serverMountDisplayId != 0 && movementHandler_ && movementHandler_->isDismountPending();
+        if (serverMountDisplayId != currentMountDisplayId_ && !staleMount) {
             LOG_INFO("Mount reconcile: server=", serverMountDisplayId,
                      " local=", currentMountDisplayId_);
             currentMountDisplayId_ = serverMountDisplayId;
