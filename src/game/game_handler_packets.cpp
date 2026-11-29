@@ -1088,9 +1088,13 @@ void GameHandler::registerCoreOpcodes() {
     // SMSG_CHAT_SERVER_MESSAGE - moved to ChatHandler::registerOpcodes
     // SMSG_AREA_TRIGGER_MESSAGE - moved to ChatHandler::registerOpcodes
     dispatchTable_[Opcode::SMSG_TRIGGER_CINEMATIC] = [this](network::Packet& packet) {
+        // No cinematic is played here, so it is over at once. Answering that
+        // its camera had started, and never that it had ended, left a new
+        // character in an empty world: AzerothCore shows what is round the
+        // camera's path instead of round the player until the end is reported.
         packet.skipAll();
-        network::Packet ack(wireOpcode(Opcode::CMSG_NEXT_CINEMATIC_CAMERA));
-        socket->send(ack);
+        network::Packet done(wireOpcode(Opcode::CMSG_COMPLETE_CINEMATIC));
+        socket->send(done);
     };
 
     // ---- Batch 5: Teleport, taxi, BG, LFG, arena, movement relay, mail, bank, auction, quests ----
