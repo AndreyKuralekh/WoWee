@@ -37,7 +37,7 @@ public:
         uint32_t flyRight = 0;
         uint32_t flyUp = 0;
         uint32_t flyDown = 0;
-        std::vector<uint32_t> fidgets;
+        std::vector<uint32_t> fidgets;  // variations of Stand, by variation index
     };
 
     enum class MountState : uint8_t {
@@ -73,6 +73,7 @@ public:
         uint32_t mountAnimId = 0;
         bool mountAnimLoop = true;
         bool mountAnimChanged = false;  // true = should call playAnimation
+        uint32_t mountAnimVariation = 0;  // of that animation, with mountAnimChanged
 
         // No rider animation here. The caller resolves what the rider does from
         // its own capability set - a flight variant of the seated pose where the

@@ -2076,6 +2076,18 @@ uint32_t CharacterRenderer::createInstance(uint32_t modelId, const glm::vec3& po
     return id;
 }
 
+void CharacterRenderer::setAnimationVariation(uint32_t instanceId, uint32_t variation) {
+    auto it = instances.find(instanceId);
+    if (it == instances.end()) return;
+    const auto& sequences = models[it->second.modelId].data.sequences;
+    for (size_t i = 0; i < sequences.size(); i++) {
+        if (sequences[i].id == it->second.currentAnimationId && sequences[i].variationIndex == variation) {
+            it->second.currentSequenceIndex = static_cast<int>(i);
+            return;
+        }
+    }
+}
+
 void CharacterRenderer::playAnimation(uint32_t instanceId, uint32_t animationId, bool loop,
                                       uint32_t oneShotReturnAnim) {
     auto it = instances.find(instanceId);

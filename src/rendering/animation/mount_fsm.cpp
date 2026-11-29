@@ -299,7 +299,7 @@ MountFSM::Output MountFSM::evaluate(const Input& in) {
     // ── Check if active fidget completed ────────────────────────────────
     if (!in.moving && activeFidget_ != 0) {
         if (in.haveMountState) {
-            if (in.curMountAnim != activeFidget_ ||
+            if (in.curMountAnim != anims_.stand ||
                 in.curMountTime >= in.curMountDuration * 0.95f) {
                 activeFidget_ = 0;
             }
@@ -307,16 +307,17 @@ MountFSM::Output MountFSM::evaluate(const Input& in) {
     }
 
     // ── Idle fidgets ────────────────────────────────────────────────────
-    if (!in.moving && action_ == MountAction::None && activeFidget_ == 0 && !anims_.fidgets.empty()) {
+    if (!in.moving && !in.flying && !in.swimming && action_ == MountAction::None && activeFidget_ == 0 &&
+        !anims_.fidgets.empty()) {
         fidgetTimer_ += dt;
         if (fidgetTimer_ >= nextFidgetTime_) {
             std::uniform_int_distribution<size_t> dist(0, anims_.fidgets.size() - 1);
-            uint32_t fidgetAnim = anims_.fidgets[dist(rng_)];
-            activeFidget_ = fidgetAnim;
+            activeFidget_ = anims_.fidgets[dist(rng_)];
             fidgetTimer_ = 0.0f;
             nextFidgetTime_ = std::uniform_real_distribution<float>(20.0f, 45.0f)(rng_);
 
-            out.mountAnimId = fidgetAnim;
+            out.mountAnimId = anims_.stand;
+            out.mountAnimVariation = activeFidget_;
             out.mountAnimLoop = false;
             out.mountAnimChanged = true;
             return out;
@@ -337,7 +338,7 @@ MountFSM::Output MountFSM::evaluate(const Input& in) {
     }
 
     // ── Set output ──────────────────────────────────────────────────────
-    out.mountAnimId = activeFidget_ != 0 ? activeFidget_ : mountAnimId;
+    out.mountAnimId = activeFidget_ != 0 ? anims_.stand : mountAnimId;
     out.mountAnimLoop = (activeFidget_ == 0);
     // Only trigger playAnimation if animation actually changed and no action/fidget active
     if (action_ == MountAction::None && activeFidget_ == 0 &&

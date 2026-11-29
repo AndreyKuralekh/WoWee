@@ -785,54 +785,12 @@ void AnimationController::setMounted(uint32_t mountInstId, uint32_t mountDisplay
     mountAnims.flyLeft      = findFirst({anim::RUN_LEFT});
     mountAnims.flyRight     = findFirst({anim::RUN_RIGHT});
 
-    // Discover idle fidget animations using proper WoW M2 metadata
-    core::Logger::getInstance().debug("Scanning for fidget animations in ", sequences.size(), " sequences");
-
-    core::Logger::getInstance().debug("=== ALL potential fidgets (no metadata filter) ===");
+    // What a mount does now and then standing idle: the other variations of its
+    // Stand. Picking any short one-shot that does not move took Death, Wound
+    // and MountSpecial along - a horse left alone fell dead under its rider.
     for (const auto& seq : sequences) {
-        bool isLoop = (seq.flags & 0x01) == 0;
-        bool isStationary = std::abs(seq.movingSpeed) < 0.05f;
-        bool reasonableDuration = seq.duration >= 400 && seq.duration <= 2500;
-
-        if (!isLoop && reasonableDuration && isStationary) {
-            core::Logger::getInstance().debug("  ALL: id=", seq.id,
-                " dur=", seq.duration, "ms",
-                " freq=", seq.frequency,
-                " replay=", seq.replayMin, "-", seq.replayMax,
-                " flags=0x", std::hex, seq.flags, std::dec,
-                " next=", seq.nextAnimation);
-        }
-    }
-
-    for (const auto& seq : sequences) {
-        bool isLoop = (seq.flags & 0x01) == 0;
-        bool hasFrequency = seq.frequency > 0;
-        bool hasReplay = seq.replayMax > 0;
-        bool isStationary = std::abs(seq.movingSpeed) < 0.05f;
-        bool reasonableDuration = seq.duration >= 400 && seq.duration <= 2500;
-
-        if (!isLoop && reasonableDuration && isStationary && (hasFrequency || hasReplay)) {
-            core::Logger::getInstance().debug("  Candidate: id=", seq.id,
-                " dur=", seq.duration, "ms",
-                " freq=", seq.frequency,
-                " replay=", seq.replayMin, "-", seq.replayMax,
-                " next=", seq.nextAnimation,
-                " speed=", seq.movingSpeed);
-        }
-
-        bool isDeathOrWound = (seq.id >= 5 && seq.id <= 9);
-        bool isAttackOrCombat = (seq.id >= 11 && seq.id <= 21);
-        bool isSpecial = (seq.id == 2 || seq.id == 3);
-
-        if (!isLoop && (hasFrequency || hasReplay) && isStationary && reasonableDuration &&
-            !isDeathOrWound && !isAttackOrCombat && !isSpecial) {
-            bool chainsToStand = (seq.nextAnimation == static_cast<int16_t>(mountAnims.stand)) ||
-                                 (seq.aliasNext == mountAnims.stand) ||
-                                 (seq.nextAnimation == -1);
-
-            mountAnims.fidgets.push_back(seq.id);
-            core::Logger::getInstance().debug("  >> Selected fidget: id=", seq.id,
-                (chainsToStand ? " (chains to stand)" : ""));
+        if (seq.id == mountAnims.stand && seq.variationIndex > 0 && !(seq.flags & 0x40)) {
+            mountAnims.fidgets.push_back(seq.variationIndex);
         }
     }
 
@@ -1083,6 +1041,9 @@ void AnimationController::updateMountedAnimation(float deltaTime) {
     // Apply mount animation if changed
     if (mountOut.mountAnimChanged && mountInstanceId_ > 0 && characterRenderer) {
         characterRenderer->playAnimation(mountInstanceId_, mountOut.mountAnimId, mountOut.mountAnimLoop);
+        if (mountOut.mountAnimVariation > 0) {
+            characterRenderer->setAnimationVariation(mountInstanceId_, mountOut.mountAnimVariation);
+        }
     }
 
     // The rider sits in Mount, in the air as on the ground: 3.3.5 has no
