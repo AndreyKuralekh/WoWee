@@ -90,8 +90,10 @@ struct WMOFog {
 struct WMOPortal {
     uint16_t startVertex;
     uint16_t vertexCount;
-    uint16_t planeIndex;
-    uint16_t padding;
+    // Its plane as the file has it, n.x + distance = 0: a reference's side is
+    // a side of this, whichever way round the vertices go.
+    glm::vec3 normal{0.0f};
+    float distance = 0.0f;
 };
 
 // WMO Portal Plane

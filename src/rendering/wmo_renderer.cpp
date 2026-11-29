@@ -1018,8 +1018,14 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
         PortalData pd;
         pd.startVertex = portal.startVertex;
         pd.vertexCount = portal.vertexCount;
-        // Compute portal plane from vertices if we have them
-        if (portal.vertexCount >= 3 && portal.startVertex + portal.vertexCount <= model.portalVertices.size()) {
+        // The plane the file gives; from the vertices only where it gives none.
+        // Their order is no guide to its side: the door of the Reforged guard
+        // tower winds the other way, and was shut to a look out of it.
+        const float storedLen = glm::length(portal.normal);
+        if (storedLen > 0.5f && storedLen < 2.0f) {
+            pd.normal = portal.normal / storedLen;
+            pd.distance = -portal.distance / storedLen;
+        } else if (portal.vertexCount >= 3 && portal.startVertex + portal.vertexCount <= model.portalVertices.size()) {
             glm::vec3 v0 = model.portalVertices[portal.startVertex];
             glm::vec3 v1 = model.portalVertices[portal.startVertex + 1];
             glm::vec3 v2 = model.portalVertices[portal.startVertex + 2];
