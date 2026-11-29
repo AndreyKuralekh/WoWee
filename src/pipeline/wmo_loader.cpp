@@ -436,6 +436,8 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
     uint16_t transBatchCount = 0;
 
     uint32_t offset = 0;
+    bool haveTexCoords = false;
+    bool haveColors = false;
 
     // Parse chunks in group file
     while (offset + 8 < groupData.size()) {
@@ -572,7 +574,12 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                         core::Logger::getInstance().debug("    First normal: (", n.x, ", ", n.y, ", ", n.z, ")");
                     }
                 }
-                else if (subChunkId == MOTV) { // Texture coords
+                else if (subChunkId == MOTV && !haveTexCoords) { // Texture coords
+                    // The first set is the base texture's, the first MOCV the
+                    // light. The second ones are for the second layer, its own
+                    // coordinates and its blend: read over the first they left
+                    // the Reforged guard tower smooth and unlit.
+                    haveTexCoords = true;
                     // Update texture coords for existing vertices
                     uint32_t texCoordCount = subChunkSize / 8;
                     core::Logger::getInstance().debug("  MOTV: ", texCoordCount, " tex coords for ", group.vertices.size(), " vertices");
@@ -584,7 +591,8 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
                         core::Logger::getInstance().debug("    First UV: (", group.vertices[0].texCoord.x, ", ", group.vertices[0].texCoord.y, ")");
                     }
                 }
-                else if (subChunkId == MOCV) { // Vertex colors
+                else if (subChunkId == MOCV && !haveColors) { // Vertex colors
+                    haveColors = true;
                     // Update vertex colors
                     uint32_t colorCount = subChunkSize / 4;
                     core::Logger::getInstance().debug("  MOCV: ", colorCount, " vertex colors for ", group.vertices.size(), " vertices");
