@@ -1154,7 +1154,15 @@ void MovementHandler::handleForceMoveFlagChange(network::Packet& packet, const c
 
     if (!owner_.getSocket()) return;
     if (wireOpcode(ackOpcode) == 0xFFFF) return;
-    owner_.getSocket()->send(buildForceAck(ackOpcode, counter));
+    auto ack = buildForceAck(ackOpcode, counter);
+    // These four end with whether the flag is on; without it AzerothCore runs
+    // past the packet's end and throws the answer away.
+    if (isActiveExpansion("wotlk") &&
+        (ackOpcode == Opcode::CMSG_MOVE_SET_CAN_FLY_ACK || ackOpcode == Opcode::CMSG_MOVE_FEATHER_FALL_ACK ||
+         ackOpcode == Opcode::CMSG_MOVE_WATER_WALK_ACK || ackOpcode == Opcode::CMSG_MOVE_HOVER_ACK)) {
+        ack.writeUInt32(set ? 1 : 0);
+    }
+    owner_.getSocket()->send(ack);
 }
 
 void MovementHandler::handleMoveSetCollisionHeight(network::Packet& packet) {
