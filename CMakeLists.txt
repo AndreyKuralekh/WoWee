@@ -1284,10 +1284,12 @@ if(WOWEE_VR)
         src/xr/xr_windows.cpp
         src/xr/xr_platform.cpp
         src/xr/xr_renderer.cpp
+        src/xr/xr_server.cpp
         src/xr/xr_session.cpp
         src/xr/xr_system.cpp
         include/xr/xr_hands.hpp
         include/xr/xr_platform.hpp
+        include/xr/xr_server.hpp
         include/xr/xr_system.hpp
     )
     target_compile_definitions(wowee PRIVATE WOWEE_VR)

@@ -368,6 +368,10 @@ public:
     using AddonEventCallback = std::function<void(const std::string&, const std::vector<std::string>&)>;
     void setAddonEventCallback(AddonEventCallback cb) { addonEventCallback_ = std::move(cb); }
 
+    // Addon message callback: (senderGuid, prefix, payload), for the client itself rather than its Lua
+    using AddonMessageCallback = std::function<void(uint64_t, const std::string&, const std::string&)>;
+    void setAddonMessageCallback(AddonMessageCallback cb) { addonMessageCallback_ = std::move(cb); }
+
     /// Run a line of the interface's own Lua.
     ///
     /// The keys this client binds are its own, and the windows they open are
@@ -3816,6 +3820,7 @@ public:
     // ── UI & Event Callbacks ─────────────────────────────────────────
     auto& achievementEarnedCallbackRef() { return achievementEarnedCallback_; }
     auto& addonEventCallbackRef() { return addonEventCallback_; }
+    auto& addonMessageCallbackRef() { return addonMessageCallback_; }
     auto& appearanceChangedCallbackRef() { return appearanceChangedCallback_; }
     auto& playerModelRebuildCallbackRef() { return playerModelRebuildCallback_; }
     auto& autoFollowCallbackRef() { return autoFollowCallback_; }
@@ -4309,6 +4314,7 @@ private:
     // Chat (state lives in ChatHandler; callbacks remain here for cross-domain access)
     ChatBubbleCallback chatBubbleCallback_;
     AddonEventCallback addonEventCallback_;
+    AddonMessageCallback addonMessageCallback_;
     InterfaceCommand   interfaceCommand_;
     InterfaceQuery     interfaceQuery_;
     SpellIconPathResolver spellIconPathResolver_;

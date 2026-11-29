@@ -25,6 +25,7 @@
 #include <utility>
 #include "core/logger.hpp"
 #ifdef WOWEE_VR
+#include "xr/xr_server.hpp"
 #include "xr/xr_system.hpp"
 #endif
 #include "core/memory_monitor.hpp"
@@ -926,6 +927,12 @@ bool Application::initialize() {
             // What it did better, the channel's index, moved into the handler's
             // own firing.
             // Wire generic game events to addon dispatch
+#ifdef WOWEE_VR
+            // Only in the player's own name: another player can whisper anything.
+            gameHandler->setAddonMessageCallback([this](uint64_t sender, const std::string& prefix, const std::string& body) {
+                if (prefix == xr::kVrPrefix && sender == gameHandler->getPlayerGuid()) xr::server().onMessage(body);
+            });
+#endif
             gameHandler->setAddonEventCallback([this](const std::string& event, const std::vector<std::string>& args) {
                 if (addonManager_ && addonsLoaded_) {
                     addonManager_->fireEvent(event, args);
@@ -4000,6 +4007,11 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
             gameHandler->update(deltaTime);
         }
     });
+#ifdef WOWEE_VR
+    if (gameHandler) {
+        xr::server().update(*gameHandler, deltaTime, xr::system().sessionRunning() || xr::system().fakeHeadset());
+    }
+#endif
     runInGameStage("addonManager->update", [&] {
         if (addonManager_ && addonsLoaded_) {
             addonManager_->update(deltaTime);

@@ -421,6 +421,15 @@ void ChatHandler::handleMessageChat(network::Packet& packet) {
         return;
     }
 
+    // Before the echoes are left out: a server module answers in the player's own name.
+    if (data.language == ChatLanguage::ADDON && owner_.addonMessageCallbackRef()) {
+        std::string prefix;
+        std::string payload;
+        if (decodeAddonChatPayload(data, prefix, payload) && !prefix.empty()) {
+            owner_.addonMessageCallbackRef()(data.senderGuid, prefix, payload);
+        }
+    }
+
     // Skip server echo of our own messages (we already added a local echo)
     if (data.senderGuid == owner_.getPlayerGuid() && data.senderGuid != 0) {
         if (data.type == ChatType::WHISPER && !data.senderName.empty()) {
