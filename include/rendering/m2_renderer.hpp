@@ -187,6 +187,7 @@ struct M2ModelGPU {
         float intensity = 1.2f;
         bool atLight = false;       // placed at the M2Light, not the flames
         bool lamp = false;          // behind glass: breathes slowly, makes no fire sound
+        bool given = false;         // a lamp with no light of its own, lit by its line's numbers
         int16_t bone = -1;
         glm::vec3 position{0.0f};
     } fireLight;

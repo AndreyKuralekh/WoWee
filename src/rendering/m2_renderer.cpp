@@ -173,6 +173,7 @@ struct FireLightTable {
         std::string pattern;
         bool none = false;
         bool lamp = false;  // a flame behind glass, lit by the model's own M2Light
+        bool given = false;  // ...or, where it has none, by the numbers of the line
         float radius = 8.0f;
         glm::vec3 color{1.0f, 0.5f, 0.18f};
         float intensity = 1.2f;
@@ -210,6 +211,11 @@ const FireLightTable& fireLightTable() {
                 e.none = true;
             } else if (first == "lamp") {
                 e.lamp = true;
+                float radius = 0.0f;
+                if (ls >> radius >> e.color.r >> e.color.g >> e.color.b >> e.intensity) {
+                    e.given = true;
+                    e.radius = std::clamp(radius, 1.0f, 30.0f);
+                }
             } else {
                 e.radius = std::clamp(static_cast<float>(std::atof(first.c_str())), 1.0f, 30.0f);
                 if (!(ls >> e.color.r >> e.color.g >> e.color.b >> e.intensity)) continue;
@@ -242,6 +248,7 @@ M2ModelGPU::FireLight resolveFireLight(const M2ModelGPU& gpu, const pipeline::M2
     if (entry) {
         f.valid = true;
         f.lamp = entry->lamp;
+        f.given = entry->given;
         f.radius = entry->radius;
         f.color = entry->color;
         f.intensity = entry->intensity;
@@ -266,8 +273,9 @@ M2ModelGPU::FireLight resolveFireLight(const M2ModelGPU& gpu, const pipeline::M2
         f.position = light.position;
         break;
     }
-    // A lamp has no light but the model's own to give.
-    if (f.lamp && !f.atLight) f.valid = false;
+    // A lamp has no light but the model's own to give, or its line's.
+    if (f.atLight) f.given = false;
+    if (f.lamp && !f.atLight && !f.given) f.valid = false;
     return f;
 }
 
@@ -496,7 +504,11 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
 
         // A fire, in the headset: its own light from the flames, the nearest
         // few of them first in the list (see FireLightParams).
-        if (fireListWanted && model->fireLight.valid) {
+        // A lamp lit by its line's numbers shines there too, in rooms, but as
+        // the lamp it is: off the list, or a room's lanterns would push its
+        // hearth out. Outdoors it stays the lamp it was, its pool for the night.
+        if (fireListWanted && model->fireLight.valid &&
+            (!model->fireLight.given || (fireParams_.enabled && instance.roomAmbient.w > 0.5f))) {
             const auto& fl = model->fireLight;
             glm::vec3 worldPos(0.0f);
             if (fl.atLight) {
@@ -518,6 +530,16 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
             const glm::vec3 delta = worldPos - cameraPos;
             const float distSq = glm::dot(delta, delta);
             if (distSq > 300.0f * 300.0f) continue;
+            if (fl.given) {
+                candidates.push_back({.distSq = distSq,
+                    .posRadius = glm::vec4(worldPos, fl.radius * std::clamp(instance.scale, 0.5f, 2.0f)),
+                    .colorIntensity = glm::vec4(fl.color, fl.intensity),
+                    .flame = true, .slowFlicker = true, .phaseSeed = instance.position,
+                    .roomOnly = true,
+                    .bakedRoom = true,
+                    .keepsHalo = instance.lightStaysInRoom});
+                continue;
+            }
             // Fires laid together in one grate - the Goldshire inn has four
             // Cozy Fires in one hearth - are one light, or four pools stacked
             // into a blind white one.

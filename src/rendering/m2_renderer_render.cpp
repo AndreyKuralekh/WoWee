@@ -1935,7 +1935,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                                 // A fire with the headset's fire light on
                                 // breathes with that light instead.
                                 const float flicker =
-                                    (fireParams_.enabled && model.fireLight.valid)
+                                    (fireParams_.enabled && model.fireLight.valid && !model.fireLight.given)
                                         ? fireFlicker(inst.position, fireParams_.seconds, fireParams_.flicker)
                                         : lampFlicker(inst.position, lampFlickerClockSeconds(),
                                                       0.82f, 0.12f, 0.06f);
