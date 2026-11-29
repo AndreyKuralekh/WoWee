@@ -287,6 +287,7 @@ public:
     bool pendingVrBarsCombatOnly = false;
     int pendingVrBody = 0;                  // 0 the whole body, 1 arms only, 2 the stock hands - see xr::XrSystem::setBodyMode
     bool pendingVrCrouch = true;            // the character crouches when the player does - see xr::XrSystem::crouchLevel
+    bool pendingVrMountRear = true;         // the eyes go with a rearing mount - see xr::XrSystem::setMountRearFollows
     bool pendingVrHands = true;             // the player's hands drawn in the world
     float pendingVrHandTone = 0.5f;         // their skin, 0 pale to 1 dark
     bool pendingVrHandPanels = true;        // the action bar and the target frame on the wrist

@@ -1137,6 +1137,11 @@ constexpr SettingDesc kSchema[] = {
      "than where you recentred and it stoops, two feet and it\n"
      "kneels. Out of combat and standing still it kneels for everyone\n"
      "to see; fighting or walking, it stoops for you alone.", "", 1},
+    {"vrmountrear", "Follow rearing mount", SettingKind::Bool, 0, 0, 0, "VR comfort", "Motion",
+     "Jump while your mount stands still and it rears up, and you\n"
+     "lean back with the rider. Off, that jump does nothing in the\n"
+     "headset: left where they were, your eyes would be inside the\n"
+     "mount's neck. A jump on the move is not affected.", "", 1},
     {"vrhands", "Show hands", SettingKind::Bool, 0, 0, 0, "VR comfort", "Hands",
      "Your own hands in the world, where the controllers are. The\n"
      "fingers follow how you hold them: the trigger, the grip and\n"

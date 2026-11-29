@@ -194,6 +194,10 @@ public:
     void setMountPitchRoll(float pitch, float roll) { mountPitch_ = pitch; mountRoll_ = roll; }
     void clearMount();
     [[nodiscard]] bool isMounted() const { return mountInstanceId_ != 0; }
+    /// The mount is rearing up: a jump pressed standing still.
+    [[nodiscard]] bool isMountRearing() const {
+        return isMounted() && characterAnimator_.getMountFSM().getAction() == MountFSM::MountAction::RearUp;
+    }
     [[nodiscard]] uint32_t getMountInstanceId() const { return mountInstanceId_; }
 
     // ── Query helpers (used by Renderer) ───────────────────────────────────

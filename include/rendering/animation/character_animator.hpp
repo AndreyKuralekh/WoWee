@@ -66,6 +66,7 @@ public:
     void clearMountFSM();
     [[nodiscard]] bool isMountActive() const { return mount_.isActive(); }
     MountFSM& getMountFSM() { return mount_; }
+    const MountFSM& getMountFSM() const { return mount_; }
 
     // ── Sub-FSM access (for transition queries) ─────────────────────────
     LocomotionFSM& getLocomotion() { return locomotion_; }

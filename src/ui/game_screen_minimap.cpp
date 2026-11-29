@@ -1873,6 +1873,7 @@ void GameScreen::saveSettings() {
     out << "vr_bar_opacity=" << settingsPanel_.pendingVrBarOpacity << "\n";
     out << "vr_bars_combat_only=" << (settingsPanel_.pendingVrBarsCombatOnly ? 1 : 0) << "\n";
     out << "vr_body=" << settingsPanel_.pendingVrBody << "\n";
+    out << "vr_mount_rear=" << (settingsPanel_.pendingVrMountRear ? 1 : 0) << "\n";
     out << "vr_crouch=" << (settingsPanel_.pendingVrCrouch ? 1 : 0) << "\n";
     out << "vr_hands=" << (settingsPanel_.pendingVrHands ? 1 : 0) << "\n";
     out << "vr_hand_tone=" << settingsPanel_.pendingVrHandTone << "\n";
@@ -2202,6 +2203,7 @@ void GameScreen::loadSettings() {
             else if (key == "vr_bar_opacity") settingsPanel_.pendingVrBarOpacity = std::clamp(std::stof(val), 0.1f, 1.0f);
             else if (key == "vr_bars_combat_only") settingsPanel_.pendingVrBarsCombatOnly = (val == "1");
             else if (key == "vr_body") settingsPanel_.pendingVrBody = std::clamp(std::stoi(val), 0, 2);
+            else if (key == "vr_mount_rear") settingsPanel_.pendingVrMountRear = (val == "1");
             else if (key == "vr_crouch") settingsPanel_.pendingVrCrouch = (val == "1");
             else if (key == "vr_hands") settingsPanel_.pendingVrHands = (val == "1");
             else if (key == "vr_hand_tone") settingsPanel_.pendingVrHandTone = std::clamp(std::stof(val), 0.0f, 1.0f);

@@ -317,6 +317,10 @@ public:
     /// they recentred: 0 upright, 1 stooping (a foot lower), 2 kneeling (two
     /// feet). Each level is left only a little above where it was entered,
     /// so the body does not flicker at the edge. Always 0 when switched off.
+    /// Whether the eyes go with a rider whose standing mount rears up (a jump
+    /// pressed standing still); off, such a mount does not rear.
+    void setMountRearFollows(bool follows) { mountRearFollows_ = follows; }
+    [[nodiscard]] bool mountRearFollows() const { return mountRearFollows_; }
     void setCrouchFollows(bool follows) { crouchFollows_ = follows; }
     [[nodiscard]] int crouchLevel() const { return crouchFollows_ ? crouchLevel_ : 0; }
 
@@ -637,6 +641,7 @@ private:
     bool showFrameRate_ = false;
     bool firstPerson_ = true;
     int bodyMode_ = 0;  // see setBodyMode
+    bool mountRearFollows_ = true;  // see setMountRearFollows
     bool crouchFollows_ = true;  // see setCrouchFollows
     int crouchLevel_ = 0;        // see crouchLevel
     void updateCrouch(float headDropMetres);

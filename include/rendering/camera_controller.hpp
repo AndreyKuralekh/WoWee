@@ -132,6 +132,8 @@ public:
         const float eyes = followedHeadZ_ > 0.01f ? followedHeadZ_ * 1.06f : followedPivotHeight();
         return eyes + (mounted_ ? mountHeightOffset_ : 0.0f);
     }
+    /// How much of followedEyeHeight is the mount's seat.
+    [[nodiscard]] float mountedSeatHeight() const { return mounted_ ? mountHeightOffset_ : 0.0f; }
     [[nodiscard]] bool isGrounded() const { return grounded; }
     [[nodiscard]] bool isJumping() const { return !grounded && verticalVelocity > 0.0f; }
     // A swimming character is not grounded and is not rising, but it is not

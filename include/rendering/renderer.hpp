@@ -194,6 +194,9 @@ public:
     /// Whether the headset sees from the character's own eyes, as of the last
     /// frame it drew - steady through the frames it skips.
     bool vrInCharacterEyes() const { return vrSeenFromEyes_; }
+    /// Whether a mount standing still may rear up: seen from the rider's eyes,
+    /// only when they follow it (XrSystem::setMountRearFollows).
+    bool vrAllowsMountRear() const;
 #endif
     /// What a per-frame set allocated elsewhere binds at binding 2: a fog
     /// volume of clear air, for a set whose block leaves the fog off.
@@ -567,6 +570,12 @@ private:
     glm::vec2 vrHeadForward_{1.0f, 0.0f};
     glm::vec2 vrBodyOffset_{0.0f};                    // where the body stands from the character
     float vrSeatedEyeDrop_ = 0.0f;  // how far a seated character's eyes are under its standing ones
+    glm::vec3 vrRiderRest_{0.0f};   // the rider's head from the character, as it sits
+    glm::vec3 vrRearShift_{0.0f};   // how far a rearing mount has the eyes from there
+    float vrRiderForward_ = 0.0f;   // the eyes ahead of the character on a mount, in front of the neck
+    float vrSeatHeight_ = 0.0f;     // the mount's seat as of the last frame
+    std::chrono::steady_clock::time_point vrMountedAt_{};
+    std::chrono::steady_clock::time_point vrEyeDropAt_{};
     // The fog of this frame, built for each eye as it is drawn: its air.
     bool vrFogWanted_ = false;
     float vrFogDensity_ = 0.0f;

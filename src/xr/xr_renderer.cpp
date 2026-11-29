@@ -355,6 +355,7 @@ void Renderer::vrBeginViews() {
     static const bool kDebugCameraHeld = std::getenv("WOWEE_DEBUG_CAMERA") != nullptr;
     if (followed && cameraController->isThirdPerson() && !kDebugCameraHeld) {
         float eyeZ = followed->z + cameraController->followedEyeHeight();
+        glm::vec2 eyeShift(0.0f);
         // Sitting or kneeling, the eyes go down with the head of the pose. They
         // stood at the standing height whatever the body did, and the body is
         // put under the eyes only round the vertical: in a chair the view hung
@@ -363,24 +364,100 @@ void Renderer::vrBeginViews() {
         // the standing height - the animated head would bob the view with
         // every step. Eased, so the view follows the sit down and back up.
         {
+            //
+            // On a mount too: its seat is added to the standing height, and the
+            // rider sits. There the head goes up and down with the gallop, so
+            // past the first second its height is taken slowly, as an average.
+            const auto now = std::chrono::steady_clock::now();
+            const float dt = std::clamp(std::chrono::duration<float>(now - vrEyeDropAt_).count(), 0.0f, 0.1f);
+            vrEyeDropAt_ = now;
+            const float seat = cameraController->mountedSeatHeight();
+            if (seat != vrSeatHeight_) {
+                // The view is where it was the moment the seat is put under it
+                // or taken away, and eases from there.
+                vrSeatedEyeDrop_ += seat - vrSeatHeight_;
+                vrSeatHeight_ = seat;
+                vrMountedAt_ = now;
+            }
+            const bool mounted = seat > 0.0f;
+            const float standing = cameraController->followedEyeHeight() - seat;
             float drop = 0.0f;
             glm::vec3 head(0.0f);
-            if (cameraController->isSitting() && characterRenderer && characterInstanceId &&
+            if ((mounted || cameraController->isSitting()) && characterRenderer && characterInstanceId &&
                 characterRenderer->getInstanceKeyBoneWorld(characterInstanceId, 6, head)) {
-                const float eyeHeight = cameraController->followedEyeHeight();
-                const float seatedEyes = head.z + eyeHeight * (0.06f / 1.06f);
-                drop = std::clamp(eyeZ - seatedEyes, 0.0f, eyeHeight * 0.8f);
+                const float seatedEyes = head.z + standing * (0.06f / 1.06f);
+                drop = std::clamp(eyeZ - seatedEyes, 0.0f, standing * 0.8f);
+                // Not in the saddle yet: the bones are of the pose on the ground.
+                if (mounted && head.z < followed->z + seat) drop = vrSeatedEyeDrop_;
             }
-            vrSeatedEyeDrop_ += (drop - vrSeatedEyeDrop_) * 0.15f;
-            if (vrSeatedEyeDrop_ < 0.002f && drop == 0.0f) vrSeatedEyeDrop_ = 0.0f;
+            constexpr float kSettleSeconds = 1.0f;
+            constexpr float kFastSeconds = 0.07f;
+            constexpr float kSlowSeconds = 3.0f;
+            const bool slow = mounted && std::chrono::duration<float>(now - vrMountedAt_).count() > kSettleSeconds;
+            const bool rearing = mounted && animationController_ && animationController_->isMountRearing();
+            const float ease = 1.0f - std::exp(-dt / (slow ? kSlowSeconds : kFastSeconds));
+            if (!rearing) vrSeatedEyeDrop_ += (drop - vrSeatedEyeDrop_) * ease;
+            if (std::abs(vrSeatedEyeDrop_) < 0.002f && drop == 0.0f) vrSeatedEyeDrop_ = 0.0f;
             eyeZ -= vrSeatedEyeDrop_;
+
+            // A mount is sat on as the game poses it, and the body is not put
+            // under the eyes there: they go in front of its neck instead, as
+            // far as they are standing (vrBodyShift), taken as slowly.
+            const float yaw = glm::radians(cameraController->getYaw());
+            const glm::vec2 ahead(std::cos(yaw), std::sin(yaw));
+            const bool inSaddle = mounted && head.z >= followed->z + seat;
+            const glm::vec3 riderHead = head - *followed;
+            if (!rearing) {
+                float forward = 0.0f;
+                if (inSaddle) {
+                    forward = std::clamp(glm::dot(glm::vec2(riderHead), ahead) + 0.09f * standing, -0.3f, 0.3f);
+                    vrRiderRest_ = riderHead;
+                }
+                vrRiderForward_ += (forward - vrRiderForward_) * ease;
+            }
+            // Rearing up - a jump pressed standing still - the rider is thrown
+            // a yard back and up while the character stays where it is, and the
+            // mount's neck comes to where the eyes were. They go with the head,
+            // turned no way but the player's own, and come back with it.
+            constexpr float kRearSeconds = 0.06f;
+            constexpr float kReturnSeconds = 0.15f;
+            const bool thrown = rearing && head != glm::vec3(0.0f);
+            glm::vec3 shift = thrown ? riderHead - vrRiderRest_ : glm::vec3(0.0f);
+            // Its head is thrown back too, to within a hand of the rider's: the
+            // eyes are kept clear of it and of the neck under it, further back.
+            constexpr int32_t kKeyBoneHead = 6;
+            constexpr int32_t kKeyBoneNeck = 50;
+            constexpr float kClearOfNeck = 0.95f;
+            glm::vec3 mountHead(0.0f);
+            glm::vec3 mountNeck(0.0f);
+            const uint32_t mountId = thrown ? animationController_->getMountInstanceId() : 0;
+            if (thrown && characterRenderer->getInstanceKeyBoneWorld(mountId, kKeyBoneHead, mountHead)) {
+                if (!characterRenderer->getInstanceKeyBoneWorld(mountId, kKeyBoneNeck, mountNeck)) mountNeck = mountHead;
+                const glm::vec3 along = mountHead - mountNeck;
+                const float alongSq = std::max(glm::dot(along, along), 1e-4f);
+                for (int i = 0; i < 4; ++i) {
+                    const glm::vec3 eyes = glm::vec3(followed->x, followed->y, eyeZ) + glm::vec3(ahead * vrRiderForward_, 0.0f) + shift;
+                    const float t = std::clamp(glm::dot(eyes - mountNeck, along) / alongSq, 0.0f, 1.0f);
+                    const float clear = glm::length(eyes - (mountNeck + along * t));
+                    if (clear >= kClearOfNeck) break;
+                    shift -= glm::vec3(ahead * (kClearOfNeck - clear), 0.0f);
+                }
+            }
+            vrRearShift_ += (shift - vrRearShift_) * (1.0f - std::exp(-dt / (rearing ? kRearSeconds : kReturnSeconds)));
+            if (!rearing && glm::dot(vrRearShift_, vrRearShift_) < 1e-6f) vrRearShift_ = glm::vec3(0.0f);
+            eyeShift = ahead * vrRiderForward_ + glm::vec2(vrRearShift_);
+            eyeZ += vrRearShift_.z;
         }
         if (xr::system().firstPerson()) {
-            reference = glm::vec3(followed->x, followed->y, eyeZ);
+            reference = glm::vec3(followed->x + eyeShift.x, followed->y + eyeShift.y, eyeZ);
             vrInCharacterEyes_ = true;
             // The body below the eyes, without the head they are in; vrPlaceBody
             // stands it under them.
-            if (xr::system().showBody() && characterRenderer && characterInstanceId) {
+            // Behind the rider's head for as long as the mount rears, and the
+            // body would be seen from there, without one.
+            constexpr float kBehindHeadSq = 0.1f * 0.1f;
+            const bool behindHead = glm::dot(glm::vec2(vrRearShift_), glm::vec2(vrRearShift_)) > kBehindHeadSq;
+            if (xr::system().showBody() && characterRenderer && characterInstanceId && !behindHead) {
                 cameraController->setPlayerShown(true);
                 characterRenderer->setInstanceHeadless(characterInstanceId, true);
                 vrBodyShown_ = true;
@@ -533,6 +610,10 @@ bool Renderer::vrHandInWorld(int hand, glm::vec3& position) const {
         if (distance > 2.0f * kInFrontOfHand) position += toEyes * (kInFrontOfHand / distance);
     }
     return true;
+}
+
+bool Renderer::vrAllowsMountRear() const {
+    return !vrInCharacterEyes() || xr::system().mountRearFollows();
 }
 
 // The character's body stood under the eyes the headset last saw from: turned

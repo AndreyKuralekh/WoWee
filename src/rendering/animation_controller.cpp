@@ -1059,6 +1059,10 @@ void AnimationController::updateMountedAnimation(float deltaTime) {
     mountIn.strafeRight = cameraController->isStrafingRight();
     mountIn.grounded = cameraController->isGrounded();
     mountIn.jumpKeyPressed = cameraController->isJumpKeyPressed();
+#ifdef WOWEE_VR
+    // Seen from the rider's eyes, it rears only if they go with it.
+    if (!mountIn.moving && !renderer_->vrAllowsMountRear()) mountIn.jumpKeyPressed = false;
+#endif
     // In the air, not allowed to be: on the ground a flying mount runs.
     mountIn.flying = cameraController->isFlightAirborne();
     mountIn.swimming = cameraController->isSwimming();

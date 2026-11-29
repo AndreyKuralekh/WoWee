@@ -886,7 +886,7 @@ constexpr const char* kGraphicsApplyKeys[] = {
     "fogskyblend", "fogstrength", "eveningwarmth", "nightbrightness", "longevenings", "daybrightness", "portalculling", "nightmist", "windowglow", "sunsethaze", "daylight","waterclarity", "waterreflections", "sharpstars", "lightshafts", "mistdensity", "sunshafts",
     "raytracedlighting",
 #ifdef WOWEE_VR
-    "vrpanelfollow", "vrpaneldistance", "vrpanelwidth", "vrinterfaceres", "vrshowfps", "vrfirstperson", "vrshine", "vrsnapturn", "vrbodyfollowshead", "vrvignette", "vrmovedirection", "vrlefthanded", "vrworldscale", "vreyeheight", "vrglow", "vrshadows", "vrshadowstrength", "vrfirelight", "vrfirelightmax", "vrfireflicker", "vrsoftparticles", "vrfirevolume", "vrfirevolumedist", "vrfirevolumesteps", "vrfireheathaze", "vrwaterrefraction", "vrunderwater", "vrunderwatersway", "vrwatercaustics", "vrwaterfallmist", "vrdrawbyreach", "vrkeepcasting", "vrhapticstrength", "vrswingstrike", "vrswingspeed", "vrbars", "vrbarsize", "vrbaropacity", "vrbarscombatonly", "vrbody", "vrcrouch","vrhands", "vrhandtone", "vrhandpanels", "vrhidebars", "vrhandpanelsize", "vrwindows", "vrwindowsize",
+    "vrpanelfollow", "vrpaneldistance", "vrpanelwidth", "vrinterfaceres", "vrshowfps", "vrfirstperson", "vrshine", "vrsnapturn", "vrbodyfollowshead", "vrvignette", "vrmovedirection", "vrlefthanded", "vrworldscale", "vreyeheight", "vrglow", "vrshadows", "vrshadowstrength", "vrfirelight", "vrfirelightmax", "vrfireflicker", "vrsoftparticles", "vrfirevolume", "vrfirevolumedist", "vrfirevolumesteps", "vrfireheathaze", "vrwaterrefraction", "vrunderwater", "vrunderwatersway", "vrwatercaustics", "vrwaterfallmist", "vrdrawbyreach", "vrmountrear", "vrkeepcasting", "vrhapticstrength", "vrswingstrike", "vrswingspeed", "vrbars", "vrbarsize", "vrbaropacity", "vrbarscombatonly", "vrbody", "vrcrouch","vrhands", "vrhandtone", "vrhandpanels", "vrhidebars", "vrhandpanelsize", "vrwindows", "vrwindowsize",
 #endif
     // Moved off the game's own Effects panel, so this list is now what
     // applies them at startup; the cvar store used to do it.
@@ -1131,6 +1131,7 @@ constexpr FieldBinding kFieldBindings[] = {
     {.key = "vrbarscombatonly",  .asBool  = &SettingsPanel::pendingVrBarsCombatOnly},
     {.key = "vrbody",            .asInt   = &SettingsPanel::pendingVrBody},
     {.key = "vrcrouch",          .asBool  = &SettingsPanel::pendingVrCrouch},
+    {.key = "vrmountrear",       .asBool  = &SettingsPanel::pendingVrMountRear},
     {.key = "vrhands",           .asBool  = &SettingsPanel::pendingVrHands},
     {.key = "vrhandtone",        .asFloat = &SettingsPanel::pendingVrHandTone},
     {.key = "vrhandpanels",      .asBool  = &SettingsPanel::pendingVrHandPanels},
@@ -1459,6 +1460,10 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
     }
     if (key == "vrbody") {
         xr::system().setBodyMode(pendingVrBody);
+        return;
+    }
+    if (key == "vrmountrear") {
+        xr::system().setMountRearFollows(pendingVrMountRear);
         return;
     }
     if (key == "vrcrouch") {
