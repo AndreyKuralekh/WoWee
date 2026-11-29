@@ -566,6 +566,7 @@ private:
     glm::vec2 vrHeadOffset_{0.0f};
     glm::vec2 vrHeadForward_{1.0f, 0.0f};
     glm::vec2 vrBodyOffset_{0.0f};                    // where the body stands from the character
+    float vrSeatedEyeDrop_ = 0.0f;  // how far a seated character's eyes are under its standing ones
     // The fog of this frame, built for each eye as it is drawn: its air.
     bool vrFogWanted_ = false;
     float vrFogDensity_ = 0.0f;

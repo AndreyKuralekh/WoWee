@@ -354,7 +354,27 @@ void Renderer::vrBeginViews() {
     // Renderer::update); the head stands there instead of in the character.
     static const bool kDebugCameraHeld = std::getenv("WOWEE_DEBUG_CAMERA") != nullptr;
     if (followed && cameraController->isThirdPerson() && !kDebugCameraHeld) {
-        const float eyeZ = followed->z + cameraController->followedEyeHeight();
+        float eyeZ = followed->z + cameraController->followedEyeHeight();
+        // Sitting or kneeling, the eyes go down with the head of the pose. They
+        // stood at the standing height whatever the body did, and the body is
+        // put under the eyes only round the vertical: in a chair the view hung
+        // forty centimetres over the neck, looking down at the seated body and
+        // into the head that is hidden only from inside. Standing, they keep
+        // the standing height - the animated head would bob the view with
+        // every step. Eased, so the view follows the sit down and back up.
+        {
+            float drop = 0.0f;
+            glm::vec3 head(0.0f);
+            if (cameraController->isSitting() && characterRenderer && characterInstanceId &&
+                characterRenderer->getInstanceKeyBoneWorld(characterInstanceId, 6, head)) {
+                const float eyeHeight = cameraController->followedEyeHeight();
+                const float seatedEyes = head.z + eyeHeight * (0.06f / 1.06f);
+                drop = std::clamp(eyeZ - seatedEyes, 0.0f, eyeHeight * 0.8f);
+            }
+            vrSeatedEyeDrop_ += (drop - vrSeatedEyeDrop_) * 0.15f;
+            if (vrSeatedEyeDrop_ < 0.002f && drop == 0.0f) vrSeatedEyeDrop_ = 0.0f;
+            eyeZ -= vrSeatedEyeDrop_;
+        }
         if (xr::system().firstPerson()) {
             reference = glm::vec3(followed->x, followed->y, eyeZ);
             vrInCharacterEyes_ = true;
@@ -540,7 +560,8 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
     characterRenderer->setInstancePosition(characterInstanceId, characterPosition + glm::vec3(vrBodyOffset_, 0.0f));
 
     // The arms reach for the player's own hands.
-    const glm::vec3 eyes = characterPosition + glm::vec3(0.0f, 0.0f, cameraController->followedEyeHeight());
+    // Seated, the eyes are lower (vrSeatedEyeDrop_), and the wrists are held from them.
+    const glm::vec3 eyes = characterPosition + glm::vec3(0.0f, 0.0f, cameraController->followedEyeHeight() - vrSeatedEyeDrop_);
     for (int hand = 0; hand < 2; ++hand) {
         characterRenderer->setInstanceArmReach(characterInstanceId, hand, vrWristSeen_[hand],
                                                eyes + vrWristOffset_[hand], vrWristTurn_[hand], vrFingerBend_[hand],
