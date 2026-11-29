@@ -116,6 +116,7 @@ struct XrSystem::InputData {
     bool loadedAimFrame = false;   // the press's own frame: aimed, nothing sent
     bool loadedPending = false;    // waiting for the spell to be ready
     bool loadedRefusable = false;  // a first look: a long wait is refused
+    bool loadedRepeat = false;     // waiting to go again, held on after its spell went
     bool loadedFired = false;      // the key has gone down for this press
     bool loadedRepress = false;    // the key is up for a frame, to go down again
     bool loadedOwnsCast = false;   // the cast going is the one the key began
@@ -447,6 +448,23 @@ bool targetAlive(const game::GameHandler& game) {
     return static_cast<const game::Unit*>(target.get())->getHealth() > 0;
 }
 
+// The spell in the slot puts its caster on a mount. Cast again it would be the
+// way off it.
+bool mountsItsCaster(game::GameHandler& game, int barSlot) {
+    constexpr uint32_t kAuraMounted = 78;
+    const auto& bar = game.getActionBar();
+    if (barSlot < 0 || barSlot >= static_cast<int>(bar.size())) return false;
+    const game::ActionBarSlot& slot = bar[barSlot];
+    if (slot.type != game::ActionBarSlot::SPELL) return false;
+    game.getSpellName(slot.id);  // which fills the cache
+    const auto it = game.spellNameCacheRef().find(slot.id);
+    if (it == game.spellNameCacheRef().end()) return false;
+    for (uint32_t aura : it->second.effectAuraIds) {
+        if (aura == kAuraMounted) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 // The loaded action: the key of the button in the glowing frame. As its
@@ -483,6 +501,7 @@ void XrSystem::updateLoadedAction(bool loaded, bool aimed) {
         in.loadedAimFrame = true;
         in.loadedPending = true;
         in.loadedRefusable = true;
+        in.loadedRepeat = false;
         in.loadedFired = false;
         in.loadedOwnsCast = false;
     } else if (!loaded && in.loadedWanted) {
@@ -516,10 +535,15 @@ void XrSystem::updateLoadedAction(bool loaded, bool aimed) {
     }
     // Held on after the spell went: again, if asked, at a target still alive.
     if (loaded && keepCasting_ && combatAllowed_ && in.loadedFired && !in.loadedOwnsCast && !in.loadedPending && game &&
-        targetAlive(*game) && now - in.loadedFiredAt > std::chrono::milliseconds(500)) {
+        targetAlive(*game) && !mountsItsCaster(*game, loadedBarSlot_) &&
+        now - in.loadedFiredAt > std::chrono::milliseconds(500)) {
         in.loadedPending = true;
         in.loadedRefusable = false;
+        in.loadedRepeat = true;
     }
+    // Waiting its turn, it may have been overtaken: mounted, the key is only a
+    // key again, and its press would get the player off.
+    if (in.loadedPending && in.loadedRepeat && !combatAllowed_) in.loadedPending = false;
 
     if (loaded && in.loadedPending && !in.loadedAimFrame && game) {
         // Out of a fight - riding, dead - the key is only a key: the game
