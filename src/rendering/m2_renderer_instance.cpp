@@ -354,7 +354,9 @@ void M2Renderer::removeInstance(uint32_t instanceId) {
                     .qx = static_cast<int32_t>(std::round(inst.position.x * 10.0f)),
                     .qy = static_cast<int32_t>(std::round(inst.position.y * 10.0f)),
                     .qz = static_cast<int32_t>(std::round(inst.position.z * 10.0f))};
-        instanceDedupMap_.erase(dk);
+        // Only if it still names this one: another may stand on the same spot.
+        const auto dit = instanceDedupMap_.find(dk);
+        if (dit != instanceDedupMap_.end() && dit->second == instanceId) instanceDedupMap_.erase(dit);
     }
 
     destroyInstanceBones(inst, /*defer=*/true);
@@ -371,6 +373,22 @@ void M2Renderer::removeInstance(uint32_t instanceId) {
     }
 
     rebuildAuxIndices();
+}
+
+uint32_t M2Renderer::instanceAlreadyAt(const DedupKey& key) {
+    const auto it = instanceDedupMap_.find(key);
+    if (it == instanceDedupMap_.end()) return 0;
+    const auto idx = instanceIndexById.find(it->second);
+    if (idx != instanceIndexById.end() && idx->second < instances.size()) {
+        const M2Instance& inst = instances[idx->second];
+        const DedupKey at{.modelId = inst.modelId,
+                          .qx = static_cast<int32_t>(std::round(inst.position.x * 10.0f)),
+                          .qy = static_cast<int32_t>(std::round(inst.position.y * 10.0f)),
+                          .qz = static_cast<int32_t>(std::round(inst.position.z * 10.0f))};
+        if (at == key) return it->second;
+    }
+    instanceDedupMap_.erase(it);
+    return 0;
 }
 
 bool M2Renderer::clockMatters(const M2Instance& instance) {

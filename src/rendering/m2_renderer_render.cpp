@@ -131,10 +131,7 @@ uint32_t M2Renderer::createInstance(uint32_t modelId, const glm::vec3& position,
                     .qx = static_cast<int32_t>(std::round(position.x * 10.0f)),
                     .qy = static_cast<int32_t>(std::round(position.y * 10.0f)),
                     .qz = static_cast<int32_t>(std::round(position.z * 10.0f))};
-        auto dit = instanceDedupMap_.find(dk);
-        if (dit != instanceDedupMap_.end()) {
-            return dit->second;
-        }
+        if (const uint32_t there = instanceAlreadyAt(dk); there != 0) return there;
     }
 
     M2Instance instance;
@@ -239,10 +236,7 @@ uint32_t M2Renderer::createInstanceWithMatrix(uint32_t modelId, const glm::mat4&
                     .qx = static_cast<int32_t>(std::round(position.x * 10.0f)),
                     .qy = static_cast<int32_t>(std::round(position.y * 10.0f)),
                     .qz = static_cast<int32_t>(std::round(position.z * 10.0f))};
-        auto dit = instanceDedupMap_.find(dk);
-        if (dit != instanceDedupMap_.end()) {
-            return dit->second;
-        }
+        if (const uint32_t there = instanceAlreadyAt(dk); there != 0) return there;
     }
 
     M2Instance instance;
@@ -304,6 +298,9 @@ uint32_t M2Renderer::createInstanceWithMatrix(uint32_t modelId, const glm::mat4&
     size_t idx = instances.size() - 1;
     if (mdl2.isSmoke) {
         smokeInstanceIndices_.push_back(idx);
+    }
+    if (mdl2.isInstancePortal) {
+        portalInstanceIndices_.push_back(idx);
     }
     if (!mdl2.particleEmitters.empty()) {
         particleInstanceIndices_.push_back(idx);

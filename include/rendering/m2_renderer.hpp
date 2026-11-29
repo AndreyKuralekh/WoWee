@@ -1298,6 +1298,9 @@ private:
         }
     };
     std::unordered_map<DedupKey, uint32_t, DedupHash> instanceDedupMap_;
+    /// The instance of that model standing there already, 0 for none. An entry
+    /// whose instance is gone or has moved on says nothing, and goes.
+    uint32_t instanceAlreadyAt(const DedupKey& key);
 
     uint32_t nextInstanceId = 1;
     uint32_t lastDrawCallCount = 0;

@@ -3504,7 +3504,16 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         if (b.lanternGlass) { gpuModel.hasLanternGlass = true; break; }
     }
     models[modelId] = std::move(gpuModel);
-    spatialIndexDirty_ = true;  // Map may have rehashed - refresh cachedModel pointers
+    // A rehash moves no model, so the pointers instances keep stay good and
+    // the index with them: rebuilding it here took 47 ms, on nearly every frame
+    // a tile streamed in on. Only instances already waiting for this model
+    // have one to take - left behind by an unload.
+    for (const auto& instance : instances) {
+        if (instance.modelId == modelId) {
+            spatialIndexDirty_ = true;
+            break;
+        }
+    }
 
     LOG_DEBUG("Loaded M2 model: ", model.name, " (", models[modelId].vertexCount, " vertices, ",
               models[modelId].indexCount / 3, " triangles, ", models[modelId].batches.size(), " batches)");
