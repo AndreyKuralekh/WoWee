@@ -671,6 +671,13 @@ void CharacterRenderer::clear() {
     flatNormalTexture_.reset();
     createFallbackTextures(device);
 
+    // Nothing but memory is left of them: the GPU side went above. Freed on
+    // another thread - 1.7 of the 1.8 seconds this took for 131 models, and 82
+    // seconds for 420 at the end of a long session, all of it on this one.
+    core::ThreadPool::reaper().submit(
+        [doomed = std::make_unique<std::unordered_map<uint32_t, M2ModelGPU>>(std::move(models))]() mutable {
+            doomed.reset();
+        });
     models.clear();
     instances.clear();
 
@@ -755,6 +762,12 @@ void CharacterRenderer::destroyModelGPU(M2ModelGPU& gpuModel, bool defer) {
             if (ib) vmaDestroyBuffer(alloc, ib, ibAlloc);
         });
     }
+}
+
+void CharacterRenderer::dropModel(std::unordered_map<uint32_t, M2ModelGPU>::iterator it) {
+    core::ThreadPool::reaper().submit(
+        [doomed = std::make_unique<M2ModelGPU>(std::move(it->second))]() mutable { doomed.reset(); });
+    models.erase(it);
 }
 
 void CharacterRenderer::destroyInstanceBones(CharacterInstance& inst, bool defer) {
@@ -1802,7 +1815,7 @@ bool CharacterRenderer::loadModel(pipeline::M2Model&& source, uint32_t id) {
     if (existingIt != models.end()) {
         core::Logger::getInstance().warning("Model ID ", id, " already loaded, replacing");
         destroyModelGPU(existingIt->second, /*defer=*/true);
-        models.erase(existingIt);
+        dropModel(existingIt);
     }
 
     M2ModelGPU gpuModel;
@@ -4912,7 +4925,7 @@ void CharacterRenderer::unloadModelIfUnused(uint32_t modelId) {
         if (p.second.modelId == modelId) return;
     }
     destroyModelGPU(modelIt->second, /*defer=*/true);
-    models.erase(modelIt);
+    dropModel(modelIt);
 }
 
 bool CharacterRenderer::attachWeaponEffect(uint32_t charInstanceId, uint32_t attachmentId,

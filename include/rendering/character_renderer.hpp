@@ -422,6 +422,9 @@ private:
                                int sequenceIndex, const std::vector<uint32_t>& globalSeqDurations);
     [[nodiscard]] glm::mat4 getModelMatrix(const CharacterInstance& instance) const;
     void destroyModelGPU(M2ModelGPU& gpuModel, bool defer = false);
+    /// Take a model whose GPU side is gone out of the map, its animation keys
+    /// freed on another thread: an HD human has 143 thousand arrays of them.
+    void dropModel(std::unordered_map<uint32_t, M2ModelGPU>::iterator it);
     void destroyInstanceBones(CharacterInstance& inst, bool defer = false);
 
     // Attachment point lookup helper - shared by attachWeapon() and getAttachmentTransform()

@@ -61,6 +61,13 @@ public:
         return pool;
     }
 
+    // One thread for nothing but freeing memory in bulk: a map's character
+    // models hold millions of small arrays, and returning them takes seconds.
+    static ThreadPool& reaper() {
+        static ThreadPool pool(1);
+        return pool;
+    }
+
     // Schedule fn on a worker thread. The returned future carries fn's result
     // or any exception it threw (same semantics as std::async).
     template <typename F>
