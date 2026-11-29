@@ -13,6 +13,7 @@
 #include "game/transport_manager.hpp"
 #include "pipeline/asset_manager.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <sstream>
@@ -128,6 +129,31 @@ void WorldEntryCallbackHandler::forceServerTeleportCommand(const glm::vec3& rend
 }
 
 // Precache tiles in a radius around a position (eliminates repeated tile-loop code)
+// Queue what the view will hold round a new position: a circle of the load
+// radius, as TerrainManager::streamTiles keeps it. A square of eight tiles was
+// queued on every same-map teleport - 289 tiles for a view of 49, and what lay
+// past the unload radius was loaded only to be unloaded on the main thread. A
+// click on a chair is such a teleport, of two yards, and it took the frame rate
+// from 57 to 20 for half a minute.
+static void precacheViewTiles(rendering::TerrainManager* terrainMgr,
+                              const glm::vec3& renderPos, int radius) {
+    if (!terrainMgr) return;
+    auto [tileX, tileY] = core::coords::worldToTile(renderPos.x, renderPos.y);
+    std::vector<std::pair<int,int>> tiles;
+    // precacheTiles puts each at the front of the queue: the farthest first, so
+    // the workers take the nearest.
+    for (int dy = -radius; dy <= radius; dy++)
+        for (int dx = -radius; dx <= radius; dx++)
+            if (dx * dx + dy * dy <= radius * radius) tiles.emplace_back(tileX + dx, tileY + dy);
+    std::sort(tiles.begin(), tiles.end(), [tx = tileX, ty = tileY](const auto& a, const auto& b) {
+        const auto d = [&](const auto& t) {
+            return (t.first - tx) * (t.first - tx) + (t.second - ty) * (t.second - ty);
+        };
+        return d(a) > d(b);
+    });
+    terrainMgr->precacheTiles(tiles);
+}
+
 static void precacheNearbyTiles(rendering::TerrainManager* terrainMgr,
                                 const glm::vec3& renderPos, int radius) {
     if (!terrainMgr) return;
@@ -186,7 +212,7 @@ void WorldEntryCallbackHandler::setupCallbacks() {
             taxiLandingClampTimer_ = 0.0f;
             lastTaxiFlight_ = false;
             renderer_.getTerrainManager()->processReadyTiles();
-            precacheNearbyTiles(renderer_.getTerrainManager(), renderPos, 8);
+            precacheViewTiles(renderer_.getTerrainManager(), renderPos, renderer_.getTerrainLoadRadius());
             return;
         }
 
@@ -239,12 +265,15 @@ void WorldEntryCallbackHandler::setupCallbacks() {
             // rest finalize over subsequent frames via the terrain update loop.
             renderer_.getTerrainManager()->processReadyTiles();
 
-            // Queue all remaining tiles within the load radius (8 tiles = 17x17)
-            // at the new position. precacheTiles skips already-loaded/pending tiles,
-            // so this only enqueues tiles that aren't yet in the pipeline.
-            // This ensures background workers immediately start loading everything
-            // visible from the new position (hearthstone may land far from old location).
-            precacheNearbyTiles(renderer_.getTerrainManager(), renderPos, 8);
+            // Queue what the view holds at the new position and is not loaded.
+            // Nothing for a step within the world already here - a chair, a
+            // correction: streaming takes it from there as it does a walk.
+            const float movedSq = (renderPos.x - oldPos.x) * (renderPos.x - oldPos.x) +
+                                  (renderPos.y - oldPos.y) * (renderPos.y - oldPos.y);
+            const bool withinTile = movedSq < core::coords::TILE_SIZE * core::coords::TILE_SIZE;
+            if (!withinTile || !renderer_.getTerrainManager()->isTileLoadedAt(renderPos.x, renderPos.y)) {
+                precacheViewTiles(renderer_.getTerrainManager(), renderPos, renderer_.getTerrainLoadRadius());
+            }
             return;
         }
 
