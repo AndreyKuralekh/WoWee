@@ -254,6 +254,9 @@ static int lua_IsUsableAction(lua_State* L) {
                 }
             }
         }
+    } else if (action.type == game::ActionBarSlot::ITEM) {
+        // Gone from the bags, and not a lesson already learned (useItemById).
+        usable = gh->carriesItem(action.id) || gh->knownSpellTaughtByItem(action.id) != 0;
     }
     lua_pushboolean(L, usable ? 1 : 0);
     lua_pushboolean(L, noMana ? 1 : 0);
@@ -431,6 +434,12 @@ static int lua_UseAction(lua_State* L) {
             gh->castSpell(action.id, target);
         }
     } else if (action.type == game::ActionBarSlot::ITEM && action.id != 0) {
+        if (!gh->carriesItem(action.id) && gh->knownSpellTaughtByItem(action.id) == 0) {
+            lua_getglobal(L, "ERR_ITEM_NOT_FOUND");
+            const char* text = lua_tostring(L, -1);
+            gh->addUIError(text ? text : "Item not found");
+            lua_pop(L, 1);
+        }
         gh->useItemById(action.id);
     }
     // Macro execution requires GameScreen context; not available from pure Lua API

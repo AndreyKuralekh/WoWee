@@ -2634,6 +2634,14 @@ void InventoryHandler::useItemById(uint32_t itemId, uint64_t unitTarget) {
             return;
         }
     }
+    // Used up, and it taught what it was for: the reins of a horse are gone
+    // once the horse is learned, and the button they were put on does the
+    // learned spell.
+    if (const uint32_t taught = owner_.knownSpellTaughtByItem(itemId)) {
+        LOG_INFO("useItemById: itemId=", itemId, " is used up, casting the spell it taught: ", taught);
+        owner_.castSpell(taught, 0);
+        return;
+    }
     LOG_WARNING("useItemById: itemId=", itemId,
                 " not found in the bags, the keyring or the worn slots");
 }

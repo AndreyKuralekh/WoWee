@@ -3222,6 +3222,11 @@ public:
     /// Put a glyph from a bag slot into a socket, counted from zero.
     void placeGlyphFromBag(uint8_t wireBag, uint8_t wireSlot, uint32_t socketIndex);
     uint32_t getItemIdForSpell(uint32_t spellId) const;
+    /// The spell this item teaches when it is used up - a mount's reins, a
+    /// companion's crate - if the player knows it; 0 otherwise.
+    uint32_t knownSpellTaughtByItem(uint32_t itemId) const;
+    /// Carried in the bags, on the keyring or worn: what useItemById can find.
+    bool carriesItem(uint32_t itemId) const;
     bool isVendorWindowOpen() const;
     const ListInventoryData& getVendorItems() const;
     void setVendorCanRepair(bool v);

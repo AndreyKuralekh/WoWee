@@ -3542,6 +3542,31 @@ void GameHandler::useItemById(uint32_t itemId, uint64_t unitTarget) {
     if (inventoryHandler_) inventoryHandler_->useItemById(itemId, unitTarget);
 }
 
+uint32_t GameHandler::knownSpellTaughtByItem(uint32_t itemId) const {
+    const auto* info = getItemInfo(itemId);
+    if (!info || !info->valid) return 0;
+    constexpr uint32_t kTriggerLearnSpell = 6;
+    for (const auto& sp : info->spells) {
+        if (sp.spellId != 0 && sp.spellTrigger == kTriggerLearnSpell && getKnownSpells().count(sp.spellId) != 0) {
+            return sp.spellId;
+        }
+    }
+    return 0;
+}
+
+bool GameHandler::carriesItem(uint32_t itemId) const {
+    if (inventory.countItem(itemId) > 0) return true;
+    for (int i = 0; i < inventory.getKeyringSize(); i++) {
+        const auto& slot = inventory.getKeyringSlot(i);
+        if (!slot.empty() && slot.item.itemId == itemId) return true;
+    }
+    for (int i = 0; i < Inventory::NUM_EQUIP_SLOTS; i++) {
+        const auto& slot = inventory.getEquipSlot(static_cast<EquipSlot>(i));
+        if (!slot.empty() && slot.item.itemId == itemId) return true;
+    }
+    return false;
+}
+
 uint32_t GameHandler::getItemIdForSpell(uint32_t spellId) const {
     if (spellId == 0) return 0;
     // Search backpack and bags for an item whose on-use spell matches
