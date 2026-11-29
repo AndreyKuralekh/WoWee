@@ -435,6 +435,30 @@ void M2Renderer::setInstanceIsGameObject(uint32_t instanceId, bool isGameObject)
     if (isGameObject) gameObjectIds_.push_back(instanceId);
 }
 
+void M2Renderer::updateObjectFixups(const ObjectFixupQuery& query, float now) {
+    if (!query) return;
+    constexpr float kAskSeconds = 1.0f;
+    for (uint32_t id : gameObjectIds_) {
+        const auto idxIt = instanceIndexById.find(id);
+        if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) continue;
+        auto& inst = instances[idxIt->second];
+        // Where it was put, unless the server has moved it since.
+        if (!inst.isGameObject || !inst.cachedModel || inst.position == inst.fixedTo) continue;
+        if (now - inst.fixupAskedAt < kAskSeconds) continue;
+        inst.fixupAskedAt = now;
+        std::string file = inst.cachedModel->name;
+        std::transform(file.begin(), file.end(), file.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        glm::vec3 move(0.0f);
+        if (!query(inst.position, file, move)) continue;
+        const glm::vec3 to = inst.position + move;
+        LOG_INFO("WMO fixups: '", inst.cachedModel->name, "' drawn at (", to.x, ", ", to.y, ", ", to.z, "), moved by ",
+                 glm::length(move), " yd");
+        inst.fixedTo = to;
+        setInstancePosition(id, to);
+    }
+}
+
 void M2Renderer::updateRoomLights(const RoomLightQuery& query, float now) {
     if (!query) return;
     constexpr float kRecheckSeconds = 3.0f;

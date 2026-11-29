@@ -195,6 +195,7 @@ struct WMOModel {
     uint32_t nDoodadNames;
     uint32_t nDoodadDefs;
     uint32_t nDoodadSets;
+    uint32_t wmoId = 0;         // MOHD: WMOAreaTable's key
 
     glm::vec3 ambientColor;     // MOHD ambient color (used for interior group lighting)
     uint16_t headerFlags = 0;   // MOHD flags: 0x2 unified render path, 0x8 vertex colours used as stored

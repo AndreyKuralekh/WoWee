@@ -2672,6 +2672,15 @@ void Renderer::update(float deltaTime) {
     // What the server puts in a building's rooms - people, sittable chairs -
     // lit by the room as the building's own doodads are.
     if (wmoRenderer) {
+        // ...and, in a building of another model than the server knows, drawn
+        // where that model has the place for it.
+        if (m2Renderer && wmoRenderer->hasObjectFixups()) {
+            m2Renderer->updateObjectFixups(
+                [this](const glm::vec3& pos, const std::string& file, glm::vec3& move) {
+                    return wmoRenderer->objectFixupAt(pos, file, move);
+                },
+                globalTime);
+        }
         const RoomLightQuery roomQuery = [this](const glm::vec3& pos, RoomLight& out) {
             return wmoRenderer->roomLightAt(pos, out);
         };

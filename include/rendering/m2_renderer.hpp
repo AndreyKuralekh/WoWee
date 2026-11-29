@@ -462,6 +462,10 @@ struct M2Instance {
     bool carriesParticles = false;
     // Stands in a room of a moving hull: its light is kept off the hull's outside.
     bool lightStaysInRoom = false;
+    // A game object drawn elsewhere than the server has it (updateObjectFixups):
+    // where that is, and when it was last asked about.
+    glm::vec3 fixedTo{1e9f};
+    float fixupAskedAt = -1e9f;
 
     void recomputeCachedCullFactors();
 
@@ -847,6 +851,11 @@ public:
     /// as the client lights it, instead of by the sun.
     void setInstanceRoomLight(uint32_t instanceId, const glm::vec3& ambient, const glm::vec3& direct,
                               const glm::vec3& toLight);
+    using ObjectFixupQuery = std::function<bool(const glm::vec3& worldPos, const std::string& modelFile, glm::vec3& move)>;
+    /// Game objects drawn aside of where the server has them, in a building of
+    /// another model: each asked about until its building is there.
+    void updateObjectFixups(const ObjectFixupQuery& query, float now);
+
     /// Game objects (setInstanceIsGameObject) lit as the doodads of the room
     /// they stand in: the server's chairs at a table drew by the night sky in
     /// a lit room. Asked again when one moves, and every few seconds until

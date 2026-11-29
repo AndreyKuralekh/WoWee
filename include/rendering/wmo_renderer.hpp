@@ -430,6 +430,13 @@ public:
      *  vertex light round it). False outside rooms, or in one with no baked
      *  light. For what the server places in a room: chairs, people. */
     bool roomLightAt(const glm::vec3& worldPos, RoomLight& out) const;
+    /// How far an object of that model (its file, lower case) the server has
+    /// at that position is drawn from it: assets/wmo_fixups.cfg, for a
+    /// building of another model than the one it was placed in. False for no
+    /// such line.
+    bool objectFixupAt(const glm::vec3& worldPos, const std::string& modelFile, glm::vec3& move) const;
+    /// Whether any building loaded so far has such lines at all.
+    [[nodiscard]] bool hasObjectFixups() const { return fixupsSeen_; }
 
     /** The panes of glass nearest the camera that glow at night, for the fog
      *  volume to halo: world position and radius. Nearest first. */
@@ -663,6 +670,18 @@ private:
         int16_t side;
     };
 
+    /// A line of assets/wmo_fixups.cfg: an object the server places in a
+    /// building of another model, and where it is drawn instead.
+    struct ObjectFixup {
+        std::string model;          // substring of the object's model file, lower case
+        glm::vec3 at{0.0f};         // the building's coordinates
+        float reach = 0.0f;
+        glm::vec3 move{0.0f};
+    };
+    /// The lines for a building with that header, null without any.
+    static const std::vector<ObjectFixup>* fixupsFor(const pipeline::WMOModel& model);
+    bool fixupsSeen_ = false;  // a building with lines has been loaded
+
     /**
      * Loaded WMO model data
      */
@@ -673,6 +692,8 @@ private:
         glm::vec3 boundingBoxMax;
         glm::vec3 wmoAmbientColor{0.5f, 0.5f, 0.5f};  // From MOHD, used for interior lighting
         bool isLowPlatform = false;
+        // Its lines of assets/wmo_fixups.cfg, if it has any; null otherwise.
+        const std::vector<ObjectFixup>* fixups = nullptr;
 
         // Doodad templates (M2 models placed in WMO, stored for instancing)
         // Uses the public DoodadTemplate struct defined above

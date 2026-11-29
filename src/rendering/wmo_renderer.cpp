@@ -33,6 +33,7 @@
 #include <fstream>
 #include <future>
 #include <limits>
+#include <sstream>
 #include <thread>
 #include <unordered_set>
 
@@ -468,6 +469,8 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     modelData.boundingBoxMin = model.boundingBoxMin;
     modelData.boundingBoxMax = model.boundingBoxMax;
     modelData.wmoAmbientColor = model.ambientColor;
+    if (!modelData.fixups) modelData.fixups = fixupsFor(model);
+    if (modelData.fixups) fixupsSeen_ = true;
     std::string lowerSourcePath = model.sourcePath;
     std::replace(lowerSourcePath.begin(), lowerSourcePath.end(), '/', '\\');
     std::transform(lowerSourcePath.begin(), lowerSourcePath.end(), lowerSourcePath.begin(),
@@ -4681,6 +4684,67 @@ bool WMORenderer::isInsideInteriorWMO(float glX, float glY, float glZ) const {
 
 bool WMORenderer::isInsideRoomWMO(float glX, float glY, float glZ) const {
     return isInsideWMOGroups(glX, glY, glZ, /*interiorOnly=*/true, nullptr, /*roomsOnly=*/true);
+}
+
+const std::vector<WMORenderer::ObjectFixup>* WMORenderer::fixupsFor(const pipeline::WMOModel& model) {
+    struct Building {
+        uint32_t wmoId = 0, materials = 0, groups = 0, doodads = 0;
+        std::string name;
+        std::vector<ObjectFixup> moves;
+    };
+    static const std::vector<Building> table = [] {
+        std::vector<Building> buildings;
+        std::ifstream in("assets/wmo_fixups.cfg");
+        std::string line;
+        while (std::getline(in, line)) {
+            if (const auto hash = line.find('#'); hash != std::string::npos) line.resize(hash);
+            std::istringstream ls(line);
+            std::string key;
+            if (!(ls >> key)) continue;
+            if (key == "building") {
+                Building b;
+                if (ls >> b.name >> b.wmoId >> b.materials >> b.groups >> b.doodads) buildings.push_back(std::move(b));
+                else LOG_WARNING("WMO fixups: not understood: ", line);
+            } else if (key == "move" && !buildings.empty()) {
+                ObjectFixup f;
+                if (ls >> f.model >> f.at.x >> f.at.y >> f.at.z >> f.reach >> f.move.x >> f.move.y >> f.move.z) {
+                    std::transform(f.model.begin(), f.model.end(), f.model.begin(),
+                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                    buildings.back().moves.push_back(std::move(f));
+                } else {
+                    LOG_WARNING("WMO fixups: not understood: ", line);
+                }
+            }
+        }
+        return buildings;
+    }();
+    for (const Building& b : table) {
+        if (b.wmoId != model.wmoId || b.materials != model.nTextures || b.groups != model.nGroups ||
+            b.doodads != model.nDoodadDefs) {
+            continue;
+        }
+        LOG_INFO("WMO fixups: ", b.name, " is the model with ", b.moves.size(), " lines");
+        return &b.moves;
+    }
+    return nullptr;
+}
+
+bool WMORenderer::objectFixupAt(const glm::vec3& worldPos, const std::string& modelFile, glm::vec3& move) const {
+    std::vector<size_t> candidates;
+    gatherCandidates(worldPos - glm::vec3(0.5f), worldPos + glm::vec3(0.5f), candidates);
+    for (size_t idx : candidates) {
+        const auto& instance = instances[idx];
+        auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end() || !it->second.fixups) continue;
+        const glm::vec3 local = glm::vec3(instance.invModelMatrix * glm::vec4(worldPos, 1.0f));
+        for (const ObjectFixup& f : *it->second.fixups) {
+            const glm::vec3 d = local - f.at;
+            if (glm::dot(d, d) > f.reach * f.reach || modelFile.find(f.model) == std::string::npos) continue;
+            move = glm::mat3(instance.modelMatrix) * f.move;
+            return true;
+        }
+    }
+    return false;
 }
 
 bool WMORenderer::roomLightAt(const glm::vec3& worldPos, RoomLight& out) const {
