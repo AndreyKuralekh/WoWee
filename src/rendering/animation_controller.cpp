@@ -887,7 +887,13 @@ void AnimationController::applyMountPositioning(float mountBob, float mountRoll,
     if (mountInstanceId_ > 0) {
         const glm::vec3& characterPosition = renderer_->getCharacterPosition();
         characterRenderer->setInstancePosition(mountInstanceId_, characterPosition);
-        characterRenderer->setInstanceRotation(mountInstanceId_, glm::vec3(mountPitch_, mountRoll, mountYawRad));
+        // A model faces along its own X, so a lean to the side is about that;
+        // about Y it would nod the mount and throw the rider along its way.
+        // A turn to the left is a positive lean, and about X that raises the
+        // left side. A flight's own pitch and roll go as they always have.
+        const glm::vec3 tilt = taxiFlight_ ? glm::vec3(mountPitch_, mountRoll, mountYawRad)
+                                           : glm::vec3(mountPitch_ - mountRoll, 0.0f, mountYawRad);
+        characterRenderer->setInstanceRotation(mountInstanceId_, tilt);
     }
 
     // Use mount's attachment point for proper bone-driven rider positioning.
@@ -982,21 +988,20 @@ void AnimationController::applyMountPositioning(float mountBob, float mountRoll,
         characterRenderer->setInstancePosition(characterInstanceId, smoothedMountSeatPos_);
 
         float yawRad = glm::radians(characterYaw);
-        float riderPitch = mountPitch_ * 0.35f;
-        float riderRoll = mountRoll * 0.35f;
-        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(riderPitch, riderRoll, yawRad));
+        const float riderLean = (mountPitch_ - mountRoll) * 0.35f;
+        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(riderLean, 0.0f, yawRad));
     } else {
         mountSeatSmoothingInit_ = false;
         float yawRad = glm::radians(characterYaw);
         glm::mat4 mountRotation = glm::mat4(1.0f);
         mountRotation = glm::rotate(mountRotation, yawRad, glm::vec3(0.0f, 0.0f, 1.0f));
-        mountRotation = glm::rotate(mountRotation, mountRoll, glm::vec3(1.0f, 0.0f, 0.0f));
+        mountRotation = glm::rotate(mountRotation, -mountRoll, glm::vec3(1.0f, 0.0f, 0.0f));
         mountRotation = glm::rotate(mountRotation, mountPitch_, glm::vec3(0.0f, 1.0f, 0.0f));
         glm::vec3 localOffset(0.0f, 0.0f, mountHeightOffset_ + mountBob);
         glm::vec3 worldOffset = glm::vec3(mountRotation * glm::vec4(localOffset, 0.0f));
         glm::vec3 playerPos = characterPosition + worldOffset;
         characterRenderer->setInstancePosition(characterInstanceId, playerPos);
-        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(mountPitch_, mountRoll, yawRad));
+        characterRenderer->setInstanceRotation(characterInstanceId, glm::vec3(mountPitch_ - mountRoll, 0.0f, yawRad));
     }
 }
 
