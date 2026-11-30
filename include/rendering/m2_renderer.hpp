@@ -410,7 +410,7 @@ struct M2Instance {
     float afloatRecheck = 0.0f;
     bool cachedIsValid = false;
     bool skipCollision = false;    // Fully non-collidable visual/effect instance
-    bool skipWallCollision = false; // Keep authored floors, suppress only wall blocking
+    bool skipWallCollision = false; // Blocks with its own mesh alone, never with a box made up for it
     // A doodad standing in a building's room: lit from within, not by the sky.
     glm::vec4 roomAmbient{0.0f};
     glm::vec4 roomDirect{0.0f};

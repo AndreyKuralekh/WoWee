@@ -1484,14 +1484,26 @@ bool M2Renderer::checkCollision(const glm::vec3& from, const glm::vec3& to,
         const bool authoredCollision = model.collision.valid();
         if (boxBlocksNothing(instance, model, authoredCollision) ||
             model.isInvisibleTrap || model.isSpellEffect) continue;
-        if (instance.skipCollision || instance.skipWallCollision) continue;
-        if (instance.scale <= 0.001f) continue;
+        if (instance.skipCollision) continue;
+        // A building's furniture blocks with the mesh it ships, never with a
+        // box: a table and a weapon rack were walked through for the doorways
+        // that boxes round curtains and beams had closed. Placed by a matrix,
+        // which has its scale. One laid over is left alone - the heights below
+        // are the model's own.
+        float scale = instance.scale;
+        if (instance.skipWallCollision) {
+            if (!authoredCollision) continue;
+            const glm::vec3 up(instance.modelMatrix[2]);
+            scale = glm::length(up);
+            if (scale <= 0.001f || up.z < 0.9f * scale) continue;
+        }
+        if (scale <= 0.001f) continue;
 
         // --- Mesh-based wall collision: closest-point push ---
         if (model.collision.valid()) {
             glm::vec3 localFrom = glm::vec3(instance.invModelMatrix * glm::vec4(from, 1.0f));
             glm::vec3 localPos  = glm::vec3(instance.invModelMatrix * glm::vec4(adjustedPos, 1.0f));
-            float localRadius = playerRadius / instance.scale;
+            float localRadius = playerRadius / scale;
 
             model.collision.getWallTrisInRange(
                 std::min(localFrom.x, localPos.x) - localRadius - 1.0f,
@@ -1515,7 +1527,7 @@ bool M2Renderer::checkCollision(const glm::vec3& from, const glm::vec3& to,
             // body of two model units was a body under half a yard tall, and
             // the trunk above its knees was cut off by height and walked
             // through.
-            const float invScale = 1.0f / instance.scale;
+            const float invScale = 1.0f / scale;
             const float PLAYER_HEIGHT = 2.0f * invScale;
             const float MAX_STEP_UP = 1.2f * invScale;   // rising past a low edge: a jump
             const float STEP_OVER = 0.5f * invScale;     // a root or a kerb is stepped over
