@@ -3536,10 +3536,13 @@ void WMORenderer::GroupResources::buildCollisionGrid() {
         bool isFloor = (absNz >= kWallMaxAbsNormalZ);
         bool isWall = (absNz < kWallMaxAbsNormalZ);
 
-        int cellMinX = std::max(0, static_cast<int>((triMinX - gridOrigin.x) * invCellW));
-        int cellMinY = std::max(0, static_cast<int>((triMinY - gridOrigin.y) * invCellH));
-        int cellMaxX = std::min(gridCellsX - 1, static_cast<int>((triMaxX - gridOrigin.x) * invCellW));
-        int cellMaxY = std::min(gridCellsY - 1, static_cast<int>((triMaxY - gridOrigin.y) * invCellH));
+        // Both ends held inside the grid. A wall lying in the far face of the
+        // box is at cell "count" exactly, and held only from below it was filed
+        // under no cell: never tested, and walked through.
+        int cellMinX = std::clamp(static_cast<int>((triMinX - gridOrigin.x) * invCellW), 0, gridCellsX - 1);
+        int cellMinY = std::clamp(static_cast<int>((triMinY - gridOrigin.y) * invCellH), 0, gridCellsY - 1);
+        int cellMaxX = std::clamp(static_cast<int>((triMaxX - gridOrigin.x) * invCellW), 0, gridCellsX - 1);
+        int cellMaxY = std::clamp(static_cast<int>((triMaxY - gridOrigin.y) * invCellH), 0, gridCellsY - 1);
 
         uint32_t triIdx = static_cast<uint32_t>(i);
         for (int cy = cellMinY; cy <= cellMaxY; ++cy) {
