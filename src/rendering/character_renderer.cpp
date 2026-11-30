@@ -234,6 +234,23 @@ static float evalBatchTextureWeight(const pipeline::M2Model& model,
                                  model.globalSequenceDurations, 1.0f);
 }
 
+// Whether that track comes and goes over time and never draws the batch whole: a
+// flash of light laid over the model, not a part of it.
+static bool weightOnlyFlashes(const pipeline::M2Model& model, const pipeline::M2Batch& batch) {
+    if (batch.transparencyIndex >= model.textureWeightLookup.size()) return false;
+    const uint16_t trackIndex = model.textureWeightLookup[batch.transparencyIndex];
+    if (trackIndex >= model.textureWeightTracks.size()) return false;
+    float lowest = std::numeric_limits<float>::max();
+    float highest = std::numeric_limits<float>::lowest();
+    for (const auto& keys : model.textureWeightTracks[trackIndex].sequences) {
+        for (float v : keys.floatValues) {
+            lowest = std::min(lowest, v);
+            highest = std::max(highest, v);
+        }
+    }
+    return highest < 0.99f && highest - lowest > 0.05f;
+}
+
 // The push block of character.vert/frag: the model matrix, and the light of the
 // room the character stands in (roomAmbient.w 1 in one; updateRoomLights).
 struct CharPush {
@@ -3307,6 +3324,14 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
                 // and drop FX-style passes for weapon attachments. Enchant visuals
                 // are entirely such batches, so they must survive this cull.
                 if (instance.hasOverrideModelMatrix && !instance.isEffectModel && blendMode >= 3) {
+                    continue;
+                }
+                // The flashes of those effects over an item's own surface, their
+                // material opaque by mistake. An item in a hand plays no animation,
+                // so they stood there whole: the paladin trainer's hammer had its
+                // sides painted yellow, and they fought it for the depth.
+                if (instance.hasOverrideModelMatrix && !instance.isEffectModel && blendMode == 0 &&
+                    weightOnlyFlashes(gpuModel.data, batch)) {
                     continue;
                 }
                 // A held lantern's pane: alpha-keyed, its texture about 0.63 and
