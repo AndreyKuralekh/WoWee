@@ -678,8 +678,20 @@ private:
         float reach = 0.0f;
         glm::vec3 move{0.0f};
     };
+    /// Another: a round part of a building whose invisible walls are not where
+    /// its drawn ones are. There the drawn ones hold.
+    struct SolidFixup {
+        size_t group = 0;
+        glm::vec2 at{0.0f};         // the building's coordinates
+        float radius = 0.0f;
+    };
+    struct BuildingFixups {
+        std::vector<ObjectFixup> moves;
+        std::vector<SolidFixup> solids;
+    };
     /// The lines for a building with that header, null without any.
-    static const std::vector<ObjectFixup>* fixupsFor(const pipeline::WMOModel& model);
+    static const BuildingFixups* fixupsFor(const pipeline::WMOModel& model);
+    static void makeSolid(const BuildingFixups& fixups, size_t groupIndex, GroupResources& group);
     bool fixupsSeen_ = false;  // a building with lines has been loaded
 
     /**
@@ -693,7 +705,7 @@ private:
         glm::vec3 wmoAmbientColor{0.5f, 0.5f, 0.5f};  // From MOHD, used for interior lighting
         bool isLowPlatform = false;
         // Its lines of assets/wmo_fixups.cfg, if it has any; null otherwise.
-        const std::vector<ObjectFixup>* fixups = nullptr;
+        const BuildingFixups* fixups = nullptr;
 
         // Doodad templates (M2 models placed in WMO, stored for instancing)
         // Uses the public DoodadTemplate struct defined above

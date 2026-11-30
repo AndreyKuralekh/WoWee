@@ -623,6 +623,7 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
 
         GroupResources resources;
         if (createGroupResources(wmoGroup, resources, wmoGroup.flags)) {
+            if (modelData.fixups) makeSolid(*modelData.fixups, gi, resources);
             // Detect distance-only LOD/exterior shell groups:
             // 1. Very low vertex count (<100) - portal connectors, tiny shells
             // 2. ALWAYS_DRAW (0x10000) with low verts - distant LOD stand-ins
@@ -4686,11 +4687,34 @@ bool WMORenderer::isInsideRoomWMO(float glX, float glY, float glZ) const {
     return isInsideWMOGroups(glX, glY, glZ, /*interiorOnly=*/true, nullptr, /*roomsOnly=*/true);
 }
 
-const std::vector<WMORenderer::ObjectFixup>* WMORenderer::fixupsFor(const pipeline::WMOModel& model) {
+void WMORenderer::makeSolid(const BuildingFixups& fixups, size_t groupIndex, GroupResources& group) {
+    for (const SolidFixup& f : fixups.solids) {
+        if (f.group != groupIndex) continue;
+        size_t drawn = 0, unseen = 0;
+        for (size_t t = 0; t < group.triMopyFlags.size() && t * 3 + 2 < group.collisionIndices.size(); ++t) {
+            if (std::abs(group.triNormals[t].z) >= kWallMaxAbsNormalZ) continue;
+            glm::vec2 centre(0.0f);
+            for (size_t k = 0; k < 3; ++k) centre += glm::vec2(group.collisionVertices[group.collisionIndices[t * 3 + k]]);
+            centre /= 3.0f;
+            if (glm::dot(centre - f.at, centre - f.at) > f.radius * f.radius) continue;
+            uint8_t& flags = group.triMopyFlags[t];
+            if (flags & 0x20) {
+                flags |= 0x08;
+                ++drawn;
+            } else if (flags & 0x08) {
+                flags = 0x04;
+                ++unseen;
+            }
+        }
+        LOG_INFO("WMO fixups: ", drawn, " drawn walls made solid in place of ", unseen, " unseen");
+    }
+}
+
+const WMORenderer::BuildingFixups* WMORenderer::fixupsFor(const pipeline::WMOModel& model) {
     struct Building {
         uint32_t wmoId = 0, materials = 0, groups = 0, doodads = 0;
         std::string name;
-        std::vector<ObjectFixup> moves;
+        BuildingFixups fixups;
     };
     static const std::vector<Building> table = [] {
         std::vector<Building> buildings;
@@ -4710,10 +4734,14 @@ const std::vector<WMORenderer::ObjectFixup>* WMORenderer::fixupsFor(const pipeli
                 if (ls >> f.model >> f.at.x >> f.at.y >> f.at.z >> f.reach >> f.move.x >> f.move.y >> f.move.z) {
                     std::transform(f.model.begin(), f.model.end(), f.model.begin(),
                                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    buildings.back().moves.push_back(std::move(f));
+                    buildings.back().fixups.moves.push_back(std::move(f));
                 } else {
                     LOG_WARNING("WMO fixups: not understood: ", line);
                 }
+            } else if (key == "solid" && !buildings.empty()) {
+                SolidFixup f;
+                if (ls >> f.group >> f.at.x >> f.at.y >> f.radius) buildings.back().fixups.solids.push_back(f);
+                else LOG_WARNING("WMO fixups: not understood: ", line);
             }
         }
         return buildings;
@@ -4723,8 +4751,9 @@ const std::vector<WMORenderer::ObjectFixup>* WMORenderer::fixupsFor(const pipeli
             b.doodads != model.nDoodadDefs) {
             continue;
         }
-        LOG_INFO("WMO fixups: ", b.name, " is the model with ", b.moves.size(), " lines");
-        return &b.moves;
+        LOG_INFO("WMO fixups: ", b.name, " is the model with ", b.fixups.moves.size() + b.fixups.solids.size(),
+                 " lines");
+        return &b.fixups;
     }
     return nullptr;
 }
@@ -4737,7 +4766,7 @@ bool WMORenderer::objectFixupAt(const glm::vec3& worldPos, const std::string& mo
         auto it = loadedModels.find(instance.modelId);
         if (it == loadedModels.end() || !it->second.fixups) continue;
         const glm::vec3 local = glm::vec3(instance.invModelMatrix * glm::vec4(worldPos, 1.0f));
-        for (const ObjectFixup& f : *it->second.fixups) {
+        for (const ObjectFixup& f : it->second.fixups->moves) {
             const glm::vec3 d = local - f.at;
             if (glm::dot(d, d) > f.reach * f.reach || modelFile.find(f.model) == std::string::npos) continue;
             move = glm::mat3(instance.modelMatrix) * f.move;
