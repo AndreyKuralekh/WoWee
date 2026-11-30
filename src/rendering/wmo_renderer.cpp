@@ -2860,7 +2860,11 @@ int WMORenderer::findCameraGroup(const ModelData& model, const glm::vec3& localP
         // camera standing in the street behind the inn found the cellar floor
         // far below, was taken to be in the cellar, and the portal walk drew the
         // rooms from there and hid the street - the inn seen inside out.
-        if (interior && !roofed) continue;
+        // Not a place lit from outside (0x40): a quarter of Stormwind is an
+        // interior group open to the sky, and refused for that the whole city
+        // was drawn - the back of the gate's other front over the gate.
+        constexpr uint32_t kExteriorLit = 0x40;
+        if (interior && !(g.groupFlags & kExteriorLit) && !roofed) continue;
         // The nearest floor wins; at the same floor (a doorway's threshold,
         // shared by the room and the street) the interior does.
         if (gap < bestGap - 0.05f || (std::abs(gap - bestGap) <= 0.05f && interior && !bestInterior)) {
