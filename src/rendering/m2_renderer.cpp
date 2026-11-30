@@ -3067,6 +3067,21 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                 }
                 if (batch.transparencyIndex < model.textureWeightLookup.size()) {
                     const uint16_t trackIndex = model.textureWeightLookup[batch.transparencyIndex];
+                    // Nothing but zeroes, in every sequence and none elsewhere:
+                    // not a start from nothing but a layer never seen - a
+                    // marker of a place, with any texture on it.
+                    if (trackIndex < model.textureWeightTracks.size()) {
+                        const auto& sequences = model.textureWeightTracks[trackIndex].sequences;
+                        const bool neverSeen = !sequences.empty() &&
+                            std::all_of(sequences.begin(), sequences.end(), [](const auto& keys) {
+                                return !keys.floatValues.empty() &&
+                                       std::all_of(keys.floatValues.begin(), keys.floatValues.end(),
+                                                   [](float v) { return v <= 0.001f; });
+                            });
+                        // Not a portal's: its particles are not drawn here, and this
+                        // layer is what it is drawn from instead.
+                        if (neverSeen && !gpuModel.isInstancePortal) bgpu.batchOpacity = 0.0f;
+                    }
                     if (trackIndex < model.textureWeightTracks.size() &&
                         animates(model.textureWeightTracks[trackIndex])) {
                         bgpu.weightTrack = std::make_shared<const pipeline::M2AnimationTrack>(
