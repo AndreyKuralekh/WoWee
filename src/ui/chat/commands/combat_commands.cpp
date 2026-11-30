@@ -6,6 +6,7 @@
 #include "ui/chat_panel.hpp"
 #include "game/game_handler.hpp"
 #include "game/inventory.hpp"
+#include "game/spell_classification.hpp"
 #include <imgui.h>
 #include <algorithm>
 #include <cctype>
@@ -33,10 +34,7 @@ uint32_t resolveSpellByName(game::GameHandler& gh, const std::string& spellArg, 
             std::string rankStr = spellArg.substr(rankPos + 1);
             auto closePos = rankStr.find(')');
             if (closePos != std::string::npos) rankStr = rankStr.substr(0, closePos);
-            for (char& c : rankStr) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (rankStr.rfind("rank ", 0) == 0) {
-                try { requestedRank = std::stoi(rankStr.substr(5)); } catch (...) {}
-            }
+            if (const int rank = game::spellclass::rankValue(rankStr); rank > 0) requestedRank = rank;
             spellName = spellArg.substr(0, rankPos);
             while (!spellName.empty() && spellName.back() == ' ') spellName.pop_back();
         }
@@ -54,15 +52,7 @@ uint32_t resolveSpellByName(game::GameHandler& gh, const std::string& spellArg, 
         for (char& c : sLow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         if (sLow != spellNameLower) continue;
 
-        int sRank = 0;
-        const std::string& rk = gh.getSpellRank(sid);
-        if (!rk.empty()) {
-            std::string rLow = rk;
-            for (char& c : rLow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (rLow.rfind("rank ", 0) == 0) {
-                try { sRank = std::stoi(rLow.substr(5)); } catch (...) {}
-            }
-        }
+        const int sRank = game::spellclass::rankValue(gh.getSpellRank(sid));
         if (requestedRank >= 0) {
             if (sRank == requestedRank) return sid;
         } else {
@@ -136,10 +126,7 @@ public:
                 std::string rs = spellArg.substr(rp + 1);
                 auto cp = rs.find(')');
                 if (cp != std::string::npos) rs = rs.substr(0, cp);
-                for (char& c : rs) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                if (rs.rfind("rank ", 0) == 0) {
-                    try { reqRank = std::stoi(rs.substr(5)); } catch (...) {}
-                }
+                if (const int rank = game::spellclass::rankValue(rs); rank > 0) reqRank = rank;
             }
             game::MessageChatData sysMsg;
             sysMsg.type = game::ChatType::SYSTEM;

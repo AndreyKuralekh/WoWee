@@ -3,6 +3,7 @@
 #include "game/shapeshift_forms.hpp"
 #include "addons/lua_api_helpers.hpp"
 #include "game/item_text.hpp"
+#include "game/spell_classification.hpp"
 #include "addons/lua_engine.hpp"
 #include "core/logger.hpp"
 #include <set>
@@ -19,8 +20,8 @@ namespace {
 /// picking the wrong one is silent - the spell goes off, it is simply the
 /// rank-one version.
 ///
-/// Rank arrives from the DBC as text, "Rank 4", so the number is parsed out of
-/// it. A spell with no rank string, which is most of them, sorts as rank zero:
+/// Rank arrives from the DBC as text in the client's language, "Rank 4", so the
+/// number is parsed out of it. A spell with no rank string, which is most of them, sorts as rank zero:
 /// right, because it is the only one of its name.
 uint32_t highestKnownRankByName(game::GameHandler* gh, const std::string& name) {
     std::string wanted(name);
@@ -33,15 +34,7 @@ uint32_t highestKnownRankByName(game::GameHandler* gh, const std::string& name) 
         toLowerInPlace(known);
         if (known != wanted) continue;
 
-        int rank = 0;
-        const std::string& rankText = gh->getSpellRank(sid);
-        if (!rankText.empty()) {
-            std::string lowered = rankText;
-            toLowerInPlace(lowered);
-            if (lowered.rfind("rank ", 0) == 0) {
-                try { rank = std::stoi(lowered.substr(5)); } catch (...) {}
-            }
-        }
+        const int rank = game::spellclass::rankValue(gh->getSpellRank(sid));
         if (rank > bestRank) { bestRank = rank; bestId = sid; }
     }
     return bestId;
