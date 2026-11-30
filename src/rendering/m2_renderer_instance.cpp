@@ -25,6 +25,15 @@
 namespace wowee {
 namespace rendering {
 
+// Whether a model without collision geometry of its own is to be walked through
+// rather than given its bounding box for one. The name says so for some, and
+// for a server's object its absence does: what the server only marks a place
+// with - a forge's, unseen, as wide as the smithy - pushed whoever stood in it.
+static bool boxBlocksNothing(const M2Instance& instance, const M2ModelGPU& model, bool authoredCollision) {
+    return !authoredCollision && (model.collisionNoBlock || instance.isGameObject);
+}
+
+
 // Thread-local scratch buffers for collision queries (moved from header to
 // avoid inline thread_local TLS init linker errors on Windows ARM64 / LLD).
 namespace m2_internal {
@@ -1176,7 +1185,7 @@ void M2Renderer::debugDumpFloorCandidatesAt(float glX, float glY, float glZ) con
         const M2ModelGPU* model = instance.cachedModel;
         const bool authored = model && model->collision.valid();
         if (!rejected && model) {
-            if ((model->collisionNoBlock && !authored) || model->isInvisibleTrap ||
+            if (boxBlocksNothing(instance, *model, authored) || model->isInvisibleTrap ||
                 model->isSpellEffect) {
                 rejected = "classified as non-blocking";
             }
@@ -1288,7 +1297,7 @@ std::optional<float> M2Renderer::getFloorHeight(float glX, float glY, float glZ,
         // through. Every bush and rug beside it ships zero collision triangles,
         // so they stay soft on their own evidence and need no rule at all.
         const bool authoredCollision = model.collision.valid();
-        if ((model.collisionNoBlock && !authoredCollision) ||
+        if (boxBlocksNothing(instance, model, authoredCollision) ||
             model.isInvisibleTrap || model.isSpellEffect) continue;
         if (instance.skipCollision) continue;
 
@@ -1473,7 +1482,7 @@ bool M2Renderer::checkCollision(const glm::vec3& from, const glm::vec3& to,
         // through. Every bush and rug beside it ships zero collision triangles,
         // so they stay soft on their own evidence and need no rule at all.
         const bool authoredCollision = model.collision.valid();
-        if ((model.collisionNoBlock && !authoredCollision) ||
+        if (boxBlocksNothing(instance, model, authoredCollision) ||
             model.isInvisibleTrap || model.isSpellEffect) continue;
         if (instance.skipCollision || instance.skipWallCollision) continue;
         if (instance.scale <= 0.001f) continue;
@@ -1779,7 +1788,7 @@ float M2Renderer::raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3&
         // through. Every bush and rug beside it ships zero collision triangles,
         // so they stay soft on their own evidence and need no rule at all.
         const bool authoredCollision = model.collision.valid();
-        if ((model.collisionNoBlock && !authoredCollision) ||
+        if (boxBlocksNothing(instance, model, authoredCollision) ||
             model.isInvisibleTrap || model.isSpellEffect) continue;
         glm::vec3 localMin, localMax;
         getTightCollisionBounds(model, localMin, localMax);
