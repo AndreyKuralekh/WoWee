@@ -11,7 +11,19 @@
 #include <ranges>
 #include "core/local_time.hpp"
 #include "core/log_privacy.hpp"
+#include <condition_variable>
 #include <cstdio>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 #ifdef __ANDROID__
 #include <android/log.h>
 #endif
@@ -28,6 +40,100 @@ Logger& Logger::getInstance() {
 }
 
 namespace {
+
+/// The lines on their way to a console window, written there by a thread.
+///
+/// A console takes about ten milliseconds a line on Windows, all of it on
+/// whoever logged: nine diseased wolves each saying once in four seconds that
+/// their effect had begun was a frame of ninety. Only for a window: to a file
+/// or a pipe a line costs nothing and stays in step with whatever else a tool
+/// prints.
+class ConsoleEcho {
+public:
+    /// Null once it has been destroyed at exit; a later line is written as it
+    /// comes.
+    static ConsoleEcho* get() {
+        static ConsoleEcho echo;
+        return alive() ? &echo : nullptr;
+    }
+
+    static bool toWindow() {
+#ifdef _WIN32
+        static const bool window = _isatty(_fileno(stdout)) != 0;
+#else
+        static const bool window = isatty(fileno(stdout)) != 0;
+#endif
+        return window;
+    }
+
+    void put(std::string line) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // The file has every line; a window that cannot keep up skips some.
+        if (waiting_.size() >= kMostWaiting) {
+            ++skipped_;
+            return;
+        }
+        waiting_.push_back(std::move(line));
+        wake_.notify_one();
+    }
+
+    /// All of it written, before the process goes down.
+    void drain() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        drained_.wait_for(lock, std::chrono::seconds(2), [this] { return waiting_.empty() && !writing_; });
+    }
+
+private:
+    static constexpr size_t kMostWaiting = 2000;
+
+    ConsoleEcho() : thread_([this] { run(); }) { alive() = true; }
+    ~ConsoleEcho() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_one();
+        if (thread_.joinable()) thread_.join();
+        alive() = false;
+    }
+
+    static std::atomic<bool>& alive() {
+        static std::atomic<bool> value{false};
+        return value;
+    }
+
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            wake_.wait(lock, [this] { return stop_ || !waiting_.empty(); });
+            if (waiting_.empty()) return;  // told to stop, with nothing left
+            std::vector<std::string> lines = std::move(waiting_);
+            waiting_.clear();
+            const size_t skipped = std::exchange(skipped_, 0);
+            writing_ = true;
+            lock.unlock();
+            std::string text;
+            for (const std::string& line : lines) {
+                text += line;
+                text += '\n';
+            }
+            if (skipped != 0) text += "(" + std::to_string(skipped) + " lines not shown here; the log file has them)\n";
+            std::cout << text << std::flush;
+            lock.lock();
+            writing_ = false;
+            if (waiting_.empty()) drained_.notify_all();
+        }
+    }
+
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    std::condition_variable drained_;
+    std::vector<std::string> waiting_;
+    size_t skipped_ = 0;
+    bool writing_ = false;
+    bool stop_ = false;
+    std::thread thread_;  // last: it uses the rest
+};
 
 /// Where to write when the working directory will not take a log.
 ///
@@ -187,7 +293,13 @@ void Logger::emitLineLocked(LogLevel level, const std::string& rawMessage) {
     line << "] " << message;
 
     if (echoToStdout_) {
-        std::cout << line.str() << '\n';
+        ConsoleEcho* window = ConsoleEcho::toWindow() ? ConsoleEcho::get() : nullptr;
+        if (window) {
+            window->put(line.str());
+            if (level >= LogLevel::FATAL) window->drain();
+        } else {
+            std::cout << line.str() << '\n';
+        }
     }
 #ifdef __ANDROID__
     // stdout goes nowhere on Android and the file has to be pulled off the

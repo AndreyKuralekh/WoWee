@@ -383,7 +383,7 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
 
             // Diagnostic: log first particle birth per spell effect instance
             if (gpu.isSpellEffect && inst.particles.size() == 1) {
-                LOG_INFO("SpellEffect: first particle for '", gpu.name,
+                LOG_DEBUG("SpellEffect: first particle for '", gpu.name,
                          "' pos=(", p.position.x, ",", p.position.y, ",", p.position.z,
                          ") rate=", rate, " life=", life,
                          " bone=", em.bone, " boneCount=", inst.boneMatrices.size(),
