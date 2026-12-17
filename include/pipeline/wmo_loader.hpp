@@ -253,6 +253,10 @@ struct DoodadRoomLight {
 // groups, which keep the sun. Needs the groups loaded (their MODR lists).
 std::vector<DoodadRoomLight> doodadRoomLights(const WMOModel& model);
 
+/// Which doodads stand in a room, alone: doodadRoomLights' inRoom without the
+/// light, which walks a room's every vertex for every doodad in it.
+std::vector<bool> doodadsInRooms(const WMOModel& model);
+
 // Lit at least as the walls round it are: `wall` is the room's baked vertex
 // light there (as the room shader draws it, the loader's halving undone). A
 // building replaced with a later one's (the Reforged houses of Goldshire)

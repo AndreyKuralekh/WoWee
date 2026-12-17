@@ -237,7 +237,12 @@ void TerrainManager::update(const Camera& camera, float deltaTime) {
     // Always drain a bounded batch of pending unloads each frame - same
     // frame-spike rationale as processReadyTiles() above.
     const auto tUnloadStart = clock::now();
-    processPendingUnloads();
+    // Not on top of a frame that has finalized: one tile is ten milliseconds of
+    // each. But a queue that grows waits for no such frame - its tiles hold
+    // their memory until they go.
+    constexpr float kIdleReadyMs = 2.0f;
+    constexpr size_t kMostTilesWaiting = 12;
+    if (readyMs < kIdleReadyMs || pendingUnloadQueue_.size() > kMostTilesWaiting) processPendingUnloads();
     unloadMs = elapsedMs(tUnloadStart, clock::now());
 
     timeSinceLastUpdate += deltaTime;
@@ -915,6 +920,13 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                 if (ready.modelId == 0) ready.modelId = 1;
                 ready.uniqueId = placement.uniqueId;
                 ready.model = std::move(wmoModel);
+                // Only where it will be uploaded: not a building the renderer
+                // has, or that another placement of this tile brings.
+                if (wmoRenderer && !wmoAlreadyPrepared && !wmoRenderer->isModelLoadedAnyThread(ready.modelId) &&
+                    std::none_of(pending->wmoModels.begin(), pending->wmoModels.end(),
+                                 [&](const PendingTile::WMOReady& other) { return other.modelId == ready.modelId; })) {
+                    ready.groups = WMORenderer::prepareGroups(ready.model);
+                }
                 ready.position = pos;
                 ready.rotation = rot;
                 ready.scale = placement.scale > 0
@@ -1046,7 +1058,13 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             }
             const size_t kModelsPerStep = workersIdle ? 6 : 4;
             size_t uploaded = 0;
+            const auto modelsStart = std::chrono::steady_clock::now();
             while (ft.m2ModelIndex < pending->m2Models.size() && uploaded < kModelsPerStep) {
+                // One can take four milliseconds, so the count alone is no bound.
+                if (uploaded > 0 && std::chrono::duration<float, std::milli>(
+                        std::chrono::steady_clock::now() - modelsStart).count() >= std::min(4.0f, stepBudgetMs_)) {
+                    break;
+                }
                 auto& m2Ready = pending->m2Models[ft.m2ModelIndex];
                 if (m2Renderer->loadModel(m2Ready.model, m2Ready.modelId)) {
                     ft.uploadedM2ModelIds.insert(m2Ready.modelId);
@@ -1133,7 +1151,6 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             // steps: a 286-group WMO took 131ms to upload in one go, against
             // this phase's 8ms budget. Uploading two per step when the workers
             // were idle only doubled that worst case.
-            constexpr float kWmoGroupBudgetMs = 6.0f;
             while (ft.wmoModelIndex < pending->wmoModels.size()) {
                 auto& wmoReady = pending->wmoModels[ft.wmoModelIndex];
                 if (wmoReady.uniqueId != 0 && placedWmoIds.count(wmoReady.uniqueId)) {
@@ -1141,10 +1158,11 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
                     continue;
                 }
                 const auto result = wmoRenderer->loadModelIncremental(
-                    wmoReady.model, wmoReady.modelId, kWmoGroupBudgetMs);
+                    wmoReady.model, wmoReady.modelId, stepBudgetMs_, wmoReady.groups.get());
                 if (result == WMORenderer::ModelLoadResult::InProgress) {
                     break;  // same model resumes on the next call
                 }
+                wmoReady.groups.reset();
                 ft.wmoModelIndex++;  // Complete or Failed - either way, move on
                 break;               // one model per step
             }
@@ -1239,7 +1257,12 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
             m2Renderer->setPredecodedBLPCache(&pending->preloadedM2Textures);
             constexpr size_t kDoodadsPerStep = 4;
             size_t uploaded = 0;
+            const auto doodadsStart = std::chrono::steady_clock::now();
             while (ft.wmoDoodadIndex < pending->wmoDoodads.size() && uploaded < kDoodadsPerStep) {
+                if (uploaded > 0 && std::chrono::duration<float, std::milli>(
+                        std::chrono::steady_clock::now() - doodadsStart).count() >= std::min(4.0f, stepBudgetMs_)) {
+                    break;
+                }
                 auto& doodad = pending->wmoDoodads[ft.wmoDoodadIndex];
                 if (!m2Renderer->loadModel(doodad.model, doodad.modelId)) {
                     ft.wmoDoodadIndex++;
@@ -1253,9 +1276,10 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
                 uint32_t wmoDoodadInstId = m2Renderer->createInstanceWithMatrix(
                     doodad.modelId, doodad.modelMatrix, doodad.worldPosition);
                 if (wmoDoodadInstId) {
-                    // WMO doodads should not add duplicate/over-aggressive wall
-                    // blocking, but structural doodads such as Exodarplatform01
-                    // carry the only authored floor for their walkable ramps.
+                    // WMO doodads block with their own mesh and no box, which
+                    // closed doorways; and structural doodads such as
+                    // Exodarplatform01 carry the only authored floor for their
+                    // walkable ramps.
                     m2Renderer->setSkipWallCollision(wmoDoodadInstId, true);
                     if (doodad.inRoom) {
                         m2Renderer->setInstanceRoomLight(wmoDoodadInstId, doodad.roomAmbient, doodad.roomDirect,
@@ -1437,6 +1461,18 @@ void TerrainManager::workerLoop() {
     LOG_INFO("Terrain worker thread stopped");
 }
 
+namespace {
+
+/// What a tile was made from - its models, its decoded pictures, nothing of
+/// the GPU's - freed away from this thread: up to 27 ms for a heavy one.
+/// Reset inside, so it ends there whoever lets go of the task last.
+void freeElsewhere(std::shared_ptr<PendingTile> pending) {
+    if (!pending) return;
+    core::ThreadPool::reaper().submit([tile = std::move(pending)]() mutable { tile.reset(); });
+}
+
+} // namespace
+
 void TerrainManager::processReadyTiles() {
     ZoneScopedN("TerrainManager::processReadyTiles");
     // Move newly ready tiles into the finalizing deque.
@@ -1499,6 +1535,8 @@ void TerrainManager::processReadyTiles() {
         auto& ft = finalizingTiles_.front();
         const auto phaseBefore = ft.phase;
         const auto stepStart = std::chrono::steady_clock::now();
+        stepBudgetMs_ = std::clamp(budgetMs - std::chrono::duration<float, std::milli>(stepStart - budgetStart).count(),
+                                   1.0f, kStepBudgetMs);
         bool done = advanceFinalization(ft);
         const float stepMs = std::chrono::duration<float, std::milli>(
             std::chrono::steady_clock::now() - stepStart).count();
@@ -1522,12 +1560,15 @@ void TerrainManager::processReadyTiles() {
             }
         }
         if (done) {
+            freeElsewhere(std::move(ft.pending));
             finalizingTiles_.pop_front();
         }
         float elapsed = std::chrono::duration<float, std::milli>(
             std::chrono::steady_clock::now() - budgetStart).count();
         if (elapsed >= budgetMs) break;
     }
+
+    stepBudgetMs_ = kStepBudgetMs;
 
     if (vkCtx) vkCtx->endUploadBatch();  // Async - submits but doesn't wait
 }
@@ -1591,6 +1632,7 @@ void TerrainManager::processOneReadyTile() {
 
         auto& ft = finalizingTiles_.front();
         while (!advanceFinalization(ft)) {}
+        freeElsewhere(std::move(ft.pending));
         finalizingTiles_.pop_front();
 
         if (vkCtx) vkCtx->endUploadBatchSync();  // Sync - load screen needs data ready

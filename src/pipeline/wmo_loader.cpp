@@ -757,9 +757,29 @@ bool WMOLoader::loadGroup(const std::vector<uint8_t>& groupData,
     return !group.vertices.empty() && !group.indices.empty();
 }
 
+namespace {
+
+/// A group lit from within: indoors, and the sky does not light it as well.
+bool isRoomGroup(const WMOGroup& group) {
+    constexpr uint32_t kExterior = 0x8, kExteriorLit = 0x40, kInterior = 0x2000;
+    return !(group.flags & kExterior) && (group.flags & kInterior) && !(group.flags & kExteriorLit);
+}
+
+} // namespace
+
+std::vector<bool> doodadsInRooms(const WMOModel& model) {
+    std::vector<bool> out(model.doodads.size(), false);
+    for (const auto& group : model.groups) {
+        if (!isRoomGroup(group)) continue;
+        for (uint16_t ref : group.doodadRefs) {
+            if (ref < out.size()) out[ref] = true;
+        }
+    }
+    return out;
+}
+
 std::vector<DoodadRoomLight> doodadRoomLights(const WMOModel& model) {
     std::vector<DoodadRoomLight> out(model.doodads.size());
-    constexpr uint32_t kExterior = 0x8, kExteriorLit = 0x40, kInterior = 0x2000;
     // The interior's fixed light when no light of the building is near:
     // from above and a little aside, as the client's default interior sun.
     const glm::vec3 kFromAbove = glm::normalize(glm::vec3(0.30822f, 0.30822f, 0.9f));
@@ -767,7 +787,7 @@ std::vector<DoodadRoomLight> doodadRoomLights(const WMOModel& model) {
     constexpr uint32_t kHasVertexColors = 0x4;
     size_t roomDoodads = 0, litByWalls = 0;
     for (const auto& group : model.groups) {
-        if ((group.flags & kExterior) || !(group.flags & kInterior) || (group.flags & kExteriorLit)) continue;
+        if (!isRoomGroup(group)) continue;
         for (uint16_t ref : group.doodadRefs) {
             if (ref >= model.doodads.size()) continue;
             const auto& doodad = model.doodads[ref];

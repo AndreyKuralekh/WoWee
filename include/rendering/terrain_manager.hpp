@@ -27,7 +27,7 @@ namespace wowee {
 
 namespace pipeline { class AssetManager; }
 namespace audio { class AmbientSoundManager; }
-namespace rendering { class TerrainRenderer; class Camera; class WaterRenderer; class M2Renderer; class WMORenderer; }
+namespace rendering { class TerrainRenderer; class Camera; class WaterRenderer; class M2Renderer; class WMORenderer; struct WMOPreparedGroups; }
 
 namespace rendering {
 
@@ -99,6 +99,7 @@ struct PendingTile {
         uint32_t modelId;
         uint32_t uniqueId;
         pipeline::WMOModel model;
+        std::shared_ptr<WMOPreparedGroups> groups;  // computed by the worker, taken as they are uploaded
         glm::vec3 position;
         glm::vec3 rotation;
         float scale = 1.0f;
@@ -552,6 +553,10 @@ private:
 
     // Tiles currently being incrementally finalized across frames
     std::deque<FinalizingTile> finalizingTiles_;
+    /// The longest a step of finalizing may go on starting work, in
+    /// milliseconds: what is left of the frame's budget, where there is one.
+    float stepBudgetMs_ = kStepBudgetMs;
+    static constexpr float kStepBudgetMs = 6.0f;
 
     struct GroundEffectEntry {
         std::array<uint32_t, 4> doodadIds{{0, 0, 0, 0}};

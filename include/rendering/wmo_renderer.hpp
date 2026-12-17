@@ -13,6 +13,7 @@
 #include <glm/glm.hpp>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -37,6 +38,8 @@ class M2Renderer;
 class RtScene;
 class VkContext;
 class VkTexture;
+struct WMOVertex;
+struct WMOPreparedGroups;
 
 /**
  * WMO (World Model Object) Renderer (Vulkan)
@@ -94,7 +97,18 @@ public:
     /// the same arguments; a single large model can otherwise take over a
     /// hundred milliseconds, which lands as a visible hitch when terrain
     /// streaming finalises a tile.
-    ModelLoadResult loadModelIncremental(const pipeline::WMOModel& model, uint32_t id, float budgetMs);
+    /// With groups prepared by prepareGroups, what is left is the upload; each
+    /// is taken out of there as it is used.
+    ModelLoadResult loadModelIncremental(const pipeline::WMOModel& model, uint32_t id, float budgetMs,
+                                         WMOPreparedGroups* prepared = nullptr);
+
+    /// What a group needs that is not the GPU's: its vertices with tangents,
+    /// its collision geometry and the grid over it. Any thread - fifteen
+    /// milliseconds for a large group, which the main one has not got.
+    static std::shared_ptr<WMOPreparedGroups> prepareGroups(const pipeline::WMOModel& model);
+
+    /// As isModelLoaded, from any thread.
+    bool isModelLoadedAnyThread(uint32_t id) const;
 
     /**
      * Check if a WMO model is currently resident in the renderer
@@ -741,6 +755,7 @@ private:
         // rather than the decode, which the worker already did.
         size_t nextTextureIndex = 0;
         size_t nextGroupIndex = 0;
+        size_t nextMergeGroup = 0;  // and the next to have its batches built, after them
         uint32_t loadedGroups = 0;
 
         [[nodiscard]] uint32_t getTotalTriangles() const {
@@ -814,6 +829,12 @@ private:
      * Create GPU resources for a WMO group
      */
     bool createGroupResources(const pipeline::WMOGroup& group, GroupResources& resources, uint32_t groupFlags = 0);
+    /// Its two halves: what is computed, on any thread, and what is uploaded.
+    static bool prepareGroup(const pipeline::WMOGroup& group, GroupResources& resources, uint32_t groupFlags,
+                             std::vector<WMOVertex>& vertices);
+    void uploadGroup(const pipeline::WMOGroup& group, GroupResources& resources,
+                     const std::vector<WMOVertex>& vertices);
+    friend struct WMOPreparedGroups;
 
     /**
      * Check if group is visible in frustum
@@ -1023,6 +1044,8 @@ private:
 
     // Loaded models (modelId -> ModelData)
     std::unordered_map<uint32_t, ModelData> loadedModels;
+    mutable std::mutex loadedIdsMutex_;
+    std::unordered_set<uint32_t> loadedIds_;  // its keys, for other threads
     // Models part-way through an incremental load; moved into loadedModels once
     // every group is uploaded, so a half-built model is never rendered.
     std::unordered_map<uint32_t, ModelData> loadingModels_;

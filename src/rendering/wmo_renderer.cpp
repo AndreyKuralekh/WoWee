@@ -324,6 +324,10 @@ void WMORenderer::shutdown() {
     // - and nothing to call it on either, which is what this used to try.
     if (!vkCtx_) {
         loadedModels.clear();
+        {
+            std::lock_guard<std::mutex> lock(loadedIdsMutex_);
+            loadedIds_.clear();
+        }
         instances.clear();
         spatialGrid.clear();
         instanceIndexById.clear();
@@ -363,6 +367,10 @@ void WMORenderer::shutdown() {
     if (flatNormalTexture_) { flatNormalTexture_->destroy(device, allocator); flatNormalTexture_.reset(); }
 
     loadedModels.clear();
+    {
+        std::lock_guard<std::mutex> lock(loadedIdsMutex_);
+        loadedIds_.clear();
+    }
     instances.clear();
     spatialGrid.clear();
     instanceIndexById.clear();
@@ -392,6 +400,24 @@ void WMORenderer::shutdown() {
     initialized_ = false;
 }
 
+struct WMOPreparedGroups {
+    struct Group {
+        WMORenderer::GroupResources resources;
+        std::vector<WMOVertex> vertices;  // empty once taken
+    };
+    std::vector<Group> groups;  // as the model's
+};
+
+std::shared_ptr<WMOPreparedGroups> WMORenderer::prepareGroups(const pipeline::WMOModel& model) {
+    auto out = std::make_shared<WMOPreparedGroups>();
+    out->groups.resize(model.groups.size());
+    for (size_t i = 0; i < model.groups.size(); ++i) {
+        auto& into = out->groups[i];
+        if (!prepareGroup(model.groups[i], into.resources, model.groups[i].flags, into.vertices)) into.vertices.clear();
+    }
+    return out;
+}
+
 bool WMORenderer::loadModel(const pipeline::WMOModel& model, uint32_t id) {
     // No budget: run to completion, which is what callers outside terrain
     // streaming expect.
@@ -403,7 +429,12 @@ bool WMORenderer::loadModel(const pipeline::WMOModel& model, uint32_t id) {
 }
 
 WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
-        const pipeline::WMOModel& model, uint32_t id, float budgetMs) {
+        const pipeline::WMOModel& model, uint32_t id, float budgetMs, WMOPreparedGroups* prepared) {
+    const auto callStart = std::chrono::steady_clock::now();
+    const auto overBudget = [&]() {
+        return budgetMs > 0.0f && std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - callStart).count() >= budgetMs;
+    };
     if (!model.isValid()) {
         core::Logger::getInstance().error("Cannot load invalid WMO model");
         return ModelLoadResult::Failed;
@@ -598,22 +629,19 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     // Create GPU resources for each group, a bounded number per call. A model
     // with hundreds of groups would otherwise upload them all in one step: the
     // worst measured was 286 groups at 131ms, against an 8ms budget.
-    const auto groupStart = std::chrono::steady_clock::now();
+    bool worked = false;  // this call; one that did nothing would never end
     for (size_t gi = modelData.nextGroupIndex; gi < model.groups.size(); gi++) {
-        if (budgetMs > 0.0f) {
-            const float spent = std::chrono::duration<float, std::milli>(
-                std::chrono::steady_clock::now() - groupStart).count();
-            if (spent >= budgetMs && gi + 1 < model.groups.size()) {
-                // Resume AT this group, not after it. Marking it done before
-                // deciding whether to stop dropped one group on the floor at
-                // every budget break, and a dropped group is a missing piece of
-                // the building - the interior floors past a doorway in
-                // Stormwind, on a model big enough to break several times.
-                modelData.nextGroupIndex = gi;
-                vkCtx_->endUploadBatch();
-                return ModelLoadResult::InProgress;
-            }
+        if (worked && overBudget()) {
+            // Resume AT this group, not after it. Marking it done before
+            // deciding whether to stop dropped one group on the floor at
+            // every budget break, and a dropped group is a missing piece of
+            // the building - the interior floors past a doorway in
+            // Stormwind, on a model big enough to break several times.
+            modelData.nextGroupIndex = gi;
+            vkCtx_->endUploadBatch();
+            return ModelLoadResult::InProgress;
         }
+        worked = true;
         modelData.nextGroupIndex = gi + 1;
         const auto& wmoGroup = model.groups[gi];
         // Skip empty groups
@@ -622,8 +650,18 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
         }
 
         GroupResources resources;
-        if (createGroupResources(wmoGroup, resources, wmoGroup.flags)) {
-            if (modelData.fixups) makeSolid(*modelData.fixups, gi, resources);
+        auto* ready = prepared && gi < prepared->groups.size() ? &prepared->groups[gi] : nullptr;
+        bool created = false;
+        if (ready && !ready->vertices.empty()) {
+            resources = std::move(ready->resources);
+            uploadGroup(wmoGroup, resources, ready->vertices);
+            std::vector<WMOVertex>().swap(ready->vertices);
+            created = true;
+        } else {
+            created = createGroupResources(wmoGroup, resources, wmoGroup.flags);
+        }
+        if (created && modelData.fixups) makeSolid(*modelData.fixups, gi, resources);
+        if (created) {
             // Detect distance-only LOD/exterior shell groups:
             // 1. Very low vertex count (<100) - portal connectors, tiny shells
             // 2. ALWAYS_DRAW (0x10000) with low verts - distant LOD stand-ins
@@ -654,7 +692,7 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
                 isStormwindCathedralShell) {
                 resources.isLOD = true;
             }
-            modelData.groups.push_back(resources);
+            modelData.groups.push_back(std::move(resources));
             modelData.loadedGroups++;
         }
     }
@@ -667,8 +705,14 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     }
 
     // Build pre-merged batches for each group (texture-sorted for efficient rendering)
-    size_t mergeGroupIndex = 0;
-    for (auto& groupRes : modelData.groups) {
+    for (; modelData.nextMergeGroup < modelData.groups.size();) {
+        if (worked && overBudget()) {
+            vkCtx_->endUploadBatch();
+            return ModelLoadResult::InProgress;
+        }
+        worked = true;
+        const size_t mergeGroupIndex = modelData.nextMergeGroup++;
+        auto& groupRes = modelData.groups[mergeGroupIndex];
         // The group this one was uploaded from, for the vertices a batch draws.
         // Only used to measure cloth; a mismatch leaves banners still rather
         // than swaying the wrong triangles.
@@ -677,7 +721,6 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
             model.groups[mergeGroupIndex].batches.size() == groupRes.batches.size()) {
             srcGroup = &model.groups[mergeGroupIndex];
         }
-        ++mergeGroupIndex;
         // Use pointer value as key for batching
         struct BatchKey {
             uintptr_t texPtr;
@@ -1016,6 +1059,13 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
 
     vkCtx_->endUploadBatch();
 
+    // What is left is one step: with the copy for ray tracing, several
+    // milliseconds of it, so never on top of a call that has used its time.
+    if (worked && budgetMs > 0.0f && std::chrono::duration<float, std::milli>(
+            std::chrono::steady_clock::now() - callStart).count() >= budgetMs * 0.3f) {
+        return ModelLoadResult::InProgress;
+    }
+
     // Copy portal data for visibility culling
     modelData.portalVertices = model.portalVertices;
     for (const auto& portal : model.portals) {
@@ -1072,7 +1122,7 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     // Store doodad templates (M2 models placed in WMO) for instancing later
     if (!model.doodadSets.empty() && !model.doodads.empty()) {
         const auto& doodadSet = model.doodadSets[0];  // Use first doodad set
-        const std::vector<pipeline::DoodadRoomLight> roomLights = pipeline::doodadRoomLights(model);
+        const std::vector<bool> inRoom = pipeline::doodadsInRooms(model);
         for (uint32_t di = 0; di < doodadSet.count; di++) {
             uint32_t doodadIdx = doodadSet.startIndex + di;
             if (doodadIdx >= model.doodads.size()) break;
@@ -1098,7 +1148,7 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
             DoodadTemplate doodadTemplate;
             doodadTemplate.m2Path = m2Path;
             doodadTemplate.localTransform = localTransform;
-            doodadTemplate.inRoom = doodadIdx < roomLights.size() && roomLights[doodadIdx].inRoom;
+            doodadTemplate.inRoom = inRoom[doodadIdx];
             modelData.doodadTemplates.push_back(doodadTemplate);
 
         }
@@ -1130,8 +1180,17 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
     registerRtModel(id, modelData);
     loadedModels[id] = std::move(modelData);
     loadingModels_.erase(id);
+    {
+        std::lock_guard<std::mutex> lock(loadedIdsMutex_);
+        loadedIds_.insert(id);
+    }
     core::Logger::getInstance().debug("WMO model ", id, " loaded successfully (", loadedGroupCount, " groups)");
     return ModelLoadResult::Complete;
+}
+
+bool WMORenderer::isModelLoadedAnyThread(uint32_t id) const {
+    std::lock_guard<std::mutex> lock(loadedIdsMutex_);
+    return loadedIds_.count(id) != 0;
 }
 
 bool WMORenderer::isModelLoaded(uint32_t id) const {
@@ -1161,6 +1220,10 @@ void WMORenderer::unloadModel(uint32_t id) {
     }
 
     loadedModels.erase(it);
+    {
+        std::lock_guard<std::mutex> lock(loadedIdsMutex_);
+        loadedIds_.erase(id);
+    }
     core::Logger::getInstance().info("WMO model ", id, " unloaded");
 }
 
@@ -1507,6 +1570,10 @@ void WMORenderer::clearAll() {
     }
 
     loadedModels.clear();
+    {
+        std::lock_guard<std::mutex> lock(loadedIdsMutex_);
+        loadedIds_.clear();
+    }
     textureCache.clear();
     textureCacheBytes_ = 0;
     textureCacheCounter_ = 0;
@@ -2229,6 +2296,31 @@ uint32_t WMORenderer::getTotalTriangleCount() const {
 }
 
 bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupResources& resources, uint32_t groupFlags) {
+    std::vector<WMOVertex> vertices;
+    if (!prepareGroup(group, resources, groupFlags, vertices)) return false;
+    uploadGroup(group, resources, vertices);
+    return true;
+}
+
+void WMORenderer::uploadGroup(const pipeline::WMOGroup& group, GroupResources& resources,
+                              const std::vector<WMOVertex>& vertices) {
+    // Upload vertex buffer to GPU
+    AllocatedBuffer vertBuf = uploadBuffer(*vkCtx_, vertices.data(),
+        vertices.size() * sizeof(WMOVertex),
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    resources.vertexBuffer = vertBuf.buffer;
+    resources.vertexAlloc = vertBuf.allocation;
+
+    // Upload index buffer to GPU
+    AllocatedBuffer idxBuf = uploadBuffer(*vkCtx_, group.indices.data(),
+        group.indices.size() * sizeof(uint16_t),
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    resources.indexBuffer = idxBuf.buffer;
+    resources.indexAlloc = idxBuf.allocation;
+}
+
+bool WMORenderer::prepareGroup(const pipeline::WMOGroup& group, GroupResources& resources, uint32_t groupFlags,
+                               std::vector<WMOVertex>& vertices) {
     if (group.vertices.empty() || group.indices.empty()) {
         return false;
     }
@@ -2263,7 +2355,6 @@ bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupRes
         }
     }
 
-    std::vector<WMOVertex> vertices;
     vertices.reserve(group.vertices.size());
 
     for (const auto& v : group.vertices) {
@@ -2334,20 +2425,6 @@ bool WMORenderer::createGroupResources(const pipeline::WMOGroup& group, GroupRes
             vertices[i].tangent = glm::vec4(t, w);
         }
     }
-
-    // Upload vertex buffer to GPU
-    AllocatedBuffer vertBuf = uploadBuffer(*vkCtx_, vertices.data(),
-        vertices.size() * sizeof(WMOVertex),
-        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-    resources.vertexBuffer = vertBuf.buffer;
-    resources.vertexAlloc = vertBuf.allocation;
-
-    // Upload index buffer to GPU
-    AllocatedBuffer idxBuf = uploadBuffer(*vkCtx_, group.indices.data(),
-        group.indices.size() * sizeof(uint16_t),
-        VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    resources.indexBuffer = idxBuf.buffer;
-    resources.indexAlloc = idxBuf.allocation;
 
     // Store collision geometry for floor raycasting.
     // Use MOPY per-triangle flags to exclude detail/decorative geometry (flag 0x04)
