@@ -2,6 +2,7 @@
 
 #include <vulkan/vulkan.h>
 #include <glm/glm.hpp>
+#include "rendering/light_slabs.hpp"
 #include <atomic>
 #include <chrono>
 
@@ -43,7 +44,12 @@ struct GPUPerFrameData {
     glm::mat4 rtViewProj;
     glm::vec4 rtCameraPos;
     glm::vec4 rtParams;
+    LightSlabs lightSlabs{};
+    glm::uvec4 m2Options{}; // x = minimum candidate count for per-fragment light filtering (0 disables)
 };
+static_assert(offsetof(GPUPerFrameData, lightSlabs) == offsetof(GPUPerFrameData, rtParams) + 16);
+static_assert(offsetof(GPUPerFrameData, m2Options) == offsetof(GPUPerFrameData, lightSlabs) + 49 * 16);
+static_assert(sizeof(GPUPerFrameData) <= 16384);
 
 // Push constants for the model matrix (most common case)
 struct GPUPushConstants {
@@ -65,6 +71,9 @@ struct WMOPushConstants {
 // multiplied on the CPU instead, since nothing in the shadow shaders wanted
 // them apart: the fragment shader's world position was never read.
 struct ShadowPush {
+    // shadow.frag reads the same push block as shadow.vert (cutout flags).
+    static constexpr VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
     glm::mat4 lightSpaceModel;
     /// xy: the instance's world origin, which gives the wind its per-tree
     /// phase. z: the height the bend is normalised against. w: its amplitude.

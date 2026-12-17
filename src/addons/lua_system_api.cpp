@@ -7117,6 +7117,7 @@ void registerSystemLuaAPI(lua_State* L) {
             auto* gh = getGameHandler(L);
             w->texturePath = "Interface\\TaxiFrame\\TaxiMap" +
                              std::to_string(gh ? gh->getCurrentMapId() : 0u);
+            tree->queueMeasurement(*w);
             return 0;
         }},
                 {"CloseTaxiMap", [](lua_State* L) -> int {

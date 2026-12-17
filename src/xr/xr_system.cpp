@@ -4,6 +4,22 @@
 #include "core/env_flag.hpp"
 #include "core/logger.hpp"
 #include "xr/xr_platform.hpp"
+#include "xr/frame_trace.hpp"
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <unknwn.h>
+#ifndef XR_USE_PLATFORM_WIN32
+#define XR_USE_PLATFORM_WIN32
+#endif
+#include <openxr/openxr_platform.h>
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -13,6 +29,32 @@
 #include <string>
 
 namespace wowee::xr {
+
+#ifdef _WIN32
+static PFN_xrConvertTimeToWin32PerformanceCounterKHR convertDisplayTime = nullptr;
+static XrInstance clockInstance = XR_NULL_HANDLE;
+
+double counterMs(int64_t ticks) {
+    static const double scale = [] {
+        LARGE_INTEGER hz{};
+        QueryPerformanceFrequency(&hz);
+        return 1000.0 / static_cast<double>(hz.QuadPart);
+    }();
+    return static_cast<double>(ticks) * scale;
+}
+
+double traceNowMs() {
+    LARGE_INTEGER stamp{};
+    QueryPerformanceCounter(&stamp);
+    return counterMs(stamp.QuadPart);
+}
+
+double predictedDisplayMs(int64_t time) {
+    LARGE_INTEGER stamp{};
+    if (!convertDisplayTime || XR_FAILED(convertDisplayTime(clockInstance, time, &stamp))) return 0;
+    return counterMs(stamp.QuadPart);
+}
+#endif
 
 namespace {
 
@@ -161,6 +203,11 @@ bool XrSystem::createInstance() {
         }
     }
     enableHandTrackingExtensions(enabled);
+#ifdef _WIN32
+    constexpr auto clockExtension = XR_KHR_WIN32_CONVERT_PERFORMANCE_COUNTER_TIME_EXTENSION_NAME;
+    const bool traceTime = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false) && runtimeOffers(clockExtension);
+    if (traceTime) enabled.push_back(clockExtension);
+#endif
 
     XrInstanceCreateInfo createInfo{};
     createInfo.type = XR_TYPE_INSTANCE_CREATE_INFO;
@@ -182,6 +229,15 @@ bool XrSystem::createInstance() {
         return false;
     }
 
+#ifdef _WIN32
+    if (traceTime) {
+        PFN_xrVoidFunction proc = nullptr;
+        if (XR_SUCCEEDED(xrGetInstanceProcAddr(instance_, "xrConvertTimeToWin32PerformanceCounterKHR", &proc))) {
+            convertDisplayTime = reinterpret_cast<PFN_xrConvertTimeToWin32PerformanceCounterKHR>(proc);
+            clockInstance = instance_;
+        }
+    }
+#endif
     XrInstanceProperties instanceProperties{};
     instanceProperties.type = XR_TYPE_INSTANCE_PROPERTIES;
     if (XR_SUCCEEDED(xrGetInstanceProperties(instance_, &instanceProperties))) {
@@ -257,6 +313,10 @@ bool XrSystem::findHeadset() {
 
 void XrSystem::shutdown() {
     destroySession();
+#ifdef _WIN32
+    convertDisplayTime = nullptr;
+    clockInstance = XR_NULL_HANDLE;
+#endif
     if (instance_ != XR_NULL_HANDLE) {
         xrDestroyInstance(instance_);
         instance_ = XR_NULL_HANDLE;

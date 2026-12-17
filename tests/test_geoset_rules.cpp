@@ -6,6 +6,8 @@
 // wearing an untextured cloak it did not own, and a player with no feet.
 #include <catch_amalgamated.hpp>
 #include "core/geoset_rules.hpp"
+#include "core/npc_instance_textures.hpp"
+#include "core/npc_equipment_queue.hpp"
 
 using namespace wowee::core;
 
@@ -243,4 +245,162 @@ TEST_CASE("the belt's base variant is the waist, not nothing", "[geoset]") {
     // A belt worn is the variant after it, which is what the model carries for
     // a buckle on both asset sets.
     CHECK(equippedGeoset(wowee::core::equipment::kBeltBase, 1) == 1802);
+}
+
+TEST_CASE("NPC instance textures use only slots present in the model", "[npc][textures]") {
+    struct Slot { uint32_t type; };
+    const Slot stock[] = {{0}, {6}, {11}};
+    auto layers = NpcInstanceTextures::fromSections("hair", "head", "skin", false, {});
+    layers.retainModelSlots(stock);
+    CHECK(layers.hair == "hair");
+    CHECK(layers.head.empty());
+    CHECK(layers.skin == "skin");
+
+    const Slot hd[] = {{8}, {1}, {8}};
+    layers = NpcInstanceTextures::fromSections("hair", "head", "skin", false, {});
+    layers.retainModelSlots(hd);
+    CHECK(layers.hair.empty());
+    CHECK(layers.head == "head");
+    CHECK(layers.skin == "skin");
+}
+
+TEST_CASE("NPC head fallback survives clothing without replacing the outfit", "[npc][textures]") {
+    const uint32_t equipped[11] = {0, 0, 0, 35};
+    auto layers = NpcInstanceTextures::fromSections("hair", "", "body", false, equipped);
+    CHECK(layers.skin.empty());
+    CHECK(layers.head == "body");
+    CHECK(layers.hair == "hair");
+
+    const uint32_t empty[11] = {};
+    layers = NpcInstanceTextures::fromSections("", "head", "body", true, empty);
+    CHECK(layers.skin.empty());
+    CHECK(layers.head == "head");
+    layers = NpcInstanceTextures::fromSections("", "", "body", false, empty);
+    CHECK(layers.skin == "body");
+    CHECK(layers.head == "body");
+}
+
+namespace {
+struct GearFixture {
+    NpcEquipmentQueue<int> queue;
+    std::deque<std::promise<int>> reads;
+    std::vector<NpcEquipmentKey> requested;
+    std::vector<NpcEquipmentTarget> published;
+    std::vector<int> values;
+    uint32_t resident = 0;
+
+    void step(bool exhausted = false) {
+        queue.pump([&](NpcEquipmentKey key) {
+            requested.push_back(key);
+            return reads.emplace_back().get_future();
+        }, [&](NpcEquipmentKey) { return resident; },
+        [&](auto, auto target, uint32_t cached, int* ready) {
+            published.push_back(target);
+            values.push_back(cached ? static_cast<int>(cached) : *ready);
+        }, [&] { return exhausted; });
+    }
+};
+}
+
+TEST_CASE("NPCs sharing a piece retain distinct targets and can leave during IO", "[npc][gear]") {
+    GearFixture f;
+    const NpcEquipmentKey key{NpcPart::Helm, 70, 1, 0};
+    f.queue.enqueue(key, {1, 10, 100, 11});
+    f.queue.enqueue(key, {2, 12, 200, 11});
+    f.step();
+    REQUIRE(f.reads.size() == 1);
+    f.queue.cancel(1);
+    f.step();
+    CHECK(f.published.empty());
+    f.reads[0].set_value(73);
+    f.step();
+    REQUIRE(f.published.size() == 1);
+    CHECK(f.published.front().instance == 12);
+    CHECK(f.values.front() == 73);
+    CHECK(f.queue.empty());
+}
+
+TEST_CASE("NPC pose changes cancel hands only and a despawn discards running work", "[npc][gear]") {
+    GearFixture f;
+    f.queue.enqueue({NpcPart::Held, 20}, {1, 10, 100, 1});
+    f.queue.enqueue({NpcPart::Helm, 30}, {1, 10, 100, 11});
+    f.queue.enqueue({NpcPart::Shield, 40}, {2, 11, 200, 0});
+    f.step();
+    REQUIRE(f.reads.size() == 3);
+    f.queue.cancel(1, true);
+    f.queue.cancel(2);
+    f.reads[1].set_value(17);
+    f.step();
+    REQUIRE(f.published.size() == 1);
+    CHECK(f.published.front().attachment == 11);
+    f.reads[0].set_value(18);
+    f.reads[2].set_value(19);
+    f.step();
+    CHECK(f.published.size() == 1);
+    CHECK(f.queue.empty());
+}
+
+TEST_CASE("NPC gear respects time, in-flight and publication limits", "[npc][gear]") {
+    GearFixture f;
+    f.queue.enqueue({NpcPart::Helm, 0}, {9, 6, 5, 11});
+    CHECK(f.queue.empty());
+    for (uint32_t i = 1; i <= 8; ++i)
+        f.queue.enqueue({NpcPart::Helm, i}, {i, i, i, 11});
+    f.step(true);
+    CHECK(f.reads.empty());
+    f.step();
+    REQUIRE(f.reads.size() == 4);
+    for (auto& p : f.reads) p.set_value(1);
+    f.step();
+    CHECK(f.published.size() == 1);
+    CHECK(f.reads.size() == 5);
+    f.reads.back().set_value(3);
+    f.queue.clear();
+    f.step();
+    CHECK(f.queue.empty());
+    CHECK(f.published.size() == 1);
+}
+
+TEST_CASE("NPC visual variants are distinct and resident models skip decoding", "[npc][gear]") {
+    GearFixture f;
+    f.queue.enqueue({NpcPart::LeftShoulder, 31, 2, 0}, {1, 2, 5, 6});
+    f.queue.enqueue({NpcPart::RightShoulder, 31, 2, 0}, {1, 2, 5, 5});
+    f.queue.enqueue({NpcPart::LeftShoulder, 31, 2, 1}, {3, 4, 7, 6});
+    f.step();
+    REQUIRE(f.reads.size() == 3);
+    for (auto& p : f.reads) p.set_value(9);
+    f.queue.clear();
+    f.resident = 42;
+    f.queue.enqueue({NpcPart::LeftShoulder, 31, 2, 0}, {1, 8, 9, 6});
+    f.step();
+    CHECK(f.reads.size() == 3);
+    REQUIRE(f.published.size() == 1);
+    CHECK(f.published.front().instance == 8);
+    CHECK(f.values[0] == 42);
+}
+
+TEST_CASE("remote player equipment retains both shoulders and both hands", "[player-equipment]") {
+    REQUIRE(playerEquipmentParts.size() == 5);
+    constexpr unsigned slots[] = {0, 2, 2, 15, 16};
+    constexpr unsigned points[] = {11, 6, 5, 1, 2};
+    for (size_t i = 0; i < playerEquipmentParts.size(); ++i) {
+        CHECK(playerEquipmentParts[i].slot == slots[i]);
+        CHECK(playerEquipmentParts[i].attachment == points[i]);
+    }
+    CHECK(playerEquipmentParts[1].part == NpcPart::LeftShoulder);
+    CHECK(playerEquipmentParts[2].part == NpcPart::RightShoulder);
+}
+
+TEST_CASE("remote player uploads share a budget with the body composite", "[player-equipment]") {
+    struct Part { bool model = false; };
+    std::array<Part, 5> parts{};
+    CHECK(playerEquipmentEnd(parts, 0, true) == 5);
+    parts[1].model = parts[2].model = parts[4].model = true;
+    CHECK(playerEquipmentEnd(parts, 0, true) == 1);
+    CHECK(playerEquipmentEnd(parts, 1, false) == 2);
+    CHECK(playerEquipmentEnd(parts, 2, false) == 4);
+    CHECK(playerEquipmentEnd(parts, 4, false) == 5);
+    parts[0].model = true;
+    CHECK(playerEquipmentEnd(parts, 0, true) == 0);
+    CHECK(playerEquipmentEnd(parts, 0, false) == 1);
 }

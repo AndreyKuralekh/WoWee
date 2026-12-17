@@ -8,6 +8,8 @@
 #include "rendering/renderer.hpp"
 
 #include "core/logger.hpp"
+#include "core/env_flag.hpp"
+#include "xr/frame_trace.hpp"
 #include "rendering/animation_controller.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/camera_controller.hpp"
@@ -87,6 +89,9 @@ struct Renderer::VrEyes {
     xr::StereoViews views;
     bool viewsValid = false;
     bool refusedLogged = false;
+    std::chrono::steady_clock::time_point probeStart{};
+    xr::GpuMode mode = xr::GpuMode::Normal;
+    xr::AtmosphereMode atmosphere{};
 };
 
 void Renderer::vrDestroyEyes() {
@@ -268,7 +273,6 @@ bool Renderer::vrEnsureEyeSecondaries() {
     allocInfo.commandBufferCount = 1;
 
     // As in Renderer::createSecondaryCommandResources.
-    const uint32_t workerSecondaries[NUM_WORKERS] = {SEC_TERRAIN, SEC_WMO, SEC_CHARS, SEC_M2, SEC_POST};
     const uint32_t mainSecondaries[] = {SEC_SKY, SEC_SELECTION, SEC_IMGUI};
     for (uint32_t eye = 0; eye < VrEyes::kEyeCount; ++eye) {
         for (uint32_t f = 0; f < MAX_FRAMES; ++f) {
@@ -278,17 +282,24 @@ bool Renderer::vrEnsureEyeSecondaries() {
                     VK_SUCCESS) {
                     return false;
                 }
+                // Only shared stereo uses the split buffers. Allocate each
+                // from its own recording worker's pool, just for eye zero.
+                if (eye == 0 && (workerSecondaries[w] == SEC_M2 || workerSecondaries[w] == SEC_WMO)) {
+                    const uint32_t late = workerSecondaries[w] == SEC_M2 ? SEC_M2_BLEND : SEC_WMO_BLEND;
+                    if (vkAllocateCommandBuffers(device, &allocInfo,
+                            &vrEyes_->secondary[eye][late][f]) != VK_SUCCESS) return false;
+                    if (late == SEC_M2_BLEND) {
+                        for (uint32_t pass : {SEC_M2_CUTOUT, SEC_M2_FOLIAGE})
+                            if (vkAllocateCommandBuffers(device, &allocInfo,
+                                    &vrEyes_->secondary[eye][pass][f]) != VK_SUCCESS) return false;
+                    }
+                }
             }
             for (const uint32_t index : mainSecondaries) {
                 allocInfo.commandPool = mainSecondaryCmdPool_;
                 if (vkAllocateCommandBuffers(device, &allocInfo, &vrEyes_->secondary[eye][index][f]) != VK_SUCCESS) {
                     return false;
                 }
-            }
-            allocInfo.commandPool = workerCmdPools_[3];  // the M2 worker's, as in the renderer
-            if (vkAllocateCommandBuffers(device, &allocInfo, &vrEyes_->secondary[eye][SEC_PARTICLES][f]) !=
-                VK_SUCCESS) {
-                return false;
             }
         }
     }
@@ -505,6 +516,11 @@ void Renderer::vrBeginViews() {
 
     const xr::EyeView& center = vrEyes_->views.center;
     camera->setExternalView(center.view, center.projection, center.position);
+    if (xr::trace.id) {
+        const glm::vec3 dir = -glm::vec3(glm::inverse(center.view)[2]);
+        xr::trace.position = {center.position.x, center.position.y, center.position.z};
+        xr::trace.forward = {dir.x, dir.y, dir.z};
+    }
     if (vrInCharacterEyes_) vrHeadOffset_ = glm::vec2(center.position - reference);
     if (vrBodyShown_) {
         const glm::vec3 looks = -glm::vec3(glm::inverse(center.view)[2]);
@@ -730,6 +746,34 @@ bool Renderer::vrLastHeadView(glm::vec3& position, glm::mat4& viewProjection) co
     return true;
 }
 
+void Renderer::vrProfileWorld(uint32_t eye, VkCommandBuffer selection) {
+    // Inside a secondary-only pass the primary cannot issue timestamps.
+    // Preserve both attachments across compatible LOAD passes. The final
+    // post buffer and hands remain in the open pass for the caller to end.
+    static constexpr const char* labels[2][NUM_SECONDARIES] = {
+        {"eye 0 sky", "eye 0 terrain", "eye 0 wmo", "eye 0 selection", "eye 0 characters",
+         "eye 0 m2", nullptr, nullptr, nullptr, "eye 0 blend", "eye 0 wmo_blend",
+         "eye 0 cutout", "eye 0 foliage"},
+        {"eye 1 sky", "eye 1 terrain", "eye 1 wmo", "eye 1 selection", "eye 1 characters",
+         "eye 1 m2", nullptr, nullptr, nullptr, "eye 1 blend", "eye 1 wmo_blend",
+         "eye 1 cutout", "eye 1 foliage"}
+    };
+    VkRenderPassBeginInfo pass{};
+    pass.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    pass.renderPass = vkCtx->getSceneContinueRenderPass();
+    pass.framebuffer = vrEyes_->framebuffer[eye];
+    pass.renderArea.extent = vrEyes_->extent;
+    for (uint32_t i = 0; i < vrWorldCmdCount_; ++i) {
+        const auto cmd = (i == vrWorldSelectionAt_ && selection) ? selection : vrWorldCmds_[i];
+        vkCmdExecuteCommands(currentCmd, 1, &cmd);
+        const char* mark = labels[eye][vrWorldKinds_[i]];
+        if (!mark) continue;
+        vkCmdEndRenderPass(currentCmd);
+        vkCtx->gpuMark(currentCmd, mark);
+        vkCmdBeginRenderPass(currentCmd, &pass, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    }
+}
+
 // The second eye of a frame whose world was recorded once: the first eye's
 // secondaries again, in its own pass, after its own matrices have been put
 // where those secondaries read them.
@@ -796,9 +840,13 @@ void Renderer::vrReplayWorldForEye(uint32_t eye) {
     passInfo.clearValueCount = 2;
     passInfo.pClearValues = clearValues;
     vkCmdBeginRenderPass(currentCmd, &passInfo, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
-    for (uint32_t i = 0; i < vrWorldCmdCount_; ++i) {
-        const VkCommandBuffer buffer = (i == vrWorldSelectionAt_ && selection) ? selection : vrWorldCmds_[i];
-        vkCmdExecuteCommands(currentCmd, 1, &buffer);
+    if (vrGpuDetail_) {
+        vrProfileWorld(eye, selection);
+    } else {
+        for (uint32_t i = 0; i < vrWorldCmdCount_; ++i) {
+            const VkCommandBuffer buffer = (i == vrWorldSelectionAt_ && selection) ? selection : vrWorldCmds_[i];
+            vkCmdExecuteCommands(currentCmd, 1, &buffer);
+        }
     }
     vrRecordHands(eye, true);
     vkCmdEndRenderPass(currentCmd);
@@ -829,7 +877,7 @@ void Renderer::vrDrawEyeWater(uint32_t eye, VkDescriptorSet perFrameSet) {
     }
     if (!vrEyeWaterAfterPass() || !camera || !waterRenderer->hasSurfaces()) {
         if (particles) vrDrawEyeParticles(eye, false);
-        vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkWater));
+        if (!particles || !xr::trace.id) vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkWater));
         return;
     }
     const uint32_t frame = vkCtx->getCurrentFrame();
@@ -841,6 +889,7 @@ void Renderer::vrDrawEyeWater(uint32_t eye, VkDescriptorSet perFrameSet) {
     if (copied) {
         waterRenderer->captureSceneHistory(currentCmd, vrEyes_->color[eye].image, vrEyes_->depth[eye].image,
                                            vrEyes_->extent, false, frame, WaterRenderer::SceneTarget::Eyes);
+        if (xr::trace.id) vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkHistory));
     }
 
     VkRenderPassBeginInfo passInfo{};
@@ -874,8 +923,9 @@ void Renderer::vrDrawEyeWater(uint32_t eye, VkDescriptorSet perFrameSet) {
     if (swimEffects && swimEffectsDrawWithWater_) swimEffects->render(currentCmd, perFrameSet, static_cast<float>(vrEyes_->extent.height));
 
     vkCmdEndRenderPass(currentCmd);
+    if (xr::trace.id) vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkWater));
     if (particles) vrDrawEyeParticles(eye, copied);
-    vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkWater));
+    if (!xr::trace.id) vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkWater));
 }
 
 bool Renderer::vrHeadPose(glm::vec3& position, glm::vec3& forward, glm::vec3& up) const {
@@ -896,6 +946,7 @@ void Renderer::vrDrawEyeParticles(uint32_t eye, bool depthCopied) {
     if (!depthCopied) {
         waterRenderer->captureSceneHistory(currentCmd, vrEyes_->color[eye].image, vrEyes_->depth[eye].image,
                                            vrEyes_->extent, false, frame, WaterRenderer::SceneTarget::Eyes);
+        if (xr::trace.id) vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkHistory));
     }
     VkRenderPassBeginInfo passInfo{};
     passInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -905,6 +956,7 @@ void Renderer::vrDrawEyeParticles(uint32_t eye, bool depthCopied) {
     vkCmdBeginRenderPass(currentCmd, &passInfo, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
     vkCmdExecuteCommands(currentCmd, 1, &vrParticlesCmd_);
     vkCmdEndRenderPass(currentCmd);
+    if (xr::trace.id) vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkParticles));
 }
 
 // GPU marks of an eye's stages, outside its pass so that they read true: this
@@ -912,8 +964,10 @@ void Renderer::vrDrawEyeParticles(uint32_t eye, bool depthCopied) {
 // "post-process" mark otherwise took in the second eye's world.
 const char* Renderer::vrEyeMark(uint32_t eye, uint32_t stage) {
     static constexpr const char* kMarks[VrEyes::kEyeCount][kEyeMarkCount] = {
-        {"eye 0 fog", "eye 0 world", "eye 0 water", "eye 0 shafts", "eye 0 glow", "eye 0 to headset"},
-        {"eye 1 fog", "eye 1 world", "eye 1 water", "eye 1 shafts", "eye 1 glow", "eye 1 to headset"},
+        {"eye 0 fog", "eye 0 world", "eye 0 water", "eye 0 shafts", "eye 0 glow", "eye 0 to headset",
+         "eye 0 setup", "eye 0 inject", "eye 0 history", "eye 0 particles"},
+        {"eye 1 fog", "eye 1 world", "eye 1 water", "eye 1 shafts", "eye 1 glow", "eye 1 to headset",
+         "eye 1 setup", "eye 1 inject", "eye 1 history", "eye 1 particles"},
     };
     return kMarks[eye][stage];
 }
@@ -939,6 +993,31 @@ void Renderer::vrFinishEye(uint32_t eye) {
     vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkCopy));
 }
 
+// Fog uses the main per-frame set. Build its world-space mask before the
+// host upload so both compute dispatches and both eye UBOs can reuse it.
+void Renderer::vrPrepareFrameLights() {
+    auto& data = currentFrameData;
+    data.lightSlabs.originStep.w = 0.f;
+    if (!vrEyes_ || !vrEyes_->viewsValid) return;
+    static const bool fogMask = core::envFlagEnabled("WOWEE_VR_FOG_MASK", true);
+    static const bool walls = core::envFlagEnabled("WOWEE_VR_EARLY_WMO", true);
+    static const bool compare = core::envFlagEnabled("WOWEE_VR_ATMOSPHERE_COMPARE", false);
+    xr::AtmosphereMode options{fogMask, walls, false};
+    if (compare && xr::trace.id && vrBodyShown_ && !xr::system().bodyArmsOnly()) {
+        auto& start = vrEyes_->probeStart;
+        const auto now = std::chrono::steady_clock::now();
+        if (start == std::chrono::steady_clock::time_point{}) start = now;
+        options = xr::atmosphereProbe(std::chrono::duration<double>(now - start).count());
+        const auto prev = vrEyes_->atmosphere;
+        if (options.mask != prev.mask || options.walls != prev.walls || options.detail != prev.detail)
+            LOG_INFO("VR atmosphere: mask=", options.mask, " walls=", options.walls,
+                     " detail=", options.detail, " submitId=", xr::trace.id);
+    }
+    vrEyes_->atmosphere = options;
+    if (options.mask && data.localLightMeta.x >= 8)
+        data.lightSlabs.build(vrEyes_->views.center.position, data.localLightPosRadius, data.localLightMeta.x);
+}
+
 // The fog volume is a grid over one camera's frustum, and every world shader
 // reads it through the matrices of set 0 - an eye's, in its pass. So it is
 // built for each eye in turn, into the same volume, just before that eye's
@@ -957,6 +1036,7 @@ void Renderer::vrBuildFogForEye(uint32_t eye) {
     if (!volumetricFog_) return;
     const xr::EyeView& view = vrEyes_->views.eye[eye];
     VolumetricFog::FrameInputs in;
+    if (xr::trace.id) in.injectMark = vrEyeMark(eye, kEyeMarkInject);
     in.view = view.view;
     in.projection = view.projection;
     in.cameraPos = view.position;
@@ -983,6 +1063,7 @@ void Renderer::vrBuildFogForEye(uint32_t eye) {
     in.windowPanes = windowPanes_;
     in.windowPaneCount = windowPaneCount_;
     in.cameraInRoom = fogCameraInRoom_;
+    in.roomHaloMask = roomHaloMask_;
     in.windowColor = glm::vec4(1.0f, 0.74f, 0.42f, 0.85f * kWindowGlowStrength * windowGlow_);
     const uint32_t frame = vkCtx->getCurrentFrame();
     volumetricFog_->record(currentCmd, frame, perFrameDescSets[frame], in);
@@ -1041,6 +1122,48 @@ void Renderer::vrRenderEyes() {
     }();
     const bool shared = threaded && replayWanted;
     vrWorldShared_ = shared;
+    static const bool probe = core::envFlagEnabled("WOWEE_VR_GPU_PROBE", false);
+    static const bool compareLights = core::envFlagEnabled("WOWEE_VR_LIGHT_COMPARE", false);
+    static const bool useSlabs = core::envFlagEnabled("WOWEE_VR_LIGHT_MASK", true);
+    static const bool detail = core::envFlagEnabled("WOWEE_VR_GPU_DETAIL", false);
+    static const bool compareM2 = core::envFlagEnabled("WOWEE_VR_M2_COMPARE", false);
+    static const bool m2Mask = core::envFlagEnabled("WOWEE_VR_M2_MASK", false);
+    static const bool compareLeaf = core::envFlagEnabled("WOWEE_VR_LEAF_COMPARE", false);
+    static const bool useLeaf = core::envFlagEnabled("WOWEE_VR_LEAF", true);
+    xr::M2Probe materials{};
+    auto mode = xr::GpuMode::Normal;
+    if (shared && xr::trace.id && vkCtx->getSceneContinueRenderPass()) {
+        if ((compareM2 || compareLeaf) && vrBodyShown_ && !xr::system().bodyArmsOnly()) {
+            const auto now = std::chrono::steady_clock::now();
+            auto& start = vrEyes_->probeStart;
+            if (start == std::chrono::steady_clock::time_point{}) start = now;
+            materials = xr::m2Probe(std::chrono::duration<double>(now - start).count());
+            if (materials.detail) mode = xr::GpuMode::Detail;
+        } else if (vrEyes_->atmosphere.detail) mode = xr::GpuMode::Detail;
+        else if ((probe || compareLights) && vrBodyShown_ && !xr::system().bodyArmsOnly()) {
+            const auto now = std::chrono::steady_clock::now();
+            auto& start = vrEyes_->probeStart;
+            if (start == std::chrono::steady_clock::time_point{}) start = now;
+            mode = xr::gpuProbeMode(std::chrono::duration<double>(now - start).count());
+            if (compareLights && mode == xr::GpuMode::NoSurfaceLights)
+                mode = xr::GpuMode::FullLightLoop;
+        } else if (detail) mode = xr::GpuMode::Detail;
+    }
+    if (vrEyes_->mode != mode) {
+        vrEyes_->mode = mode;
+        LOG_INFO("VR GPU probe mode=", static_cast<unsigned>(mode), " submitId=", xr::trace.id);
+    }
+    vrGpuDetail_ = mode != xr::GpuMode::Normal;
+    vrSplitM2_ = materials.split;
+    // Keep the original material shader for the independent light-mask
+    // comparison. Otherwise use the optimized pipeline in ordinary VR.
+    vrSpecializeLeaves_ = compareLeaf ? materials.enabled : (useLeaf && !compareM2);
+    xr::trace.m2Leaf = vrSpecializeLeaves_;
+    xr::trace.m2Split = vrSplitM2_;
+    xr::trace.gpuMode = static_cast<unsigned>(mode);
+    xr::trace.volumeFog = vrFogWanted_;
+    xr::trace.fogMask = vrFogWanted_ && currentFrameData.lightSlabs.originStep.w > 0.f;
+    vrEarlyWmo_ = shared && vrEyes_->atmosphere.walls;
 
     // Soft particles: the particles recorded apart and drawn after each eye's
     // pass, over the copy of its depth the water takes too. Only with one
@@ -1057,6 +1180,12 @@ void Renderer::vrRenderEyes() {
         m2Renderer->setSoftParticles(false);
     }
     const auto eyesStart = std::chrono::steady_clock::now();
+    const auto& eyes = vrEyes_->views.eye;
+    const StereoParticleBounds particleBounds(eyes[0].projection * eyes[0].view,
+                                              eyes[1].projection * eyes[1].view,
+                                              vrEyes_->extent.width, vrEyes_->extent.height);
+    static const bool cullParticles = core::envFlagEnabled("WOWEE_VR_PARTICLE_CULL", true);
+    vrParticleBounds_ = shared && cullParticles ? &particleBounds : nullptr;
 
     // The hands are the same for both eyes; only the matrix they are seen by
     // differs, and that is handed to each eye's draw.
@@ -1066,6 +1195,19 @@ void Renderer::vrRenderEyes() {
                                glm::vec3(currentFrameData.lightColor), glm::vec3(currentFrameData.ambientColor),
                                xr::system().handTone());
 
+    // Surface and volume controls are independent. A disabled fog mask
+    // still permits masked surfaces. Preserve the original halo indices.
+    GPUPerFrameData data = currentFrameData;
+    if (mode == xr::GpuMode::NoSurfaceLights) data.localLightMeta.x = 0;
+    if (!useSlabs || mode == xr::GpuMode::FullLightLoop || data.localLightMeta.x < 8)
+        data.lightSlabs.originStep.w = 0.f;
+    else if (data.lightSlabs.originStep.w == 0.f)
+        data.lightSlabs.build(vrEyes_->views.center.position, data.localLightPosRadius, data.localLightMeta.x);
+    xr::trace.surfaceLights = data.localLightMeta.x;
+    xr::trace.lightMask = data.lightSlabs.originStep.w > 0.f;
+    const bool filterM2 = compareM2 && !compareLeaf ? materials.enabled : m2Mask;
+    data.m2Options.x = filterM2 && xr::trace.lightMask ? 6u : 0u;
+    xr::trace.m2Mask = data.m2Options.x != 0;
     for (uint32_t eye = 0; eye < VrEyes::kEyeCount; ++eye) {
         const xr::EyeView& view = vrEyes_->views.eye[eye];
         // The camera stays the point between the eyes for both of them. The
@@ -1077,7 +1219,6 @@ void Renderer::vrRenderEyes() {
         vrEyeView_ = &view.view;
         vrEyeProjection_ = &view.projection;
 
-        GPUPerFrameData data = currentFrameData;
         data.view = view.view;
         data.projection = view.projection;
         data.viewPos = glm::vec4(view.position, 1.0f);
@@ -1088,6 +1229,7 @@ void Renderer::vrRenderEyes() {
         std::memcpy(vrEyes_->uboMapped[eye][frame], &data, sizeof(GPUPerFrameData));
         if (shared && eye == 0) std::memcpy(vrEyes_->sharedUboMapped[frame], &data, sizeof(GPUPerFrameData));
 
+        if (xr::trace.id) vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkSetup));
         if (vrFogWanted_) vrBuildFogForEye(eye);
         vkCtx->gpuMark(currentCmd, vrEyeMark(eye, kEyeMarkFog));
         if (shared && eye == 1) {
@@ -1175,13 +1317,18 @@ void Renderer::vrRenderEyes() {
     if (profile) {
         static auto lastSaid = std::chrono::steady_clock::now();
         static double total = 0.0;
-        static uint32_t frames = 0;
+        static uint32_t frames = 0, fullBodyFrames = 0;
         const auto now = std::chrono::steady_clock::now();
-        total += std::chrono::duration<double, std::milli>(now - eyesStart).count();
+        const double eyeMs = std::chrono::duration<double, std::milli>(now - eyesStart).count();
+        if (xr::trace.id) xr::trace.eyeMs = eyeMs;
+        total += eyeMs;
+        if (vrBodyShown_ && !xr::system().bodyArmsOnly()) ++fullBodyFrames;
         ++frames;
         if (now - lastSaid > std::chrono::seconds(10)) {
             LOG_WARNING("  VR eyes: ", total / frames, "ms a frame over ", frames, " frames, ",
-                        shared ? "one recording for both" : "each recorded for itself");
+                        shared ? "one recording for both" : "each recorded for itself",
+                        ", full avatar frames ", fullBodyFrames);
+            fullBodyFrames = 0;
             lastSaid = now;
             total = 0.0;
             frames = 0;
@@ -1189,6 +1336,11 @@ void Renderer::vrRenderEyes() {
     }
 
     vrWorldShared_ = false;
+    vrGpuDetail_ = false;
+    vrSplitM2_ = false;
+    vrSpecializeLeaves_ = false;
+    vrEarlyWmo_ = false;
+    vrParticleBounds_ = nullptr;
     vrParticlesApart_ = false;
     vrParticlesCmd_ = VK_NULL_HANDLE;
     if (m2Renderer) m2Renderer->setSoftParticles(false);

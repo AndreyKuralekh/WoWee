@@ -11,6 +11,7 @@
 #include "rendering/m2_renderer.hpp"
 #include "rendering/m2_model_classifier.hpp"
 #include "rendering/wmo_renderer.hpp"
+#include "rendering/wmo_texture_preload.hpp"
 #include "rendering/camera.hpp"
 #include "audio/ambient_sound_manager.hpp"
 #include "core/thread_pool.hpp"
@@ -871,48 +872,8 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                     }
                 }
 
-                // Pre-decode WMO textures on background thread
-                for (const auto& texPath : wmoModel.textures) {
-                    if (texPath.empty()) continue;
-                    std::string texKey = texPath;
-                    // Truncate at NUL (WMO paths can have stray bytes)
-                    size_t nul = texKey.find('\0');
-                    if (nul != std::string::npos) texKey.resize(nul);
-                    std::replace(texKey.begin(), texKey.end(), '/', '\\');
-                    std::transform(texKey.begin(), texKey.end(), texKey.begin(),
-                                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-                    if (texKey.empty()) continue;
-                    if (pending->preloadedWMOTextures.find(texKey) != pending->preloadedWMOTextures.end()) continue;
-                    // Try .blp variant
-                    std::string blpKey = texKey;
-                    if (blpKey.size() >= 4) {
-                        std::string ext = blpKey.substr(blpKey.size() - 4);
-                        if (ext == ".tga" || ext == ".dds") {
-                            blpKey = blpKey.substr(0, blpKey.size() - 4) + ".blp";
-                        }
-                    }
-                    // Blocks for the upload; the normal map decodes a copy
-                    // here on the worker thread and lets it go, which is where
-                    // that cost already was.
-                    auto blp = assetManager->loadTexture(blpKey, true);
-                    if (blp.isValid()) {
-                        float variance = 0.0f;
-                        const std::vector<uint8_t> decoded =
-                            blp.isBlockCompressed()
-                                ? pipeline::BLPLoader::decodeBaseLevel(blp)
-                                : blp.data;
-                        auto normalPixels = decoded.empty()
-                            ? pipeline::BLPImage{}
-                            : WMORenderer::generateNormalHeightMapPixels(
-                                  decoded.data(), static_cast<uint32_t>(blp.width),
-                                  static_cast<uint32_t>(blp.height), variance);
-                        if (normalPixels.isValid()) {
-                            pending->preloadedWMONormalMaps[blpKey] = std::move(normalPixels);
-                            pending->preloadedWMONormalMapVariances[blpKey] = variance;
-                        }
-                        pending->preloadedWMOTextures[blpKey] = std::move(blp);
-                    }
-                }
+                preloadWmoTextures(*assetManager, wmoModel, pending->preloadedWMOTextures,
+                                   pending->preloadedWMONormalMaps, pending->preloadedWMONormalMapVariances);
 
                 PendingTile::WMOReady ready;
                 // Cache WMO model uploads by path; placement dedup uses uniqueId separately.

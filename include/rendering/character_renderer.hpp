@@ -301,6 +301,24 @@ private:
         bool isSkyBird = false;
     };
 
+#ifdef WOWEE_VR
+    // Only the tracked avatar needs the arm hierarchy. Its model is fixed
+    // for the lifetime of the instance, while the wrist targets change.
+    struct ReachRig {
+        explicit ReachRig(const pipeline::M2Model& model);
+        struct Arm {
+            int upper = -1, fore = -1, hand = -1;
+            int first[5] = {-1, -1, -1, -1, -1};
+            int second[5] = {-1, -1, -1, -1, -1};
+            int thumbTip = -1;
+            int fingerCount = 0;
+            glm::mat3 wristBasis{1.0f};
+            std::vector<int> descendants;
+        } arms[2];
+        std::vector<uint8_t> posed;
+    };
+#endif
+
     // Character instance
     struct CharacterInstance {
         uint32_t id;
@@ -323,7 +341,7 @@ private:
         bool headless = false;  // see setInstanceHeadless
         // See setInstanceArmReach; the wrist in the model's own space.
         bool armReach[2] = {false, false};
-        bool armReachLogged[2] = {false, false};
+        std::unique_ptr<ReachRig> reachRig;
         bool armsOnly = false;  // see setInstanceArmsOnly
         glm::vec3 armReachAt[2] = {glm::vec3(0.0f), glm::vec3(0.0f)};
         glm::mat3 armReachTurn[2] = {glm::mat3(1.0f), glm::mat3(1.0f)};

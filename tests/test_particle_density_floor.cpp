@@ -6,6 +6,7 @@
 // for exactly that reason, and the density setting has to be applied *before*
 // that floor or it takes every candle in the world out with it.
 #include <catch_amalgamated.hpp>
+#include "rendering/stereo_particle_bounds.hpp"
 
 #include <algorithm>
 
@@ -57,4 +58,53 @@ TEST_CASE("The floor is what makes the order matter", "[particles][density]") {
     const float wrongWayRound =
         std::max(1.0f, kMinLiveParticles / 6.0f) * 0.1f;
     CHECK(livePopulation(wrongWayRound, 6.0f) < kMinLiveParticles);
+}
+
+TEST_CASE("Stereo point sprites keep both asymmetric eye edges", "[stereo-particles]") {
+    using wowee::rendering::StereoParticleBounds;
+    glm::mat4 left(1.f);
+    left[2][3] = -1.f;
+    left[3][3] = 0.f; // clip.w = -z
+    auto right = left;
+    left[3][0] = -1.f;
+    right[3][0] = 1.f;
+    const StereoParticleBounds bounds(left, right, 2048, 1024);
+    CHECK(bounds.visible({1.8f, 0.f, -1.f}));
+    CHECK(bounds.visible({-1.8f, 0.f, -1.f}));
+    CHECK(bounds.visible({2.49f, 1.99f, -1.f}));
+    CHECK_FALSE(bounds.visible({2.7f, 0.f, -1.f}));
+    CHECK_FALSE(bounds.visible({0.f, -2.2f, -1.f}));
+    CHECK_FALSE(bounds.visible({0.f, 0.f, 1.f}));
+    CHECK(bounds.visible({0.f, 0.f, 0.001f}));
+}
+
+TEST_CASE("Conservative sprite culling at world coordinates and reduced resolution", "[stereo-particles]") {
+    glm::mat4 projection(1.f);
+    projection[2][3] = -1.f;
+    projection[3][3] = 0.f;
+    projection[0][0] = 1.13f;
+    projection[1][1] = -0.94f;
+    glm::mat4 left(1.f);
+    left[3] = glm::vec4(8786.03f, -747.f, -100.f, 1.f);
+    auto right = left;
+    right[3][0] -= 0.065f;
+    for (unsigned w : {2064u, 1444u}) {
+        unsigned h = w + 128;
+        const wowee::rendering::StereoParticleBounds bounds(projection * left, projection * right, w, h);
+        int missed = 0, outside = 0;
+        for (float depth : {0.1f, 1.f, 20.f, 80.f}) {
+            for (int x = -22; x <= 22; ++x) for (int y = -22; y <= 22; ++y) {
+                const glm::vec3 pos(-8786.f + x * depth * .1f, 747.f + y * depth * .1f, 100.f - depth);
+                if (bounds.visible(pos)) continue;
+                ++outside;
+                for (const auto& eye : {left, right}) {
+                    const auto p = projection * (eye * glm::vec4(pos, 1.f));
+                    if (std::abs(p.x / p.w) <= 1.f + 1024.f / w &&
+                        std::abs(p.y / p.w) <= 1.f + 1024.f / h) ++missed;
+                }
+            }
+        }
+        CHECK(outside > 0);
+        CHECK(missed == 0);
+    }
 }

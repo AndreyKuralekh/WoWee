@@ -217,6 +217,18 @@ private:
     bool frameProfileEnabled_ = false;
     std::map<std::string, StageStat> stageStats_;
     std::chrono::steady_clock::time_point stageStatsSince_{};
+    std::chrono::steady_clock::time_point lastProfileFrame_{};
+    std::vector<double> frameIntervalsMs_;
+    std::vector<double> gpuFrameMs_;
+    // The largest individual stage on the longest frame, not the largest
+    // stage anywhere in the reporting window. Names point into stageStats_.
+    struct ProfilePeak {
+        double intervalMs = 0;
+        float stageMs = 0;
+        const std::string* stage = nullptr;
+        int frame = 0;
+    };
+    ProfilePeak currentFramePeak_, windowPeak_;
     /// What assets were found at startup, so the login screen can say so
     /// rather than every screen finding out separately.
     pipeline::AssetInventory assetInventory_;

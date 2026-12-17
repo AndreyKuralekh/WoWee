@@ -188,24 +188,8 @@ uint32_t M2Renderer::createInstance(uint32_t modelId, const glm::vec3& position,
     // object's scale comes from the server and is only known here.
     censusInstance(instance);
     instances.push_back(instance);
-    size_t idx = instances.size() - 1;
-    // Track special instances for fast-path iteration
-    if (mdlRef.isSmoke) {
-        smokeInstanceIndices_.push_back(idx);
-    }
-    if (mdlRef.isInstancePortal) {
-        portalInstanceIndices_.push_back(idx);
-    }
-    if (!mdlRef.particleEmitters.empty()) {
-        particleInstanceIndices_.push_back(idx);
-    }
-    if (clockMatters(instance)) timedInstanceIndices_.push_back(idx);
-    if (givesLight(mdlRef)) lightInstanceIndices_.push_back(idx);
-    if (mdlRef.hasAnimation && !mdlRef.disableAnimation) {
-        animatedInstanceIndices_.push_back(idx);
-    } else if (!mdlRef.particleEmitters.empty()) {
-        particleOnlyInstanceIndices_.push_back(idx);
-    }
+    const size_t idx = instances.size() - 1;
+    appendAuxIndices(idx);
     instanceIndexById[instance.id] = idx;
     insertBounds(spatialGrid, instance.worldBoundsMin, instance.worldBoundsMax, instance.id);
 
@@ -295,23 +279,8 @@ uint32_t M2Renderer::createInstanceWithMatrix(uint32_t modelId, const glm::mat4&
     // object's scale comes from the server and is only known here.
     censusInstance(instance);
     instances.push_back(instance);
-    size_t idx = instances.size() - 1;
-    if (mdl2.isSmoke) {
-        smokeInstanceIndices_.push_back(idx);
-    }
-    if (mdl2.isInstancePortal) {
-        portalInstanceIndices_.push_back(idx);
-    }
-    if (!mdl2.particleEmitters.empty()) {
-        particleInstanceIndices_.push_back(idx);
-    }
-    if (clockMatters(instance)) timedInstanceIndices_.push_back(idx);
-    if (givesLight(mdl2)) lightInstanceIndices_.push_back(idx);
-    if (mdl2.hasAnimation && !mdl2.disableAnimation) {
-        animatedInstanceIndices_.push_back(idx);
-    } else if (!mdl2.particleEmitters.empty()) {
-        particleOnlyInstanceIndices_.push_back(idx);
-    }
+    const size_t idx = instances.size() - 1;
+    appendAuxIndices(idx);
     instanceIndexById[instance.id] = idx;
     insertBounds(spatialGrid, instance.worldBoundsMin, instance.worldBoundsMax, instance.id);
 
@@ -771,9 +740,21 @@ void M2Renderer::update(float deltaTime, const glm::vec3& cameraPos, const glm::
         if (!instance.cachedModel) continue;
         emitParticles(instance, *instance.cachedModel, deltaTime);
         updateParticles(instance, deltaTime);
-        if (!instance.cachedModel->ribbonEmitters.empty()) {
-            updateRibbons(instance, *instance.cachedModel, deltaTime);
+    }
+
+    // Ribbon-only models never enter the particle loop. Drop distant trails
+    // so an effect returning to range cannot join two old world positions.
+    for (size_t idx : ribbonInstanceIndices_) {
+        if (idx >= instances.size()) continue;
+        auto& instance = instances[idx];
+        if (!instance.cachedModel) continue;
+        const glm::vec3 toCam = instance.position - cachedCamPos_;
+        if (glm::dot(toCam, toCam) > std::min(cachedMaxRenderDistSq_, kParticleMaxDistSq)) {
+            instance.ribbonEdges.clear();
+            instance.ribbonEdgeAccumulators.clear();
+            continue;
         }
+        updateRibbons(instance, *instance.cachedModel, deltaTime);
     }
     updateModelParticles();
 
@@ -1061,32 +1042,39 @@ void M2Renderer::dispatchCullCompute(VkCommandBuffer cmd, uint32_t frameIndex, c
     cmdPipelineBarrier2(cmd, dep);
 }
 
-void M2Renderer::setEnclosure(const WMORenderer* wmo) {
-    const uint32_t building = wmo ? wmo->enclosingInstance() : 0u;
-    enclosure_ = building != 0 ? wmo : nullptr;
-    if (building != enclosureBuilding_ || (enclosure_ && instances.size() != enclosureInstanceCount_)) {
-        if (building != enclosureBuilding_) enclosureGroupOf_.clear();
-        enclosureBuilding_ = building;
-        enclosureInstanceCount_ = instances.size();
-        if (enclosure_) {
-            // The group each model of the building stands in, once: models
-            // do not move, and the walk only changes which groups show.
-            for (const auto& inst : instances) {
-                if (inst.isGameObject || !enclosure_->insideEnclosureBounds(inst.position)) continue;
-                if (enclosureGroupOf_.count(inst.id)) continue;  // models streaming in: only the new ones
-                std::vector<int16_t> groups;
-                enclosure_->groupsAtInEnclosure(inst.position, groups);
-                enclosureGroupOf_.emplace(inst.id, std::move(groups));
-            }
-            if (enclosureGroupOf_.size() / 500 != enclosureLogged_ / 500) {
-                enclosureLogged_ = enclosureGroupOf_.size();
-                LOG_INFO("M2 enclosure: ", enclosureGroupOf_.size(), " models in building instance ", building);
-            }
+// Opt-in verification against the original floor + all-boxes test.
+// Skip transition frames and compare small batches on subsequent frames.
+void M2Renderer::verifyEnclosure() {
+    const uint32_t building = enclosure_ ? enclosure_->enclosingInstance() : 0u;
+    if (verifyBuilding_ != building) {
+        verifyBuilding_ = building;
+        verifyCursor_ = verifyCount_ = verifyMismatch_ = 0;
+        return;
+    }
+    if (!building || verifyCursor_ >= instances.size()) return;
+    std::vector<int16_t> groups;
+    unsigned floors = 0;
+    const auto stop = std::min(verifyCursor_ + 64, instances.size());
+    for (; verifyCursor_ < stop; ++verifyCursor_) {
+        const auto& inst = instances[verifyCursor_];
+        if (inst.isGameObject || !enclosure_->insideEnclosureBounds(inst.position)) continue;
+        enclosure_->groupsAtInEnclosure(inst.position, groups);
+        const bool expected = std::any_of(groups.begin(), groups.end(),
+            [&](int16_t group) { return enclosure_->enclosureShowsGroup(group); });
+        ++verifyCount_;
+        if (expected != enclosure_->enclosureShowsModel(inst.position, floors)) {
+            if (!verifyMismatch_++) LOG_ERROR("M2 room mismatch: building=", building, " model=", inst.id);
         }
     }
+    if (verifyCursor_ == instances.size())
+        LOG_INFO("M2 room check: building=", building, " checked=", verifyCount_, " mismatches=", verifyMismatch_);
 }
 
-void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera) {
+void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
+                        VkCommandBuffer blendCmd, VkCommandBuffer cutoutCmd, VkCommandBuffer foliageCmd,
+                        bool specializeLeaves) {
+    roomStats_ = {};
+    lastDrawCallCount = lastLeafDraws_ = lastSpecializedDraws_ = 0;
     if (instances.empty() || !opaquePipeline_) {
         return;
     }
@@ -1131,7 +1119,6 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         glowSprites_.push_back(sprite);
     }
 
-    lastDrawCallCount = 0;
     const float lavaAnimSeconds = std::chrono::duration<float>(
         std::chrono::steady_clock::now() - kLavaAnimStart).count();
 
@@ -1142,52 +1129,10 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     const uint32_t* visibility = static_cast<const uint32_t*>(cullOutputMapped_[frameIndex]);
     const bool gpuCullAvailable = (cullPipeline_ != VK_NULL_HANDLE && visibility != nullptr);
 
-    // Scatter the GPU visibility results back onto the instances they were
-    // computed for.  The results belong to the dispatch recorded on this slot
-    // ~2 frames ago, so they are keyed by that dispatch's instance IDs, never by
-    // the current array index: createInstance() appends and removeInstance()
-    // swap-removes, so a respawned game object lands at the volatile tail of the
-    // array and would otherwise inherit the verdict of whatever transient object
-    // (spell visual, streamed doodad, creature) held that index two frames back
-    // - leaving it culled for as long as the churn continued.
-    //
-    // Instances with no entry in the readable set were created after that
-    // dispatch and keep their defaults: visible, and exempt from the HiZ test.
-    //
-    // hizPrevCulledFrames is a hysteresis counter rather than a binary flag: an
-    // object must be culled for 2 consecutive frames before it stops counting as
-    // "previously visible", which prevents the 1-frame-on / 1-frame-off
-    // oscillation that showed up as doodad flicker near moving characters.
-    if (gpuCullAvailable) {
-        const auto& ids = cullReadableIds_[frameIndex < 2 ? frameIndex : 0];
-        for (size_t k = 0; k < ids.size(); ++k) {
-            // Fast path: with no churn since that dispatch the ordering still
-            // matches, so skip the hash lookup.
-            M2Instance* inst = nullptr;
-            if (k < instances.size() && instances[k].id == ids[k]) {
-                inst = &instances[k];
-            } else {
-                auto idxIt = instanceIndexById.find(ids[k]);
-                if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size())
-                    continue;  // instance was removed since the dispatch
-                inst = &instances[idxIt->second];
-            }
-            if (visibility[k]) {
-                inst->lastCullVisible = 1;
-                inst->hizPrevCulledFrames = 0;
-            } else {
-                inst->lastCullVisible = 0;
-                inst->hizPrevCulledFrames =
-                    std::min<uint8_t>(inst->hizPrevCulledFrames + 1, 3);
-            }
-        }
-    } else {
-        // No GPU cull data - conservatively treat everything as visible.
-        for (auto& inst : instances) {
-            inst.lastCullVisible = 1;
-            inst.hizPrevCulledFrames = 0;
-        }
-    }
+    // A swap-remove can put another object at the same index between the
+    // dispatch and readback. Use the CPU frustum for new or moved entries
+    // (including the whole first frame), never a missing or stale verdict.
+    const auto& readableIds = cullReadableIds_[frameIndex];
 
     // If GPU culling was not dispatched, fallback: compute distances on CPU
     float maxRenderDistanceSq;
@@ -1245,8 +1190,10 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
     const uint32_t totalInstances = static_cast<uint32_t>(instances.size());
     struct VisibleChunk {
+        RoomStats rooms;
         std::vector<VisibleEntry> opaque;
         std::vector<VisibleEntry> transparent;
+        size_t records = 0;
     };
 
     // Visibility classification is independent per instance and was the
@@ -1262,7 +1209,17 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         out.opaque.reserve((end - begin) / 3);
         out.transparent.reserve((end - begin) / 12);
         for (uint32_t i = begin; i < end; ++i) {
-            const auto& instance = instances[i];
+            auto& instance = instances[i];
+            const bool hasVerdict = gpuCullAvailable && i < numInstances &&
+                                    i < readableIds.size() && readableIds[i] == instance.id;
+            // Each worker owns a disjoint range. Preserve HiZ hysteresis on
+            // stable entries and exempt newcomers from stale depth.
+            if (hasVerdict) {
+                instance.hizPrevCulledFrames = visibility[i] ? 0 :
+                    std::min<uint8_t>(instance.hizPrevCulledFrames + 1, 3);
+            } else {
+                instance.hizPrevCulledFrames = 2;
+            }
             float distSq;
             float effectiveMaxDistSq;
 
@@ -1279,28 +1236,13 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
             // Hidden outright: a spare model particle, or a sky faded out.
             if (instance.fade <= 0.0f) continue;
-            // Shut in a building: only what stands in the groups its portals
-            // show is seen - not the world outside it, nor the far districts.
-            if (enclosure_ && !instance.isGameObject) {
-                // Found on the main thread in setEnclosure; read-only here.
-                const auto found = enclosureGroupOf_.find(instance.id);
-                if (found == enclosureGroupOf_.end()) continue;
-                bool shown = false;
-                for (int16_t g : found->second) {
-                    if (enclosure_->enclosureShowsGroup(g)) { shown = true; break; }
-                }
-                if (!shown) continue;
-            }
             if (forceNoCull_) {
                 if (!instance.cachedIsValid) continue;
                 glm::vec3 toCam = instance.position - camPos;
                 distSq = glm::dot(toCam, toCam);
                 effectiveMaxDistSq = instanceMaxDistSq;
-            } else if (gpuCullAvailable && i < numInstances) {
-                // Per-instance verdict scattered above - indexing visibility[]
-                // directly here would read the slot of whichever instance held
-                // this array position when the dispatch was recorded.
-                if (!instance.lastCullVisible) continue;
+            } else if (hasVerdict) {
+                if (!visibility[i]) continue;
                 glm::vec3 toCam = instance.position - camPos;
                 distSq = glm::dot(toCam, toCam);
                 effectiveMaxDistSq = instanceMaxDistSq;
@@ -1323,9 +1265,25 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                 if (distSq > effectiveMaxDistSq) continue;
             }
 
-            VisibleEntry visible{.index = i, .modelId = instance.modelId, .distSq = distSq, .effectiveMaxDistSq = effectiveMaxDistSq};
+            // Run after the usual distance and frustum tests. The portal
+            // walk is shared between eyes. Each worker owns its counters.
+            if (enclosure_ && !instance.isGameObject) {
+                ++out.rooms.tested;
+                if (!enclosure_->enclosureShowsModel(instance.position, out.rooms.floors)) continue;
+                ++out.rooms.shown;
+            }
+
+            const VisibleEntry visible{.index = i, .modelId = instance.modelId, .distSq = distSq,
+                                       .effectiveMaxDistSq = effectiveMaxDistSq,
+                                       .lightMask = localLightMask(instance)};
             // A faded instance is drawn blended, all of it - see M2Instance::fade.
             const bool faded = instance.fade < 0.999f;
+            const auto* model = instance.cachedModel;
+            if (model) {
+                if (!faded) ++out.records;
+                out.records += (faded || model->isSpellEffect)
+                    ? model->batches.size() : model->extraInstanceRecords;
+            }
             if (!faded) out.opaque.push_back(visible);
             if (faded || (instance.cachedModel &&
                 (instance.cachedModel->hasTransparentBatches || instance.cachedModel->isSpellEffect))) {
@@ -1347,7 +1305,12 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     classifyRange(lastChunk, lastChunk * chunkSize, totalInstances);
     for (auto& future : visibilityFutures) future.get();
 
+    size_t recordBound = 0;
     for (auto& chunk : chunks) {
+        roomStats_.tested += chunk.rooms.tested;
+        roomStats_.shown += chunk.rooms.shown;
+        roomStats_.floors += chunk.rooms.floors;
+        recordBound += chunk.records;
         sortedVisible_.insert(sortedVisible_.end(),
                               std::make_move_iterator(chunk.opaque.begin()),
                               std::make_move_iterator(chunk.opaque.end()));
@@ -1408,21 +1371,10 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     // vectors and a copy of the whole list, every frame, in the pass that
     // turned out to be the largest single piece of CPU work in the frame.
     const auto m2T1 = std::chrono::steady_clock::now();
+    roomStats_.cullMs = std::chrono::duration<double, std::milli>(m2T1 - m2T0).count();
     std::sort(sortedVisible_.begin(), sortedVisible_.end(),
               [](const VisibleEntry& a, const VisibleEntry& b) { return a.modelId < b.modelId; });
     const auto m2T2 = std::chrono::steady_clock::now();
-    // Reported at the end of the pass; see m2Profile above.
-    struct M2Phases { double cull, sort, record; std::size_t visible, instances; };
-    const auto sayPhases = [&](const M2Phases& p) {
-        static auto lastSaid = std::chrono::steady_clock::now();
-        const auto now = std::chrono::steady_clock::now();
-        if (now - lastSaid <= std::chrono::seconds(10)) return;
-        lastSaid = now;
-        LOG_WARNING("  m2 record: cull ", p.cull, "ms, sort ", p.sort,
-                    "ms, draws ", p.record, "ms over ", p.visible,
-                    " visible of ", p.instances, " instances");
-    };
-
     uint32_t currentModelId = UINT32_MAX;
     const M2ModelGPU* currentModel = nullptr;
     bool currentModelValid = false;
@@ -1557,11 +1509,39 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                                 pipelineLayout_, 2, 1, &dummyBoneSet_, 0, nullptr);
     }
 
+    // Count before recording, so a dense scene can grow on its first frame.
+    // A second eye recorded separately may already reference this same set.
+    if (instanceCanGrow_[frameIndex] && recordBound > instanceCapacity_[frameIndex]) {
+        uint32_t target = std::max(INITIAL_INSTANCE_DATA, instanceCapacity_[frameIndex]);
+        while (target < recordBound && target < MAX_INSTANCE_DATA) target *= 2;
+        if (target > instanceCapacity_[frameIndex] && allocateInstanceBuffer(frameIndex, target))
+            LOG_INFO("M2Renderer: slot ", frameIndex, " grew to ", target, " instance records");
+    }
+    instanceCanGrow_[frameIndex] = false;
+    const uint32_t capacity = instanceCapacity_[frameIndex];
+    size_t droppedBase = 0, staticFallback = 0, droppedTransparent = 0;
+    uint32_t baseWrites = 0, animatedWrites = 0;
+
     // Bind instance data SSBO (set 3) - per-instance transforms, fade, bones
     if (instanceSet_[frameIndex]) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 pipelineLayout_, 3, 1, &instanceSet_[frameIndex], 0, nullptr);
     }
+
+    // Each diagnostic stream needs its own pipeline, descriptors and mesh
+    // bindings. The images and instance records are shared, including LOD offsets.
+    const auto bindShared = [&](VkCommandBuffer target) {
+        vkCmdBindPipeline(target, VK_PIPELINE_BIND_POINT_GRAPHICS, opaquePipeline_);
+        const auto bind = [&](uint32_t index, VkDescriptorSet set) {
+            if (set) vkCmdBindDescriptorSets(target, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                            pipelineLayout_, index, 1, &set, 0, nullptr);
+        };
+        bind(0, perFrameSet);
+        bind(2, megaBoneSet_[frameIndex] ? megaBoneSet_[frameIndex] : dummyBoneSet_);
+        bind(3, instanceSet_[frameIndex]);
+    };
+    if (cutoutCmd) bindShared(cutoutCmd);
+    if (foliageCmd) bindShared(foliageCmd);
 
     // Reset instance SSBO write cursor for this frame
     instanceDataCount_ = 0;
@@ -1581,6 +1561,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             float fadeAlpha;
             bool useBones;
             uint16_t targetLOD;
+            std::array<uint32_t, 2> lightMask;
         };
         std::vector<PendingInstance> pending;
         pending.reserve(128);
@@ -1671,7 +1652,8 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                 uint16_t targetLOD = instance.drawWithHull ? uint16_t{0} : desiredLOD;
                 while (targetLOD > 0 && !(model.availableLODs & (1u << targetLOD))) --targetLOD;
 
-                pending.push_back({.instanceIdx = entry.index, .fadeAlpha = instanceFadeAlpha, .useBones = needsBones, .targetLOD = targetLOD});
+                pending.push_back({.instanceIdx = entry.index, .fadeAlpha = instanceFadeAlpha, .useBones = needsBones,
+                                   .targetLOD = targetLOD, .lightMask = entry.lightMask});
             }
 
             if (pending.empty()) { visStart = groupEnd; continue; }
@@ -1680,6 +1662,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             std::sort(pending.begin(), pending.end(),
                       [](const PendingInstance& a, const PendingInstance& b) { return a.targetLOD < b.targetLOD; });
 
+            bool cutoutBound = false, foliageBound = false;
             // Bind vertex/index buffers once per model group
             VkDeviceSize vbOffset = 0;
             vkCmdBindVertexBuffers(cmd, 0, 1, &model.vertexBuffer, &vbOffset);
@@ -1689,7 +1672,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             uint32_t baseSSBOOffset = instanceDataCount_;
             size_t writtenInstances = 0;
             for (const auto& p : pending) {
-                if (instanceDataCount_ >= MAX_INSTANCE_DATA) break;
+                if (instanceDataCount_ >= capacity) break;
                 auto& inst = instances[p.instanceIdx];
                 auto& e = instSSBO[instanceDataCount_];
                 e.model = inst.modelMatrix;
@@ -1705,35 +1688,17 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                 e.boneCount = static_cast<int32_t>(inst.boneMatrices.size());
                 e.highlight = inst.highlight;
                 e.flags = inst.afloat > 0 ? 1 : 0;
-                const auto lightMask = localLightMask(inst);
+                const auto& lightMask = p.lightMask;
                 e.lightMask[0] = lightMask[0];
                 e.lightMask[1] = lightMask[1];
                 instanceDataCount_++;
                 ++writtenInstances;
             }
 
-            // Drop what did not fit. The loop above stops writing at the cap,
-            // but the LOD sub-groups below are ranges over `pending` and were
-            // still being drawn in full - groupSSBOOffset then runs past the
-            // end of the buffer and the vertex shader reads instance data that
-            // is not there. That is a real out-of-bounds read on the GPU, not a
-            // missing model: it fires once per instance past the cap, hundreds
-            // of times a frame, and the device is lost seconds later.
-            //
-            // Truncating is safe here precisely because `pending` was sorted by
-            // LOD before the write: the sub-groups are contiguous and in the
-            // same order, so cutting the tail cuts whole instances rather than
-            // splitting a range.
-            if (writtenInstances < pending.size()) {
-                static bool warnedInstanceCap = false;
-                if (!warnedInstanceCap) {
-                    warnedInstanceCap = true;
-                    LOG_WARNING("M2Renderer: instance buffer full at ", MAX_INSTANCE_DATA,
-                                "; dropping ", pending.size() - writtenInstances,
-                                " instances of '", model.name, "' this frame");
-                }
-                pending.resize(writtenInstances);
-            }
+            // The LOD ranges below must describe only records actually written.
+            baseWrites += static_cast<uint32_t>(writtenInstances);
+            droppedBase += pending.size() - writtenInstances;
+            pending.resize(writtenInstances);
 
             // Process LOD sub-groups within this model group
             size_t lodIdx = 0;
@@ -1969,16 +1934,19 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
                     // Handle texture animation: if this batch has per-instance uvOffset,
                     // write a separate SSBO range with the correct offsets.
-                    bool hasBatchTexAnim = (batch.textureAnimIndex != 0xFFFF && model.hasTextureAnimation)
-                                           || model.isLavaModel;
+                    const bool hasBatchTexAnim = batch.textureAnimIndex != 0xFFFF ||
+                                                 batch.textureAnimIndex2 != 0xFFFF || model.isLavaModel;
                     uint32_t drawOffset = groupSSBOOffset;
-                    if (hasBatchTexAnim && instanceDataCount_ + groupSize <= MAX_INSTANCE_DATA) {
+                    if (hasBatchTexAnim && groupSize > capacity - instanceDataCount_) {
+                        staticFallback += groupSize;
+                    } else if (hasBatchTexAnim) {
+                        animatedWrites += groupSize;
                         drawOffset = instanceDataCount_;
                         // Hoist per-batch lookups: the transform pointer is fixed for
                         // every instance in this group; only the sampled translation
                         // varies (per-instance animTime).
                         const pipeline::M2TextureTransform* tt = nullptr;
-                        if (batch.textureAnimIndex != 0xFFFF && model.hasTextureAnimation) {
+                        if (batch.textureAnimIndex != 0xFFFF) {
                             uint16_t lookupIdx = batch.textureAnimIndex;
                             if (lookupIdx < model.textureTransformLookup.size()) {
                                 uint16_t transformIdx = model.textureTransformLookup[lookupIdx];
@@ -2034,7 +2002,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                             e.boneCount = static_cast<int32_t>(inst.boneMatrices.size());
                             e.highlight = inst.highlight;
                             e.flags = inst.afloat > 0 ? 1 : 0;
-                            const auto lightMask = localLightMask(inst);
+                            const auto& lightMask = p.lightMask;
                             e.lightMask[0] = lightMask[0];
                             e.lightMask[1] = lightMask[1];
                             instanceDataCount_++;
@@ -2111,9 +2079,28 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                             default: desiredPipeline = additivePipeline_; break;
                         }
                     }
-                    if (desiredPipeline != currentPipeline) {
-                        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
-                        currentPipeline = desiredPipeline;
+                    VkCommandBuffer target = cmd;
+                    const bool leaf = forceCutout && foliageCutout && !model.isGroundDetail;
+                    // Specialize only the single-texture lit material. Sky,
+                    // combiners, color keys, beams and unlit cards stay generic.
+                    if (specializeLeaves && leafPipeline_ && leaf && !skyMode_ &&
+                        batch.materialUBOMapped && batch.texture && batch.texture != whiteTexture_.get() &&
+                        batch.combine2 < 0 && !batch.colorKeyBlack && !(batch.materialFlags & 1) &&
+                        !model.isVolumetricBeam && !batch.volumetricBeam) {
+                        desiredPipeline = leafPipeline_;
+                    }
+                    if (cutoutCmd && foliageCmd && (forceCutout || effectiveBlendMode == 1)) {
+                        target = leaf ? foliageCmd : cutoutCmd;
+                        auto& bound = leaf ? foliageBound : cutoutBound;
+                        if (!bound) {
+                            vkCmdBindVertexBuffers(target, 0, 1, &model.vertexBuffer, &vbOffset);
+                            vkCmdBindIndexBuffer(target, model.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
+                            bound = true;
+                        }
+                    }
+                    if (target != cmd || desiredPipeline != currentPipeline) {
+                        vkCmdBindPipeline(target, VK_PIPELINE_BIND_POINT_GRAPHICS, desiredPipeline);
+                        if (target == cmd) currentPipeline = desiredPipeline;
                     }
 
                     // Update material UBO
@@ -2136,10 +2123,10 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
                     // Bind material descriptor set (set 1)
                     if (!batch.materialSet) continue;
-                    if (batch.materialSet != currentMaterialSet) {
-                        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    if (target != cmd || batch.materialSet != currentMaterialSet) {
+                        vkCmdBindDescriptorSets(target, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                                 pipelineLayout_, 1, 1, &batch.materialSet, 0, nullptr);
-                        currentMaterialSet = batch.materialSet;
+                        if (target == cmd) currentMaterialSet = batch.materialSet;
                     }
 
                     // Push constants + instanced draw
@@ -2147,8 +2134,12 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                     pc.texCoordSet = static_cast<int32_t>(batch.textureUnit);
                     fillSway(pc, model, skyMode_);
                     pc.instanceDataOffset = static_cast<int32_t>(drawOffset);
-                    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
-                    vkCmdDrawIndexed(cmd, batch.indexCount, groupSize, batch.indexStart, 0, 0);
+                    vkCmdPushConstants(target, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
+                    vkCmdDrawIndexed(target, batch.indexCount, groupSize, batch.indexStart, 0, 0);
+                    if (leaf) {
+                        ++lastLeafDraws_;
+                        if (desiredPipeline == leafPipeline_) ++lastSpecializedDraws_;
+                    }
                     if (skyMode_) ++skyDiagDrawsOpaque_;
                     lastDrawCallCount++;
                 }
@@ -2161,6 +2152,11 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     }
 
     // =====================================================================
+    if (blendCmd) {
+        cmd = blendCmd;
+        bindShared(cmd);
+    }
+
     // Pass 2: Transparent/additive batches - back-to-front per instance
     // =====================================================================
     // Transparent geometry must be drawn individually per instance in back-to-
@@ -2188,7 +2184,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             currentModel = instance.cachedModel;
             if (!currentModel) continue;
             if (currentModel->isInstancePortal) continue;
-            if (!currentModel->hasTransparentBatches && !currentModel->isSpellEffect) continue;
+            // Faded instances also take this pass, even on opaque-only models.
             if (!currentModel->vertexBuffer || !currentModel->indexBuffer) continue;
             currentModelValid = true;
             VkDeviceSize vbOff = 0;
@@ -2290,7 +2286,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             static const bool skyNoTexAnim =
                 std::getenv("WOWEE_SKY_M2_NO_TEXANIM") != nullptr;
             glm::vec2 uvOffset(0.0f);
-            if (batch.textureAnimIndex != 0xFFFF && model.hasTextureAnimation &&
+            if (batch.textureAnimIndex != 0xFFFF &&
                 !(skyMode_ && skyNoTexAnim)) {
                 uint16_t lookupIdx = batch.textureAnimIndex;
                 if (lookupIdx < model.textureTransformLookup.size()) {
@@ -2324,7 +2320,10 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             }
 
             // Write single instance entry to SSBO
-            if (instanceDataCount_ >= MAX_INSTANCE_DATA) continue;
+            if (instanceDataCount_ >= capacity) {
+                ++droppedTransparent;
+                continue;
+            }
             uint32_t drawOffset = instanceDataCount_;
             auto& e = instSSBO[instanceDataCount_];
             e.model = instance.modelMatrix;
@@ -2375,7 +2374,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             e.boneCount = static_cast<int32_t>(instance.boneMatrices.size());
             e.highlight = instance.highlight;
             e.flags = instance.afloat > 0 ? 1 : 0;
-            const auto lightMask = localLightMask(instance);
+            const auto& lightMask = entry.lightMask;
             e.lightMask[0] = lightMask[0];
             e.lightMask[1] = lightMask[1];
             instanceDataCount_++;
@@ -2470,9 +2469,25 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         }
     }
 
+    if (instanceDataCount_) {
+        vmaFlushAllocation(vkCtx_->getAllocator(), instanceAlloc_[frameIndex], 0,
+                           sizeof(M2InstanceGPU) * instanceDataCount_);
+    }
+    peakInstanceRecords_ = std::max(peakInstanceRecords_, instanceDataCount_);
+    if (droppedBase || staticFallback || droppedTransparent) {
+        const auto now = std::chrono::steady_clock::now();
+        if (lastInstanceWarning_ == std::chrono::steady_clock::time_point{} ||
+            now - lastInstanceWarning_ >= std::chrono::seconds(10)) {
+            lastInstanceWarning_ = now;
+            LOG_WARNING("M2Renderer: instance buffer full at ", capacity, " this pass: dropped base=",
+                        droppedBase, " static UV fallback=", staticFallback,
+                        " dropped transparent=", droppedTransparent);
+        }
+    }
+
     // Render glow sprites as billboarded additive point lights
     const uint32_t glowFrame = vkCtx_->getCurrentFrame() % kFlameBufferFrames;
-    if (!glowSprites_.empty() && particleAdditivePipeline_ && glowVB_[glowFrame] && glowTexDescSet_) {
+    if (!glowSprites_.empty() && particleAdditivePipeline_ && glowVB_[glowFrame] && glowVBMapped_[glowFrame] && glowTexDescSet_) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, particleAdditivePipeline_);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 particlePipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
@@ -2507,6 +2522,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         }
 
         VkDeviceSize offset = 0;
+        vmaFlushAllocation(vkCtx_->getAllocator(), glowVBAlloc_[glowFrame], 0, uploadCount * 9 * sizeof(float));
         vkCmdBindVertexBuffers(cmd, 0, 1, &glowVB_[glowFrame], &offset);
         vkCmdDraw(cmd, static_cast<uint32_t>(uploadCount), 1, 0, 0);
     }
@@ -2535,11 +2551,25 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         const auto ms = [](auto a, auto b) {
             return std::chrono::duration<double, std::milli>(b - a).count();
         };
-        sayPhases({.cull = ms(m2T0, m2T1),
-                   .sort = ms(m2T1, m2T2),
-                   .record = ms(m2T2, m2T3),
-                   .visible = sortedVisible_.size(),
-                   .instances = instances.size()});
+        if (!skyMode_) {
+            static auto lastSaid = m2T3;
+            static uint64_t lostBase = 0, lostUV = 0, lostTransparent = 0;
+            lostBase += droppedBase;
+            lostUV += staticFallback;
+            lostTransparent += droppedTransparent;
+            if (m2T3 - lastSaid >= std::chrono::seconds(10)) {
+                lastSaid = m2T3;
+                LOG_WARNING("  m2 record: cull ", ms(m2T0, m2T1), "ms, sort ", ms(m2T1, m2T2),
+                            "ms, draws ", ms(m2T2, m2T3), "ms over ", sortedVisible_.size(),
+                            " visible of ", instances.size(), " instances, base=", baseWrites,
+                            " UV=", animatedWrites, " transparent=", instanceDataCount_ - baseWrites - animatedWrites,
+                            " capacity=", capacity, " window peak=", peakInstanceRecords_,
+                            " droppedBase=", lostBase, " uvFallback=", lostUV,
+                            " droppedTransparent=", lostTransparent);
+                lostBase = lostUV = lostTransparent = 0;
+                peakInstanceRecords_ = 0;
+            }
+        }
     }
 }
 
@@ -2577,7 +2607,7 @@ bool M2Renderer::initializeShadow(VkRenderPass shadowRenderPass) {
     // Create shadow pipeline layout: set 1 = shadowParams_.layout, push constants = 128 bytes
     VkPushConstantRange pc{};
     // The fragment stage reads the alpha-test flags out of the same block.
-    pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pc.stageFlags = ShadowPush::stages;
     pc.offset = 0;
     pc.size = sizeof(ShadowPush);  // one combined matrix, plus the sway slot
     shadowPipelineLayout_ = createPipelineLayout(device, {shadowParams_.layout}, {pc});
@@ -2597,11 +2627,7 @@ bool M2Renderer::initializeShadow(VkRenderPass shadowRenderPass) {
         return false;
     }
 
-    // M2 vertex layout: 18 floats = 72 bytes stride
-    // loc0=pos(off0), loc1=normal(off12), loc2=texCoord0(off24), loc5=texCoord1(off32),
-    // loc3=boneWeights(off40), loc4=boneIndices(off56)
-    // Shadow shader locations: 0=aPos, 1=aTexCoord, 2=aBoneWeights, 3=aBoneIndicesF
-    // useBones=0 so locations 2,3 are never used
+    // Same M2 stride as the main pass, with only position and UV0 for shadows.
     VkVertexInputBindingDescription vertBind{};
     vertBind.binding = 0;
     vertBind.stride = 18 * sizeof(float);
@@ -2609,8 +2635,6 @@ bool M2Renderer::initializeShadow(VkRenderPass shadowRenderPass) {
     std::vector<VkVertexInputAttributeDescription> vertAttrs = {
         {.location = 0, .binding = 0, .format = VK_FORMAT_R32G32B32_SFLOAT,    .offset = 0},                     // aPos       -> position
         {.location = 1, .binding = 0, .format = VK_FORMAT_R32G32_SFLOAT,       .offset = 6 * sizeof(float)},     // aTexCoord  -> texCoord0
-        {.location = 2, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 10 * sizeof(float)},    // aBoneWeights
-        {.location = 3, .binding = 0, .format = VK_FORMAT_R32G32B32A32_SFLOAT, .offset = 14 * sizeof(float)},    // aBoneIndicesF
     };
 
     shadowPipeline_ = buildShadowPipeline(
@@ -2894,7 +2918,7 @@ void M2Renderer::recordShadowCasters(VkCommandBuffer cmd, const glm::mat4& light
                         .sway = glm::vec4(origin.x, origin.y, modelSwayZW.x, modelSwayZW.y),
                         .flags = passFlags,
                         .wind = wind};
-                    vkCmdPushConstants(cmd, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+                    vkCmdPushConstants(cmd, shadowPipelineLayout_, ShadowPush::stages,
                                        0, sizeof(ShadowPush), &push);
                     vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexStart, 0, 0);
                 }

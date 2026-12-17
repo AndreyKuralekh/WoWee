@@ -2642,7 +2642,8 @@ bool findArm(const pipeline::M2Model& model, int arm, int& upper, int& fore, int
     for (const auto& a : model.attachments) {
         if (a.id != kAttachmentHand[arm]) continue;
         int below1 = -1, below2 = -1;
-        for (int b = a.bone; b >= 0 && b < n; b = model.bones[b].parentBone) {
+        int remaining = n;
+        for (int b = a.bone; b >= 0 && b < n && remaining-- > 0; b = model.bones[b].parentBone) {
             if (model.bones[b].keyBoneId == kKeyBoneArm[arm]) {
                 upper = b;
                 fore = below1;
@@ -2659,6 +2660,65 @@ bool findArm(const pipeline::M2Model& model, int arm, int& upper, int& fore, int
 
 }  // namespace
 
+CharacterRenderer::ReachRig::ReachRig(const pipeline::M2Model& model) : posed(model.bones.size()) {
+    const auto& bones = model.bones;
+    const int n = static_cast<int>(bones.size());
+    const auto firstChild = [&](int parent) {
+        if (parent >= 0) {
+            for (int i = parent + 1; i < n; ++i)
+                if (bones[i].parentBone == parent) return i;
+        }
+        return -1;
+    };
+    constexpr int32_t keys[2][5] = {{17, 13, 14, 16, 15}, {12, 8, 9, 11, 10}}; // thumb to little
+    for (int arm = 0; arm < 2; ++arm) {
+        auto& rig = arms[arm];
+        if (!findArm(model, arm, rig.upper, rig.fore, rig.hand)) continue;
+        const int hand = rig.hand;
+        glm::vec3 fingers(0.0f);
+        int found = 0;
+        for (int i = hand + 1; i < n; ++i) {
+            if (bones[i].parentBone != hand) continue;
+            for (int f = 0; f < 5; ++f) {
+                if (bones[i].keyBoneId != keys[arm][f]) continue;
+                if (f > 0) {
+                    fingers += bones[i].pivot;
+                    ++found;
+                }
+                if (rig.first[f] >= 0) continue;
+                rig.first[f] = i;
+                rig.second[f] = firstChild(i);
+                if (f > 0) ++rig.fingerCount;
+            }
+        }
+        rig.thumbTip = firstChild(rig.second[0]);
+
+        // OpenXR wrist axes at rest. Fall back to the forearm on rigs
+        // with missing or coincident knuckles, avoiding a zero normal.
+        glm::vec3 z = found ? bones[hand].pivot - fingers / static_cast<float>(found) : glm::vec3(0.0f);
+        if (glm::length(z) < 1e-5f) z = bones[rig.fore].pivot - bones[hand].pivot;
+        if (glm::length(z) < 1e-5f) { rig.hand = -1; continue; }
+        z = glm::normalize(z);
+        glm::vec3 y = glm::cross(z, glm::vec3(arm == 0 ? 1.0f : -1.0f, 0.0f, 0.0f));
+        if (glm::length(y) < 1e-5f) y = glm::cross(z, glm::vec3(0.0f, 1.0f, 0.0f));
+        y = glm::normalize(y);
+        rig.wristBasis = glm::mat3(glm::cross(y, z), y, z);
+
+        // Keep the model's parent-before-child order for carrying the
+        // animation down just this arm, including equipment attachments.
+        std::fill(posed.begin(), posed.end(), uint8_t{0});
+        posed[rig.upper] = posed[rig.fore] = posed[hand] = 1;
+        for (int i = rig.upper + 1; i < n; ++i) {
+            const int parent = bones[i].parentBone;
+            if (parent < 0 || parent >= i || !posed[parent]) continue;
+            posed[i] = 1;
+            rig.descendants.push_back(i);
+        }
+        LOG_INFO("VR body: ", arm == 0 ? "left" : "right", " arm bones ", rig.upper, " ",
+                 rig.fore, " ", hand, ", ", found, " finger key bones under the hand");
+    }
+}
+
 // Each reaching arm posed after its animation: the upper arm and the forearm
 // turned so that the wrist is where it was asked to be, the elbow bent down
 // and out, and the hand turned as the wrist asked. An arm too short for the
@@ -2671,17 +2731,14 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
     const auto& bones = instance.cachedModel->data.bones;
     auto& m = instance.boneMatrices;
     const int n = static_cast<int>(m.size());
-    if (static_cast<int>(instance.boneLocals.size()) != n) return;
-    std::vector<uint8_t> moved(static_cast<size_t>(n), 0);
-    std::vector<uint8_t> posed(static_cast<size_t>(n), 0);  // set here, not carried down from a parent
+    if (static_cast<int>(instance.boneLocals.size()) != n || bones.size() != m.size()) return;
+    if (!instance.reachRig) instance.reachRig = std::make_unique<ReachRig>(instance.cachedModel->data);
+    auto& posed = instance.reachRig->posed;
     for (int arm = 0; arm < 2; ++arm) {
         if (!instance.armReach[arm]) continue;
-        // What this arm moves, and no more: the other arm's bones, posed
-        // already, hang from bones moved too and must not be put back.
-        std::fill(moved.begin(), moved.end(), uint8_t{0});
-        constexpr int32_t kKeyBoneFingers[2] = {13, 8};  // the first of index, middle, little, ring
-        int upper = -1, fore = -1, hand = -1;
-        if (!findArm(instance.cachedModel->data, arm, upper, fore, hand) || hand >= n) continue;
+        const auto& rig = instance.reachRig->arms[arm];
+        const int upper = rig.upper, fore = rig.fore, hand = rig.hand;
+        if (upper < 0 || fore < 0 || hand < 0) continue;
 
         const glm::vec3 pU = bones[upper].pivot, pF = bones[fore].pivot, pH = bones[hand].pivot;
         const float a = glm::length(pF - pU), b = glm::length(pH - pF);
@@ -2716,31 +2773,10 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         const glm::mat3 upperStretch = none + (stretch - 1.0f) * glm::outerProduct(upperRest, upperRest);
         const glm::mat3 foreStretch = none + (stretch - 1.0f) * glm::outerProduct(foreRest, foreRest);
 
-        // The hand at rest, framed as an OpenXR wrist is: -Z to the fingers,
-        // X across the knuckles (towards the thumb on a left hand, away from it
-        // on a right one), Y the back of the hand. The fingers are wherever
-        // their key bones under the hand are - some models have one for each,
-        // some one for all four - or on along the forearm if it has none. At
-        // rest the palms face the body and the thumbs point ahead, +X.
-        glm::vec3 fingers(0.0f);
-        int found = 0;
-        for (int i = hand + 1; i < n; ++i) {
-            const int32_t key = bones[i].keyBoneId;
-            if (bones[i].parentBone == hand && key >= kKeyBoneFingers[arm] && key < kKeyBoneFingers[arm] + 4) {
-                fingers += bones[i].pivot;
-                ++found;
-            }
-        }
-        const glm::vec3 z = found ? -glm::normalize(fingers / static_cast<float>(found) - pH) : -foreRest;
-        const glm::vec3 ahead(arm == 0 ? 1.0f : -1.0f, 0.0f, 0.0f);
-        const glm::vec3 y = glm::normalize(glm::cross(z, ahead));
-        const glm::vec3 x = glm::cross(y, z);
-        const glm::mat3 handTurn = instance.armReachTurn[arm] * glm::transpose(glm::mat3(x, y, z));
-        if (!instance.armReachLogged[arm]) {
-            instance.armReachLogged[arm] = true;
-            LOG_INFO("VR body: ", arm == 0 ? "left" : "right", " arm bones ", upper, " ", fore, " ", hand, ", ",
-                     found, " finger key bones under the hand");
-        }
+        const auto& x = rig.wristBasis[0];
+        const auto& y = rig.wristBasis[1];
+        const auto& z = rig.wristBasis[2];
+        const glm::mat3 handTurn = instance.armReachTurn[arm] * glm::transpose(rig.wristBasis);
 
         m[upper] = boneAt(shoulder, upperTurn, upperStretch, pU);
         m[fore] = boneAt(elbow, foreTurn, foreStretch, pF);
@@ -2757,29 +2793,14 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         // its pivot towards the palm. A model with one key bone for all four
         // fingers bends it as they bend on average.
         if (instance.armFingers[arm]) {
-            constexpr int32_t kKeyBoneFinger[2][5] = {{17, 13, 14, 16, 15}, {12, 8, 9, 11, 10}};  // thumb .. little
             const float* bend = instance.armFingerBend[arm];
-            int fingerBone[5] = {-1, -1, -1, -1, -1};
-            int fingersFound = 0;
-            for (int i = hand + 1; i < n; ++i) {
-                if (bones[i].parentBone != hand) continue;
-                for (int f = 0; f < 5; ++f) {
-                    if (bones[i].keyBoneId == kKeyBoneFinger[arm][f] && fingerBone[f] < 0) {
-                        fingerBone[f] = i;
-                        if (f > 0) ++fingersFound;
-                    }
-                }
-            }
             const glm::vec3 palm = -y;
             for (int f = 0; f < 5; ++f) {
-                const int first = fingerBone[f];
+                const int first = rig.first[f];
                 if (first < 0) continue;
-                int second = -1;
-                for (int i = first + 1; i < n && second < 0; ++i) {
-                    if (bones[i].parentBone == first) second = i;
-                }
+                const int second = rig.second[f];
                 float atKnuckle = bend[f * 2], beyond = bend[f * 2 + 1];
-                if (f > 0 && fingersFound == 1) {
+                if (f > 0 && rig.fingerCount == 1) {
                     atKnuckle = 0.25f * (bend[2] + bend[4] + bend[6] + bend[8]);
                     beyond = 0.25f * (bend[3] + bend[5] + bend[7] + bend[9]);
                 }
@@ -2800,12 +2821,8 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
                     const glm::mat3 firstTurn = turnBetween(along, inHand(instance.armThumbAim[arm][0]));
                     m[first] = m[hand] * turnAbout(pFirst, firstTurn);
                     posed[first] = 1;
-                    moved[first] = 1;
                     if (second >= 0) {
-                        int third = -1;
-                        for (int i = second + 1; i < n && third < 0; ++i) {
-                            if (bones[i].parentBone == second) third = i;
-                        }
+                        const int third = rig.thumbTip;
                         const glm::vec3 pSecond = bones[second].pivot;
                         glm::vec3 alongSecond = third >= 0 ? bones[third].pivot - pSecond : glm::vec3(0.0f);
                         alongSecond = glm::length(alongSecond) > 1e-5f ? glm::normalize(alongSecond) : along;
@@ -2815,7 +2832,6 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
                             turnBetween(glm::normalize(firstTurn * alongSecond), inHand(instance.armThumbAim[arm][1]));
                         m[second] = m[first] * turnAbout(pSecond, glm::transpose(firstTurn) * secondTurn * firstTurn);
                         posed[second] = 1;
-                        moved[second] = 1;
                     }
                     continue;
                 }
@@ -2853,23 +2869,18 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
                 };
                 m[first] = m[hand] * curl(pFirst, atKnuckle);
                 posed[first] = 1;
-                moved[first] = 1;
                 if (second >= 0) {
                     m[second] = m[first] * curl(bones[second].pivot, beyond);
                     posed[second] = 1;
-                    moved[second] = 1;
                 }
             }
         }
 
-        moved[upper] = moved[fore] = moved[hand] = 1;
-        for (int i = upper + 1; i < n; ++i) {
+        for (int i : rig.descendants) {
             if (posed[i]) continue;
             const int parent = bones[i].parentBone;
-            if (parent < 0 || !moved[parent]) continue;
             const glm::mat4& from = parent == upper ? upperPlain : parent == fore ? forePlain : m[parent];
             m[i] = from * instance.boneLocals[i];
-            moved[i] = 1;
         }
     }
 }

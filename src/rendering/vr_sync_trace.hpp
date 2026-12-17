@@ -1,0 +1,156 @@
+#pragma once
+
+#include "xr/frame_trace.hpp"
+#include "xr/frame_waits.hpp"
+#include "rendering/vk_context.hpp"
+#include "core/env_flag.hpp"
+#include "core/logger.hpp"
+#include <algorithm>
+#include <cstdlib>
+#include <cmath>
+#include <fstream>
+#include <iomanip>
+#include <locale>
+#include <vector>
+
+namespace wowee::rendering {
+
+// Consult the existing timestamp pool only after the normal frame-slot wait.
+// No polling thread, additional fences or host waits in the submission path.
+class VrSyncTrace {
+    xr::FrameHistory<MAX_FRAMES_IN_FLIGHT> history_;
+    PFN_vkGetCalibratedTimestampsEXT calibrate_ = nullptr;
+    uint64_t gpu_ = 0;
+    double cpu_ = 0, deviationMs_ = 0;
+    unsigned bits_ = 0;
+    std::ofstream csv_;
+
+    void calibrate(VkDevice device) {
+        const VkCalibratedTimestampInfoEXT info[] = {
+            {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr, VK_TIME_DOMAIN_DEVICE_EXT},
+            {VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT, nullptr, VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT}
+        };
+        uint64_t pair[2]{}, deviation = 0;
+        if (calibrate_(device, 2, info, pair, &deviation) == VK_SUCCESS) {
+            gpu_ = pair[0];
+            cpu_ = xr::counterMs(static_cast<int64_t>(pair[1]));
+            deviationMs_ = deviation / 1e6;
+        } else {
+            cpu_ = 0;
+            calibrate_ = nullptr;
+            LOG_WARNING("VR trace: calibration failed, recording relative GPU time only");
+        }
+    }
+
+public:
+    void open(VkInstance instance, VkPhysicalDevice physical, VkDevice device, bool extension) {
+        close();
+        const char* log = std::getenv("WOWEE_LOG_FILE");
+        if (!log || !*log) return;
+        if (extension) {
+            auto domains = reinterpret_cast<PFN_vkGetPhysicalDeviceCalibrateableTimeDomainsEXT>(
+                vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceCalibrateableTimeDomainsEXT"));
+            uint32_t n = 0;
+            if (domains && domains(physical, &n, nullptr) == VK_SUCCESS && n) {
+                std::vector<VkTimeDomainEXT> list(n);
+                if (domains(physical, &n, list.data()) == VK_SUCCESS &&
+                    std::find(list.begin(), list.end(), VK_TIME_DOMAIN_DEVICE_EXT) != list.end() &&
+                    std::find(list.begin(), list.end(), VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT) != list.end()) {
+                    calibrate_ = reinterpret_cast<PFN_vkGetCalibratedTimestampsEXT>(
+                        vkGetDeviceProcAddr(device, "vkGetCalibratedTimestampsEXT"));
+                }
+            }
+        }
+        const std::string path = std::string(log) + ".sync.csv";
+        csv_.open(path, std::ios::out | std::ios::trunc);
+        if (!csv_) {
+            LOG_WARNING("VR trace: could not open ", path);
+            return;
+        }
+        csv_.imbue(std::locale::classic());
+        csv_ << std::fixed << std::setprecision(5)
+             << "id,slot,previous,slot_ms,uploads_ms,xr_wait_ms,xr_begin_ms,submit_ms,submit_call_ms,"
+                "release_ms,end_ms,xr_end_ms,present_ms,period_ms,predicted_ms,gpu_ms,"
+                "gpu_start_ms,gpu_end_ms,deviation_ms,x,y,z,dx,dy,dz,"
+                "eyes_ms,record_ms,worker_wait_ms,terrain_ms,wmo_ms,m2_ms,char_ms,post_ms,"
+                "particle_worker_ms,models_ms,particles_ms,considered,rejected,written,runs,split,"
+                "gpu_mode,surface_lights,volume_fog,light_mask,fog_mask,early_wmo,"
+                "slot_ready_ms,acquire_ms,xr_images_ms,terrain_chunks,wmo_draws,m2_draws,m2_split,m2_mask,m2_leaf,leaf_draws,specialized_draws,"
+                "building,rooms,room_tests,room_shown,floor_tests,enclosure_ms,m2_cull_ms,verify_ms";
+        for (unsigned eye = 0; eye < 2; ++eye)
+            for (auto name : xr::gpuEyeStages)
+                csv_ << ",gpu" << eye << '_' << (name == "to headset" ? "copy" : name) << "_ms";
+        csv_ << '\n';
+        LOG_INFO("VR trace: GPU calibration=", calibrate_ != nullptr, " file=", path);
+    }
+
+    void close() {
+        if (csv_.is_open()) csv_.close();
+        history_ = {};
+        cpu_ = 0;
+        calibrate_ = nullptr;
+        xr::trace = {};
+    }
+
+    void setBits(unsigned bits) { bits_ = bits; }
+
+    void begin(unsigned slot, double slotMs) {
+        xr::trace = {};
+        if (!xr::trackFrameWaits || !csv_.is_open()) return;
+        xr::trace.id = ++history_.next;
+        xr::trace.previous = history_.pending.at(slot).id;
+        xr::trace.slotReady = xr::traceNowMs();
+        xr::trace.slotMs = slotMs;
+    }
+
+    void save(unsigned slot) { history_.save(slot, xr::trace); }
+
+    void resolve(unsigned slot, VkDevice device, double periodNs, const uint64_t* stamps, unsigned n,
+                 const char* const* labels = nullptr) {
+        auto f = history_.take(slot);
+        if (!f.world || !csv_) return;
+        csv_ << f.id << ',' << slot << ',' << f.previous << ',' << f.slotMs << ',' << f.uploadMs
+             << ',' << f.waitMs << ',' << f.beginMs << ',' << f.submit << ',' << f.submitted - f.submit
+             << ',' << f.releaseMs << ',' << f.end << ',' << f.returned - f.end << ',' << f.presentMs
+             << ',' << f.periodMs << ',';
+        if (f.predicted > 0) csv_ << f.predicted;
+        csv_ << ',';
+        const auto duration = stamps && n >= 2 && f.tail
+            ? xr::gpuOffsetMs(stamps[n-1], stamps[0], bits_, periodNs) : std::nullopt;
+        if (duration && *duration >= 0 && *duration < 1000) {
+            csv_ << *duration;
+            if (calibrate_ && (!cpu_ || xr::traceNowMs() - cpu_ > 250)) calibrate(device);
+            const auto offset = xr::gpuOffsetMs(stamps[n-1], gpu_, bits_, periodNs);
+            if (cpu_ && offset && std::abs(*offset) < 1000) {
+                const double finish = cpu_ + *offset;
+                csv_ << ',' << finish - *duration << ',' << finish << ',' << deviationMs_;
+            } else csv_ << ",,,";
+        } else csv_ << ",,,";
+        for (float c : f.position) csv_ << ',' << c;
+        for (float c : f.forward) csv_ << ',' << c;
+        csv_ << ',' << f.eyeMs << ',' << f.recordMs << ',' << f.workerWaitMs
+             << ',' << f.terrainMs << ',' << f.wmoMs << ',' << f.m2Ms << ',' << f.charMs << ',' << f.postMs
+             << ',' << f.particleWorkerMs << ',' << f.modelMs << ',' << f.particleMs
+             << ',' << f.considered << ',' << f.rejected << ',' << f.written << ',' << f.runs
+             << ',' << int(f.split) << ',' << f.gpuMode << ',' << f.surfaceLights << ',' << int(f.volumeFog) << ',' << int(f.lightMask)
+             << ',' << int(f.fogMask) << ',' << int(f.earlyWmo)
+             << ',' << f.slotReady << ',' << f.acquireMs << ',' << f.imagesMs
+             << ',' << f.terrainChunks << ',' << f.wmoDraws << ',' << f.m2Draws
+             << ',' << int(f.m2Split) << ',' << int(f.m2Mask)
+             << ',' << int(f.m2Leaf) << ',' << f.leafDraws << ',' << f.specializedDraws
+             << ',' << f.building << ',' << f.roomCount << ',' << f.roomTests << ',' << f.roomShown
+             << ',' << f.floorTests << ',' << f.enclosureMs << ',' << f.m2CullMs << ',' << f.verifyMs;
+        const auto eyes = xr::eyeDurations(f.tail ? stamps : nullptr, labels, n, bits_, periodNs);
+        for (const auto& eye : eyes) {
+            for (const auto& ms : eye) {
+                csv_ << ',';
+                if (ms) csv_ << *ms;
+            }
+        }
+        csv_ << '\n';
+        if ((f.id & 127) == 0) csv_.flush();
+    }
+};
+
+inline thread_local VrSyncTrace vrTrace;
+} // namespace wowee::rendering

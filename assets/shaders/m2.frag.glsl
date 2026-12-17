@@ -1,5 +1,9 @@
 #version 450
 
+// Specialized at pipeline creation only for the lit single-texture leaf
+// batches selected by M2Renderer. Both variants share all shading equations.
+layout(constant_id = 0) const bool leafOnly = false;
+
 layout(set = 0, binding = 0) uniform PerFrame {
     mat4 view;
     mat4 projection;
@@ -20,7 +24,12 @@ layout(set = 0, binding = 0) uniform PerFrame {
     mat4 rtViewProj;
     vec4 rtCameraPos;
     vec4 rtParams;
+    vec4 lightOriginStep;
+    uvec4 lightSlabs[48];
+    uvec4 m2Options;
 };
+
+#include "light_candidates.glsli"
 
 #include "rt_lighting.glsli"
 
@@ -127,15 +136,12 @@ vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo) {
     // a tree in the forest has none and skips the loop altogether.
     uvec2 mask = vLightMask;
     int count = min(localLightMeta.x, 64);
+    // Large crowns can touch many lights that miss a particular leaf.
+    // Never add a light excluded by the original per-instance mask.
+    if (m2Options.x != 0u && uint(bitCount(mask.x) + bitCount(mask.y)) >= m2Options.x)
+        mask &= lightCandidates(pos);
     while (mask.x != 0u || mask.y != 0u) {
-        int i;
-        if (mask.x != 0u) {
-            i = findLSB(mask.x);
-            mask.x &= mask.x - 1u;
-        } else {
-            i = 32 + findLSB(mask.y);
-            mask.y &= mask.y - 1u;
-        }
+        int i = nextLight(mask);
         if (i >= count) break;
         vec3 toLight = localLightPosRadius[i].xyz - pos;
         float radius = abs(localLightPosRadius[i].w);  // negative: a room's light
@@ -156,14 +162,10 @@ vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo) {
 
 // 4x4 Bayer dither matrix (normalized to 0..1)
 float bayerDither4x4(ivec2 p) {
-    int idx = (p.x & 3) + (p.y & 3) * 4;
-    float m[16] = float[16](
-         0.0/16.0,  8.0/16.0,  2.0/16.0, 10.0/16.0,
-        12.0/16.0,  4.0/16.0, 14.0/16.0,  6.0/16.0,
-         3.0/16.0, 11.0/16.0,  1.0/16.0,  9.0/16.0,
-        15.0/16.0,  7.0/16.0, 13.0/16.0,  5.0/16.0
-    );
-    return m[idx];
+    // Interleave the two low bits of (x xor y) and y in reverse order.
+    int xy = p.x ^ p.y;
+    int value = ((xy & 1) << 3) | ((p.y & 1) << 2) | (xy & 2) | ((p.y & 2) >> 1);
+    return float(value) * (1.0 / 16.0);
 }
 
 /// Value noise on a world position, for the haze inside a light beam.
@@ -221,10 +223,10 @@ vec4 fogVolumeSky(vec2 uv) {
 }
 
 void main() {
-    vec4 texColor = hasTexture != 0 ? texture(uTexture, TexCoord) : vec4(1.0);
+    vec4 texColor = (leafOnly || hasTexture != 0) ? texture(uTexture, TexCoord) : vec4(1.0);
     // A two-texture batch: a cloud card and the mask that shapes it, a
     // surface and its detail. Joined the way the model's combiner says.
-    if (combine2 >= 0) {
+    if (!leafOnly && combine2 >= 0) {
         vec4 t2 = texture(uTexture2, uvSet2 == 1 ? TexCoordAlt.zw : TexCoordAlt.xy);
         if (combine2 == 0) {
             texColor.rgb *= t2.rgb;
@@ -263,7 +265,7 @@ void main() {
     // camera moved that edge, so Hellfire's sky flickered while the view moved
     // and stood still when it did not, on its blended layers alone. The rescale
     // is for foliage cutouts, where a hard edge is the point.
-    if (vSkyMode != 0) {
+    if (!leafOnly && vSkyMode != 0) {
         // An opaque layer's alpha channel says nothing - it was never
         // blended - so only the fade is its alpha. That matters while the
         // sky crossfades between zones, when every layer is drawn blended.
@@ -281,7 +283,43 @@ void main() {
         return;
     }
 
-    bool isFoliage = (alphaTest == 2);
+    bool isFoliage = leafOnly || alphaTest == 2;
+    bool testAlpha = leafOnly || alphaTest != 0;
+
+    float sourceAlpha = texColor.a;
+    float alphaCutoff = 0.5;
+    if (isFoliage) {
+        alphaCutoff = 0.4;
+    } else if (alphaTest == 3) {
+        alphaCutoff = 0.25;
+    } else if (testAlpha) {
+        alphaCutoff = 0.4;
+    }
+    // Mip-alpha preservation: alpha mips average downward, thinning distant
+    // canopies to skeletons. Boost alpha with mip level so perceived leaf
+    // density stays constant with distance.
+    if (isFoliage && (leafOnly || hasTexture != 0)) {
+        // Gentler than it was: at 0.18 a mip-4 canopy came back with every
+        // leaf texel above 0.23 alpha opaque, which is a solid green mass
+        // rather than a thinned one. Coverage carries the rest now.
+        float mip = textureQueryLod(uTexture, TexCoord).x;
+        texColor.a *= 1.0 + clamp(mip, 0.0, 4.0) * 0.11;
+    }
+    if (testAlpha) {
+        // Screen-space sharpened alpha: rescale so the cutoff maps to the
+        // texel boundary. With MSAA + alpha-to-coverage on the cutout
+        // pipeline this dithers the edge band across samples, smoothing
+        // leaf silhouettes instead of the old hard binary discard.
+        float aGrad = fwidth(texColor.a);
+        texColor.a = clamp((texColor.a - alphaCutoff) / max(aGrad, 0.001) * 0.5 + 0.5, 0.0, 1.0);
+        if (texColor.a < 1.0 / 255.0) discard;
+    }
+    if (blendMode == 1 && texColor.a < 0.004) discard;
+    // Keep derivatives above divergent discards. Fully visible instances
+    // never fail the 4x4 threshold, whose maximum is 15/16.
+    bool ditherFade = leafOnly || (testAlpha && blendMode <= 1);
+    if (ditherFade && vFadeAlpha <= 15.0 / 16.0 &&
+        vFadeAlpha <= bayerDither4x4(ivec2(gl_FragCoord.xy))) discard;
 
     // Fix DXT fringe: transparent edge texels have garbage (black) RGB, and
     // bilinear drags it into the leaf's edge. The blurred high mip is the
@@ -294,44 +332,16 @@ void main() {
     // sheet. That is what took the contrast and the colour out of a lit
     // canopy and left it looking milky. A quarter alpha is where the fringe
     // stops and the leaf starts.
-    if (alphaTest != 0 && texColor.a > 0.01 && texColor.a < 0.25) {
+    if (testAlpha && sourceAlpha > 0.01 && sourceAlpha < 0.25) {
         vec3 mipColor = textureLod(uTexture, TexCoord, 4.0).rgb;
-        float trust = smoothstep(0.0, 0.25, texColor.a);
+        float trust = smoothstep(0.0, 0.25, sourceAlpha);
         texColor.rgb = mix(mipColor, texColor.rgb, trust);
     }
 
-    float alphaCutoff = 0.5;
-    if (alphaTest == 2) {
-        alphaCutoff = 0.4;
-    } else if (alphaTest == 3) {
-        alphaCutoff = 0.25;
-    } else if (alphaTest != 0) {
-        alphaCutoff = 0.4;
-    }
-    // Mip-alpha preservation: alpha mips average downward, thinning distant
-    // canopies to skeletons. Boost alpha with mip level so perceived leaf
-    // density stays constant with distance.
-    if (isFoliage && hasTexture != 0) {
-        // Gentler than it was: at 0.18 a mip-4 canopy came back with every
-        // leaf texel above 0.23 alpha opaque, which is a solid green mass
-        // rather than a thinned one. Coverage carries the rest now.
-        float mip = textureQueryLod(uTexture, TexCoord).x;
-        texColor.a *= 1.0 + clamp(mip, 0.0, 4.0) * 0.11;
-    }
-    if (alphaTest != 0) {
-        // Screen-space sharpened alpha: rescale so the cutoff maps to the
-        // texel boundary. With MSAA + alpha-to-coverage on the cutout
-        // pipeline this dithers the edge band across samples, smoothing
-        // leaf silhouettes instead of the old hard binary discard.
-        float aGrad = fwidth(texColor.a);
-        texColor.a = clamp((texColor.a - alphaCutoff) / max(aGrad, 0.001) * 0.5 + 0.5, 0.0, 1.0);
-        if (texColor.a < 1.0 / 255.0) discard;
-    }
-    if (colorKeyBlack != 0) {
+    if (!leafOnly && colorKeyBlack != 0) {
         float lum = dot(texColor.rgb, vec3(0.299, 0.587, 0.114));
         if (lum < colorKeyThreshold) discard;
     }
-    if (blendMode == 1 && texColor.a < 0.004) discard;
 
     // Per-instance color variation (foliage only).
     //
@@ -349,7 +359,7 @@ void main() {
     }
 
     vec3 norm = normalize(Normal);
-    bool foliageTwoSided = (alphaTest == 2);
+    bool foliageTwoSided = isFoliage;
     if (!foliageTwoSided && !gl_FrontFacing) norm = -norm;
 
     // The crown lit as one shape (TASK_09). A crown is many cards each turned
@@ -378,7 +388,7 @@ void main() {
         if (crownLit) diff = clamp((nDotL + foliageWrap) / (1.0 + foliageWrap), 0.0, 1.0);
 
     vec3 result;
-    if (unlit != 0) {
+    if (!leafOnly && unlit != 0) {
         result = texColor.rgb * emissiveBoost;
         // A lantern's glass (its only unlit batch) breathes with its flame.
         if (vGlassBreath > 0.0) result *= vGlassBreath;
@@ -392,6 +402,12 @@ void main() {
             result += vec3(0.32, 0.14, 0.025) * (emissiveBoost - 1.0) *
                       emissiveWeight;
         }
+    } else if (vRoomAmbient.w > 0.5) {
+        // A room replaces outdoor lighting. Skip the unused sun, shadow
+        // and RT samples, retaining two-sided room light and local lights.
+        float roomDotL = abs(dot(normalize(Normal), normalize(vRoomToLight)));
+        vec3 roomLight = vRoomAmbient.rgb * mix(0.7, 1.1, 0.5 + 0.5 * roomDotL) + vRoomDirect * roomDotL;
+        result = texColor.rgb * roomLight;
     } else {
         vec3 viewDir = normalize(viewPos.xyz - FragPos);
 
@@ -466,23 +482,6 @@ void main() {
         if (interiorDarken > 0.0) {
             result *= mix(1.0, 0.5, interiorDarken);
         }
-
-        // In a room the sky does not reach: lit as the client lights a
-        // doodad there - the building's ambient, raised or lowered (0.7-1.1)
-        // as the face turns to the doodad's light, plus its own colour from
-        // that light (MODD), warm in a Stormwind shop. Not the night sky's
-        // blue, which turned the cheese green.
-        if (vRoomAmbient.w > 0.5) {
-            // Either side of a face takes the light: a doodad whose triangles
-            // wind the other way (a shop's painting) reads as its back to
-            // gl_FrontFacing, so the turned normal faced the wall, and a thin
-            // two-sided one (a cargo net hung as a chandelier) has no back at
-            // all. Within a room the light is soft enough that this shows no
-            // wrong side.
-            float roomDotL = abs(dot(normalize(Normal), normalize(vRoomToLight)));
-            vec3 roomLight = vRoomAmbient.rgb * mix(0.7, 1.1, 0.5 + 0.5 * roomDotL) + vRoomDirect * roomDotL;
-            result = texColor.rgb * roomLight;
-        }
     }
 
     // Canopy ambient occlusion (foliage only). ModelHeight arrives as the
@@ -495,10 +494,10 @@ void main() {
         result *= aoFactor;
     }
 
-    if (unlit == 0) result += localLightContribution(FragPos, norm, texColor.rgb);
+    if (leafOnly || unlit == 0) result += localLightContribution(FragPos, norm, texColor.rgb);
 
     float dist = length(viewPos.xyz - FragPos);
-    if (blendMode >= 3) {
+    if (!leafOnly && blendMode >= 3) {
         // Additive. Mixing toward the fog colour would give the card's black
         // corners the fog's colour, and additive then adds that to the scene -
         // the whole quad shows up as a lit rectangle hanging in the air, which
@@ -518,7 +517,7 @@ void main() {
     // alpha-to-coverage turns it into per-sample coverage for smooth edges.
     // Color-key-only materials have no meaningful texture alpha; keep them
     // opaque after the discard.
-    if (colorKeyBlack != 0 && alphaTest == 0) {
+    if (!leafOnly && colorKeyBlack != 0 && alphaTest == 0) {
         outAlpha = vFadeAlpha;
     }
     // The distance fade, for a batch drawn with no blending to fade through.
@@ -528,10 +527,7 @@ void main() {
     // the coverage alone would give two steps at 2x MSAA and none with MSAA
     // off. Multiplying it into the coverage as well would take the leaf edges
     // with it, so the cutout keeps its own alpha.
-    if (alphaTest != 0 && blendMode <= 1) {
-        if (vFadeAlpha <= bayerDither4x4(ivec2(gl_FragCoord.xy))) discard;
-        outAlpha = texColor.a;
-    }
+    if (ditherFade) outAlpha = texColor.a;
     // Pressed on. The real client lifts the whole model while the button is
     // down over it, which is what says "this one, and the click landed": a
     // warm brightening rather than a tint, so a dark door reads as lit and a
@@ -558,7 +554,7 @@ void main() {
     // what kept the effect off the thing it was written for: the searchlight's
     // batches carry a raw blend mode of 0 or 1 and are turned additive later,
     // by the pass that draws them.
-    if (volumetricBeam != 0) {
+    if (!leafOnly && volumetricBeam != 0) {
         vec2 fromEdge = min(TexCoord, vec2(1.0) - TexCoord);
         float border = min(fromEdge.x, fromEdge.y);
         float t = fogParams.z;
@@ -641,7 +637,7 @@ void main() {
     //
     // ModelHeight is how far up its own model this fragment sits, so the fade
     // lands in the same place whatever size the fire is placed at.
-    if (fireCard != 0) {
+    if (!leafOnly && fireCard != 0) {
         float tipFade = 1.0 - smoothstep(0.55, 0.98, ModelHeight);
         outAlpha *= tipFade;
         // An additive card carries its brightness in the colour, so fading one

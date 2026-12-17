@@ -104,8 +104,8 @@ private:
     /// Gives a texture the dimensions of its own image on any axis nothing else
     /// decides. WoW's rule, and FrameXML depends on it - the friends list's
     /// status icon declares one anchor and no size whatsoever.
-    /// Labels and textures, in one pass. See sizeArtAndText.
-    void sizeArtAndText(WidgetTree& tree);
+    /// Visit only labels and textures whose measurement inputs changed.
+    size_t sizeArtAndText(WidgetTree& tree);
     void sizeTextureWidget(Widget* w);
     void sizeFontStringWidget(Widget* w, ImFont* font);
     void sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree);

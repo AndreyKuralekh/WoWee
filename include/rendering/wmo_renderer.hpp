@@ -2,6 +2,7 @@
 
 #include "rendering/collision_geometry.hpp"
 #include "rendering/room_light.hpp"
+#include "rendering/enclosure_visibility.hpp"
 #include "rendering/vk_shader.hpp"
 #include "rendering/spatial_grid.hpp"
 #include "rendering/shadow_params.hpp"
@@ -244,8 +245,10 @@ public:
     /// viewerPos is the character; portal culling seeds from it as well as from
     /// the camera, because at a doorway the two stand in different groups and
     /// neither alone is reliably the right place to start.
+    // A separate late buffer lets the sky depth-test against opaque walls
+    // while retaining the sky behind blended windows and glass.
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
-                const glm::vec3* viewerPos = nullptr);
+                const glm::vec3* viewerPos = nullptr, VkCommandBuffer late = VK_NULL_HANDLE);
 
     /**
      * Initialize shadow pipeline (Phase 7)
@@ -878,6 +881,7 @@ private:
     glm::vec3 enclosingBoundsMax_{0.0f};
     const ModelData* enclosingModel_ = nullptr;
     std::unordered_set<uint32_t> enclosingVisibleGroups_;
+    std::vector<EnclosureBox> visibleRoomBoxes_;
 public:
     /**
      * Whether the camera is shut in a building this frame: standing in one of
@@ -908,6 +912,9 @@ public:
      *  on a wall - the throne room's drapes over its doors - has its floor
      *  in the corridor beyond, and was hidden with the corridor. */
     void groupsAtInEnclosure(const glm::vec3& worldPos, std::vector<int16_t>& out) const;
+    // Prepared by updateEnclosure and read concurrently by the M2 cull workers.
+    bool enclosureShowsModel(const glm::vec3& worldPos, unsigned& floorTests) const;
+    size_t visibleRoomCount() const { return visibleRoomBoxes_.size(); }
     bool enclosureShowsGroup(int group) const {
         return group >= 0 && enclosingVisibleGroups_.count(static_cast<uint32_t>(group)) != 0;
     }

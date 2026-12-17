@@ -632,6 +632,10 @@ std::shared_ptr<DBCFile> AssetManager::cachedDBC(const std::string& name) const 
 // copy of each table rather than whichever finished last.
 std::shared_ptr<DBCFile> AssetManager::cacheDBC(const std::string& name,
                                                 std::shared_ptr<DBCFile> dbc) {
+    // NPC gear workers and the main thread can be the first readers at the
+    // same time. findRecordById lazily writes the index even on a const DBC.
+    // Build it on the private copy before publishing this table to readers.
+    if (name == "ItemDisplayInfo.dbc") (void)dbc->findRecordById(0);
     std::lock_guard<std::shared_mutex> lock(cacheMutex);
     return dbcCache.emplace(name, std::move(dbc)).first->second;
 }

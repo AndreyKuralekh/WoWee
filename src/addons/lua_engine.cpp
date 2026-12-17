@@ -1424,6 +1424,7 @@ int lua_Texture_SetButtonArt(lua_State* L) {
     else if (slot == "DisabledTexture")        w->buttonArt = ButtonArt::Disabled;
     else if (slot == "CheckedTexture")         w->buttonArt = ButtonArt::Checked;
     else if (slot == "DisabledCheckedTexture") w->buttonArt = ButtonArt::DisabledChecked;
+    wowee::addons::getWidgetTree(L)->queueMeasurement(*w);
     return 0;
 }
 
@@ -1555,7 +1556,7 @@ int lua_FontString_CanWordWrap(lua_State* L) {
 }
 int lua_FontString_SetNonSpaceWrap(lua_State* L) {
     auto* w = widgetOf(L, 1);
-    if (w) w->nonSpaceWrap = lua_toboolean(L, 2) != 0;
+    if (w) wowee::addons::getWidgetTree(L)->setNonSpaceWrap(*w, lua_toboolean(L, 2) != 0);
     return 0;
 }
 
@@ -1614,10 +1615,12 @@ int lua_MessageFrame_SetInsertMode(lua_State* L) {
 }
 
 // ── Tooltips ───────────────────────────────────────────────────────────────
-//
-// AddLine was a name in the method list and nothing else, so every tooltip in
-// the interface was empty: the frame was shown, positioned and sized, and had
-// nothing in it.
+// Some addons populate an ordinary frame as a tooltip without SetOwner.
+static void markTooltip(lua_State* L, wowee::ui::Widget* w) {
+    if (w->isTooltip) return;
+    if (auto* tree = wowee::addons::getWidgetTree(L)) tree->markTooltip(w->id);
+}
+
 int lua_Tooltip_AddLine(lua_State* L) {
     auto* w = widgetOf(L, 1);
     if (!w) return 0;
@@ -1646,7 +1649,7 @@ int lua_Tooltip_AddLine(lua_State* L) {
     // AddLine(text, r, g, b, wrapText). The sixth argument was read off the
     // call and dropped, and FrameXML passes it on every line of prose.
     line.wrap = lua_toboolean(L, 6) != 0;
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.push_back(std::move(line));
     return 0;
 }
@@ -1716,7 +1719,7 @@ int lua_Tooltip_SetFrameStack(lua_State* L) {
         return a.w->effLevel < b.w->effLevel;
     });
 
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.clear();
     auto line = [&](std::string text, float r, float g, float b) {
         wowee::ui::Widget::TooltipLine tl;
@@ -1776,7 +1779,7 @@ int lua_Tooltip_AddDoubleLine(lua_State* L) {
     line.rc[1] = colour(8);
     line.rc[2] = colour(9);
     line.rc[3] = 1.0f;
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.push_back(std::move(line));
     return 0;
 }
@@ -1793,7 +1796,7 @@ int lua_Tooltip_SetOwner(lua_State* L) {
     if (!tree || id == 0) return 0;
     auto* w = tree->get(id);
     if (!w) return 0;
-    w->isTooltip = true;
+    markTooltip(L, w);
     // Cleared here, because SetOwner is what precedes a fresh set of lines.
     w->tooltipLines.clear();
 
@@ -1869,7 +1872,7 @@ int lua_Tooltip_SetText(lua_State* L) {
     // tooltip that sometimes had no title.
     const bool isTooltipFrame = w && (w->isTooltip || w->objectType == "GameTooltip");
     if (!isTooltipFrame) { lua_pushboolean(L, 0); return 1; }
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.clear();
     // SetText starts a tooltip over, so whatever it was showing is no longer
     // what it is showing. __itemId is what GameTooltip:GetItem() answers from
@@ -1905,7 +1908,7 @@ int lua_Tooltip_SetText(lua_State* L) {
 /// what it does. ActionButton_SetTooltip asks for this and checks the answer -
 /// `if (GameTooltip:SetAction(self.action))` - so returning nothing meant
 /// every action button fell to its "no tooltip" branch.
-static bool fillItemTooltipById(wowee::ui::Widget* w, game::GameHandler* gh,
+static bool fillItemTooltipById(lua_State* L, wowee::ui::Widget* w, game::GameHandler* gh,
                                 uint32_t itemId);
 static bool fillItemTooltipById(lua_State* L, game::GameHandler* gh,
                                 uint32_t itemId);
@@ -1937,7 +1940,7 @@ static void appendDurabilityLine(wowee::ui::Widget* w, const game::ItemDef& item
 /// for, and answering false there is still the right answer. The caller reads
 /// it: `if ( GameTooltip:SetHyperlink(link) )` decides whether to show the
 /// tooltip at all.
-static bool fillQuestTooltip(wowee::ui::Widget* w, game::GameHandler* gh,
+static bool fillQuestTooltip(lua_State* L, wowee::ui::Widget* w, game::GameHandler* gh,
                              uint32_t questId) {
     if (!w || !gh || questId == 0) return false;
     // Through the public log rather than the private finder beside it: this
@@ -1949,7 +1952,7 @@ static bool fillQuestTooltip(wowee::ui::Widget* w, game::GameHandler* gh,
     if (!q) return false;
     if (q->title.empty() && q->objectives.empty()) return false;
 
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.clear();
     auto line = [&w](std::string text, float r, float g, float b) {
         wowee::ui::Widget::TooltipLine t;
@@ -1977,7 +1980,7 @@ static bool fillQuestTooltip(wowee::ui::Widget* w, game::GameHandler* gh,
     return true;
 }
 
-static bool fillSpellTooltip(wowee::ui::Widget* w, game::GameHandler* gh,
+static bool fillSpellTooltip(lua_State* L, wowee::ui::Widget* w, game::GameHandler* gh,
                              uint32_t spellId) {
     if (!w || !gh || spellId == 0) return false;
     const std::string& name = gh->getSpellName(spellId);
@@ -1992,7 +1995,7 @@ static bool fillSpellTooltip(wowee::ui::Widget* w, game::GameHandler* gh,
         w->tooltipLines.push_back(std::move(t));
     };
 
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.clear();
     line(name, "", 1.0f, 0.82f, 0.0f);   // gold, as WoW titles a tooltip
 
@@ -2048,7 +2051,7 @@ int lua_Tooltip_SetAction(lua_State* L) {
         return 1;
     }
     if (action.type == game::ActionBarSlot::SPELL) {
-        lua_pushboolean(L, fillSpellTooltip(w, gh, action.id) ? 1 : 0);
+        lua_pushboolean(L, fillSpellTooltip(L, w, gh, action.id) ? 1 : 0);
         return 1;
     }
     // A macro is the third kind a slot can hold and it has no tooltip of its
@@ -2139,7 +2142,7 @@ int lua_Tooltip_SetHyperlink(lua_State* L) {
 
     bool filled = false;
     if (kind == "spell" || kind == "enchant" || kind == "talent")
-        filled = fillSpellTooltip(w, gh, id);
+        filled = fillSpellTooltip(L, w, gh, id);
     else if (kind == "item") {
         filled = fillItemTooltipById(L, gh, id);
         if (filled) appendEnchantLineById(w, gh, enchantId);
@@ -2148,7 +2151,7 @@ int lua_Tooltip_SetHyperlink(lua_State* L) {
         gh->ensureItemInfo(id);
     }
     else if (kind == "quest")
-        filled = fillQuestTooltip(w, gh, id);
+        filled = fillQuestTooltip(L, w, gh, id);
 
     // Kept whole, so the refresh below rebuilds the item that was linked
     // rather than the template behind it, and set even when nothing could be
@@ -2170,7 +2173,7 @@ int lua_Tooltip_SetSpellByID(lua_State* L) {
     auto* w = widgetOf(L, 1);
     auto* gh = wowee::addons::getGameHandler(L);
     const uint32_t id = static_cast<uint32_t>(luaL_optnumber(L, 2, 0));
-    lua_pushboolean(L, fillSpellTooltip(w, gh, id) ? 1 : 0);
+    lua_pushboolean(L, fillSpellTooltip(L, w, gh, id) ? 1 : 0);
     return 1;
 }
 
@@ -2195,7 +2198,7 @@ int lua_Tooltip_SetGlyph(lua_State* L) {
     if (glyphId == 0) { lua_pushboolean(L, 0); return 1; }
     gh->ensureGlyphPropertiesLoaded();
     const uint32_t spellId = gh->getGlyphSpellId(glyphId);
-    lua_pushboolean(L, spellId && fillSpellTooltip(w, gh, spellId) ? 1 : 0);
+    lua_pushboolean(L, spellId && fillSpellTooltip(L, w, gh, spellId) ? 1 : 0);
     return 1;
 }
 
@@ -2217,7 +2220,7 @@ int lua_Tooltip_SetLFGCompletionReward(lua_State* L) {
         return 1;
     }
     const uint32_t itemId = reward.items[static_cast<size_t>(index) - 1].itemId;
-    lua_pushboolean(L, itemId && fillItemTooltipById(w, gh, itemId) ? 1 : 0);
+    lua_pushboolean(L, itemId && fillItemTooltipById(L, w, gh, itemId) ? 1 : 0);
     return 1;
 }
 
@@ -2243,7 +2246,7 @@ int lua_Tooltip_SetEquipmentSet(lua_State* L) {
         if (es.name == wanted) { set = &es; break; }
     if (!set) { lua_pushboolean(L, 0); return 1; }
 
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.clear();
     auto line = [&](std::string text, float r, float g, float b) {
         wowee::ui::Widget::TooltipLine tl;
@@ -2291,7 +2294,7 @@ int lua_Tooltip_SetQuestLogRewardSpell(lua_State* L) {
         if (const auto* q = wowee::addons::questAtLogRow(gh, gh->getSelectedQuestLogIndex()))
             spellId = q->rewardSpellId;
     }
-    lua_pushboolean(L, spellId && fillSpellTooltip(w, gh, spellId) ? 1 : 0);
+    lua_pushboolean(L, spellId && fillSpellTooltip(L, w, gh, spellId) ? 1 : 0);
     return 1;
 }
 
@@ -2326,7 +2329,7 @@ int lua_Tooltip_SetTalent(lua_State* L) {
     const std::string& name = gh->getSpellName(titleSpell);
     if (name.empty()) { lua_pushboolean(L, 0); return 1; }
 
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.clear();
 
     wowee::ui::Widget::TooltipLine title;
@@ -2385,7 +2388,7 @@ int lua_Tooltip_SetTradeSkillItem(lua_State* L) {
     const uint32_t spellId = recipe->spellId;
     if (spellId == 0) { lua_pushboolean(L, 0); return 1; }
 
-    w->isTooltip = true;
+    markTooltip(L, w);
     w->tooltipLines.clear();
     wowee::ui::Widget::TooltipLine title;
     title.left = recipe->name;
@@ -2458,7 +2461,7 @@ int lua_Tooltip_SetUnit(lua_State* L) {
     const std::string name = gh->lookupName(guid);
     if (name.empty()) { lua_pushboolean(L, 0); return 1; }
 
-    w->isTooltip = true;
+    markTooltip(L, w);
     // Whose tooltip this is, for IsUnit below.
     w->tooltipUnit = uidStr;
     w->tooltipLines.clear();
@@ -2548,9 +2551,9 @@ static void appendItemStats(wowee::ui::Widget* w, const game::ItemQueryResponseD
 /// gh is what turns the name into a tooltip: the ItemDef in a bag slot carries
 /// the name and the quality, and everything a player actually reads a tooltip
 /// for lives in the item cache behind it.
-static void fillItemTooltip(wowee::ui::Widget* w, const game::ItemDef& item,
+static void fillItemTooltip(lua_State* L, wowee::ui::Widget* w, const game::ItemDef& item,
                             game::GameHandler* gh) {
-    w->isTooltip = true;
+    markTooltip(L, w);
     // A setter that finds something to say also shows the tooltip. That is
     // WoW's behaviour and FrameXML leans on it: ContainerFrameItemButton_OnEnter
     // sets an owner, calls SetBagItem and stops - there is no Show anywhere in
@@ -2690,7 +2693,7 @@ static void appendItemStats(wowee::ui::Widget* w, const game::ItemQueryResponseD
 /// there is one quality colour table and one idea of what an item tooltip looks
 /// like. False when the cache has not heard of the item yet, which is the same
 /// answer an empty bag slot gives.
-static bool fillItemTooltipById(wowee::ui::Widget* w, game::GameHandler* gh,
+static bool fillItemTooltipById(lua_State* L, wowee::ui::Widget* w, game::GameHandler* gh,
                                 uint32_t itemId) {
     if (!w || !gh || itemId == 0) return false;
     const auto* info = gh->getItemInfo(itemId);
@@ -2700,7 +2703,7 @@ static bool fillItemTooltipById(wowee::ui::Widget* w, game::GameHandler* gh,
     def.name    = info->name;
     def.quality = static_cast<game::ItemQuality>(info->quality);
     def.subclassName = info->subclassName;
-    fillItemTooltip(w, def, gh);
+    fillItemTooltip(L, w, def, gh);
     return true;
 }
 
@@ -2731,7 +2734,7 @@ static bool fillItemTooltipById(lua_State* L, game::GameHandler* gh,
     const int top = lua_gettop(L);
     lua_getglobal(L, "_WoweePopulateItemTooltip");
     if (lua_isfunction(L, -1)) {
-        w->isTooltip = true;
+        markTooltip(L, w);
         w->tooltipLines.clear();
         lua_pushvalue(L, 1);                                  // self
         lua_pushnumber(L, static_cast<lua_Number>(itemId));
@@ -2752,7 +2755,7 @@ static bool fillItemTooltipById(lua_State* L, game::GameHandler* gh,
     // and OnTooltipSetItem has to fire, or everything hanging off that script
     // is skipped for exactly those items - the shift-key comparison first
     // among them, which reads the item back through GetItem().
-    if (fillItemTooltipById(w, gh, itemId)) {
+    if (fillItemTooltipById(L, w, gh, itemId)) {
         noteTooltipItem(L, itemId);
         fireTooltipSetItem(L);
         return true;
@@ -2997,7 +3000,7 @@ int lua_Tooltip_SetInventoryItem(lua_State* L) {
     // GetItemInfo has arrived for, and answering nothing there would be worse
     // than answering briefly.
     if (!fillItemTooltipById(L, gh, s.item.itemId)) {
-        fillItemTooltip(w, s.item, gh);
+        fillItemTooltip(L, w, s.item, gh);
         noteTooltipItem(L, s.item.itemId);
         fireTooltipSetItem(L);
     } else {
@@ -3119,7 +3122,7 @@ int lua_Tooltip_SetBagItem(lua_State* L) {
     // GetItemInfo has arrived for, and answering nothing there would be worse
     // than answering briefly.
     if (!fillItemTooltipById(L, gh, s.item.itemId)) {
-        fillItemTooltip(w, s.item, gh);
+        fillItemTooltip(L, w, s.item, gh);
         noteTooltipItem(L, s.item.itemId);
         fireTooltipSetItem(L);
     }
@@ -3612,7 +3615,11 @@ int lua_Texture_SetTexture(lua_State* L) {
         w->color[3] = static_cast<float>(luaL_optnumber(L, 5, 1.0));
     } else {
         w->solidColor = false;
-        w->texturePath = luaL_optstring(L, 2, "");
+        const char* path = luaL_optstring(L, 2, "");
+        if (w->texturePath != path) {
+            w->texturePath = path;
+            wowee::addons::getWidgetTree(L)->queueMeasurement(*w);
+        }
     }
     return 0;
 }
@@ -3772,8 +3779,10 @@ int lua_FontString_SetText(lua_State* L) {
     // which costs far more than the empty label does: one such call took out
     // chatconfigframe's whole OnEvent.
     const char* text = lua_isstring(L, 2) ? lua_tostring(L, 2) : "";
-    const std::string shown = wowee::ui::resolvePluralEscapes(text);
-    if (auto* w = widgetOf(L, 1)) w->text = shown;
+    if (auto* tree = wowee::addons::getWidgetTree(L)) {
+        if (auto* w = tree->get(widgetIdOf(L, 1)))
+            tree->setLabelText(*w, wowee::ui::resolvePluralEscapes(text));
+    }
     // GetText answers what was set, not what is drawn. WoW resolves the escape
     // on the way to the screen and hands the original back, and FrameXML reads
     // its own labels back in a few places to re-format them.
@@ -3887,6 +3896,7 @@ int lua_FontString_SetFont(lua_State* L) {
         // needs a font atlas rebuild, which cannot happen mid-frame.
         const double h = luaL_optnumber(L, 3, 0.0);
         if (h > 0.0) w->fontHeight = static_cast<float>(h);
+        wowee::addons::getWidgetTree(L)->queueMeasurement(*w);
     }
     return 0;
 }
@@ -3964,6 +3974,7 @@ static void applyFontObject(lua_State* L, int fontIndex, wowee::ui::Widget* w) {
         // where it says so.
         lua_getfield(L, -1, "font");
         if (lua_isstring(L, -1)) w->fontFace = lua_tostring(L, -1);
+        wowee::addons::getWidgetTree(L)->queueMeasurement(*w);
         lua_pop(L, 1);
         lua_getfield(L, -1, "outline");
         if (lua_isstring(L, -1)) w->fontOutline = lua_tostring(L, -1);
@@ -4036,6 +4047,7 @@ int lua_FontString_SetTextHeight(lua_State* L) {
     if (auto* w = widgetOf(L, 1)) {
         const double h = luaL_optnumber(L, 2, 0.0);
         if (h > 0.0) w->fontHeight = static_cast<float>(h);
+        wowee::addons::getWidgetTree(L)->queueMeasurement(*w);
     }
     return 0;
 }

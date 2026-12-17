@@ -1,4 +1,7 @@
 #include "core/entity_spawner.hpp"
+#include "core/npc_instance_textures.hpp"
+#include "core/thread_pool.hpp"
+#include "pipeline/m2_asset_loader.hpp"
 #include "rendering/m2_model_classifier.hpp"
 #include "core/appearance_composer.hpp"
 #include "pipeline/char_sections.hpp"
@@ -9,6 +12,7 @@
 
 #include "core/coordinates.hpp"
 #include "core/logger.hpp"
+#include "core/env_flag.hpp"
 #include "rendering/renderer.hpp"
 #include "rendering/animation_controller.hpp"
 #include "rendering/vk_context.hpp"
@@ -50,6 +54,42 @@ namespace core {
 //
 // One definition, so the next correction cannot land in only half the client.
 
+std::string npcCapePath(pipeline::AssetManager& assets, uint32_t displayId, bool female) {
+    if (!displayId) return {};
+    auto dbc = assets.loadDBC("ItemDisplayInfo.dbc");
+    if (!dbc) return {};
+    const auto row = dbc->findRecordById(displayId);
+    if (row < 0) return {};
+    const auto* layout = pipeline::getActiveDBCLayout()
+        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
+    for (uint32_t field : {layout ? (*layout)["LeftModelTexture"] : 3u,
+                           layout ? (*layout)["RightModelTexture"] : 4u}) {
+        const auto name = dbc->getString(static_cast<uint32_t>(row), field);
+        if (name.empty()) continue;
+        for (const auto& path : pipeline::capeTextureCandidates(name, female))
+            if (assets.fileExists(path)) return path;
+    }
+    return {};
+}
+
+namespace {
+// Enclose geometry and all per-display images in the same graphics upload.
+// A texture loaded outside a batch waits for a GPU fence on the calling thread.
+class NpcUpload {
+    rendering::CharacterRenderer& renderer_;
+    rendering::VkContext* ctx_;
+public:
+    NpcUpload(rendering::CharacterRenderer& renderer, rendering::VkContext* ctx)
+        : renderer_(renderer), ctx_(ctx) {
+        if (ctx_) ctx_->beginUploadBatch();
+    }
+    ~NpcUpload() {
+        renderer_.setPredecodedBLPCache(nullptr);
+        if (ctx_) ctx_->endUploadBatch();
+    }
+};
+} // namespace
+
 // --- Constructor / Destructor ---
 
 EntitySpawner::EntitySpawner(rendering::Renderer* renderer,
@@ -73,16 +113,26 @@ void EntitySpawner::initialize() {
 }
 
 void EntitySpawner::update() {
-    processPlayerSpawnQueue();
-    processCreatureSpawnQueue();
-    processAsyncNpcCompositeResults();
-    processDeferredEquipmentQueue();
-    processGameObjectSpawnQueue();
-    processPendingTransportRegistrations();
-    processPendingTransportDoodads();
-    processPendingMount();
-    processPendingRemotePlayerMounts();
-    syncCreatureStealthVisuals();
+    static const bool profile = envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+    const auto run = [](const char* queue, auto&& fn) {
+        if (!profile) { fn(); return; }
+        const auto start = std::chrono::steady_clock::now();
+        fn();
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        if (ms >= 2.0) LOG_WARNING("Spawn queue ", queue, " took ", ms, "ms");
+    };
+    run("players", [&] { processPlayerSpawnQueue(); });
+    run("creatures", [&] { processCreatureSpawnQueue(); });
+    run("NPC equipment", [&] { processNpcEquipment(); });
+    run("NPC skins", [&] { processAsyncNpcCompositeResults(); });
+    run("equipment", [&] { processDeferredEquipmentQueue(); });
+    run("objects", [&] { processGameObjectSpawnQueue(); });
+    run("transport registration", [&] { processPendingTransportRegistrations(); });
+    run("transport objects", [&] { processPendingTransportDoodads(); });
+    run("mount", [&] { processPendingMount(); });
+    run("other mounts", [&] { processPendingRemotePlayerMounts(); });
+    run("stealth", [&] { syncCreatureStealthVisuals(); });
 }
 
 void EntitySpawner::syncCreatureStealthVisuals() {
@@ -123,6 +173,7 @@ void EntitySpawner::syncCreatureStealthVisuals() {
 
 void EntitySpawner::shutdown() {
     clearAllQueues();
+    displayIdPredecodedTextures_.clear();
     // Clear all instances
     creatureInstances_.clear();
     creatureModelIds_.clear();
@@ -142,6 +193,8 @@ void EntitySpawner::shutdown() {
     creatureWeaponAttachAttempts_.clear();
     creatureWeaponSheath_.clear();
     playerInstances_.clear();
+    playerModelCache_.clear();
+    playerTextureSlotsByModelId_.clear();
     onlinePlayerAppearance_.clear();
     remotePlayerMounts_.clear();
     pendingRemotePlayerMounts_.clear();
@@ -157,6 +210,11 @@ void EntitySpawner::resetAllState() {
     // Despawn all entities (renderer cleanup)
     despawnAllCreatures();
     despawnAllPlayers();
+    // Logout can precede CharacterRenderer::clear; a map change can follow it.
+    if (auto* characters = renderer_ ? renderer_->getCharacterRenderer() : nullptr) {
+        for (const auto& [key, modelId] : playerModelCache_)
+            characters->unloadModelIfUnused(modelId);
+    }
     despawnAllGameObjects();
     clearMountState();
 
@@ -170,6 +228,8 @@ void EntitySpawner::resetAllState() {
     requestedCreatureDisplayIds_.clear();
     creatureRenderPosCache_.clear();
     playerInstances_.clear();
+    playerModelCache_.clear();
+    playerTextureSlotsByModelId_.clear();
     onlinePlayerAppearance_.clear();
     remotePlayerMounts_.clear();
     pendingRemotePlayerMounts_.clear();
@@ -197,6 +257,7 @@ void EntitySpawner::resetAllState() {
     nonRenderableCreatureDisplayIds_.clear();
     displayIdModelCache_.clear();
     displayIdTexturesApplied_.clear();
+    displayIdPredecodedTextures_.clear();
     charSectionsCache_.clear();
     charSectionsCacheBuilt_ = false;
 
@@ -219,10 +280,11 @@ void EntitySpawner::rebuildLookups() {
 }
 
 bool EntitySpawner::hasWorkPending() const {
-    return !pendingCreatureSpawns_.empty() || !asyncCreatureLoads_.empty() ||
+    return !npcEquipment_.empty() || !pendingCreatureSpawns_.empty() || !asyncCreatureLoads_.empty() ||
            !asyncNpcCompositeLoads_.empty() || !pendingPlayerSpawns_.empty() ||
            !asyncEquipmentLoads_.empty() || !deferredEquipmentQueue_.empty() ||
-           !pendingGameObjectSpawns_.empty() || !asyncGameObjectLoads_.empty();
+           !pendingGameObjectSpawns_.empty() || !asyncGameObjectLoads_.empty() ||
+           !gameObjectM2Loads_.empty() || !pendingWmoUploads_.empty();
 }
 
 void EntitySpawner::clearMountState() {
@@ -313,12 +375,28 @@ void EntitySpawner::queuePlayerSpawn(uint64_t guid, uint8_t raceId, uint8_t gend
 
 void EntitySpawner::queueGameObjectSpawn(uint64_t guid, uint32_t entry, uint32_t displayId,
                                           float x, float y, float z, float orientation, float scale) {
+    // A second CREATE while the model is loading supersedes its old transform.
+    gameObjectM2Loads_.cancel(guid);
+    std::erase_if(pendingGameObjectSpawns_, [guid](const auto& s) { return s.guid == guid; });
     pendingGameObjectSpawns_.push_back({guid, entry, displayId, x, y, z, orientation, scale});
+}
+
+void EntitySpawner::cancelPlayerEquipment(uint64_t guid) {
+    std::erase_if(deferredEquipmentQueue_, [guid](const auto& item) { return item.first == guid; });
+    // Destroying a running async future blocks. Drop it only when it is ready.
+    for (auto& load : asyncEquipmentLoads_)
+        if (load.guid == guid) load.cancelled = true;
 }
 
 void EntitySpawner::queuePlayerEquipment(uint64_t guid,
                                           const std::array<uint32_t, 19>& displayInfoIds,
                                           const std::array<uint8_t, 19>& inventoryTypes) {
+    // Complete snapshots supersede older decodes, including partially uploaded ones.
+    cancelPlayerEquipment(guid);
+    if (pendingPlayerSpawnGuids_.count(guid)) {
+        pendingOnlinePlayerEquipment_[guid] = {displayInfoIds, inventoryTypes};
+        return;
+    }
     deferredEquipmentQueue_.push_back({guid, {displayInfoIds, inventoryTypes}});
 }
 
@@ -331,11 +409,20 @@ void EntitySpawner::clearAllQueues() {
     creatureSpawnRetryDeadlines_.clear();
     creaturePermanentFailureGuids_.clear();
     deadCreatureGuids_.clear();
+    // Async decoders borrow AssetManager until the last future is released.
+    // Join during world teardown, before a new world can reuse the cache keys.
+    npcEquipment_.clear();
+    npcEquipmentModels_.clear();
+    playerModelLoads_.clear();
+    playerSkinLoads_.clear();
+    mountLoads_.clear();
     pendingPlayerSpawns_.clear();
     pendingPlayerSpawnGuids_.clear();
     pendingOnlinePlayerEquipment_.clear();
     deferredEquipmentQueue_.clear();
     pendingGameObjectSpawns_.clear();
+    gameObjectM2Loads_.clear();
+    gameObjectPendingState_.clear();
     // Including the one that is already partway onto the GPU. An incremental
     // upload survives a map change otherwise: processPendingWmoUploads() only
     // gives up when the renderer pointer is null, and a transition leaves the
@@ -376,6 +463,152 @@ void EntitySpawner::despawnAllGameObjects() {
 }
 
 // --- Methods extracted from Application (with comments preserved) ---
+
+bool EntitySpawner::decodePlayerImage(pipeline::AssetManager& assets, PlayerImages& images,
+                                      std::string path) {
+    if (path.empty()) return false;
+    std::replace(path.begin(), path.end(), '/', '\\');
+    std::transform(path.begin(), path.end(), path.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (images.count(path)) return true;
+    if (!assets.fileExists(path)) return false;
+    auto pixels = assets.loadTexture(path);
+    if (!pixels.isValid()) return false;
+    images.emplace(std::move(path), std::move(pixels));
+    return true;
+}
+
+// Read only immutable display data on the worker. The spawner joins these
+// jobs before the asset manager or the active expansion can change.
+EntitySpawner::PreparedNpcEquipment EntitySpawner::prepareEquipmentPart(
+        pipeline::AssetManager& assets, NpcEquipmentKey key, bool playerHeld) {
+    if (!key.itemDisplay) return {};
+    HelmVisual paths;
+    if (key.part == NpcPart::Helm) {
+        paths = resolveHelmVisual(assets, key.itemDisplay, key.race, key.sex);
+    } else if (!key.held()) {
+        paths = resolveShoulderVisual(assets, key.itemDisplay, key.race, key.sex,
+                                      key.part == NpcPart::LeftShoulder);
+    } else {
+        auto table = assets.loadDBC("ItemDisplayInfo.dbc");
+        if (!table) return {};
+        const auto row = table->findRecordById(key.itemDisplay);
+        if (row < 0) return {};
+        const auto art = pipeline::readItemDisplayArt(*table, static_cast<uint32_t>(row));
+        if (art.modelFile.empty()) return {};
+        const std::string dir = key.part == NpcPart::Shield
+            ? "Item\\ObjectComponents\\Shield\\" : "Item\\ObjectComponents\\Weapon\\";
+        paths.baseModelPath = dir + art.modelFile;
+        if (!art.textureName.empty()) paths.texturePath = dir + art.textureName + ".blp";
+        if (playerHeld) {
+            // For players the model and texture independently fall back to Shield.
+            const std::string shield = "Item\\ObjectComponents\\Shield\\";
+            paths.racialModelPath = std::move(paths.baseModelPath);
+            paths.baseModelPath = shield + art.modelFile;
+            if (!paths.texturePath.empty() && !assets.fileExists(paths.texturePath))
+                paths.texturePath = shield + art.textureName + ".blp";
+        }
+    }
+    if (!paths.valid()) return {};
+
+    PreparedNpcEquipment result;
+    result.model = std::make_shared<pipeline::M2Model>();
+    if (paths.racialModelPath.empty() ||
+        !pipeline::loadM2WithSkin(assets, paths.racialModelPath, *result.model)) {
+        if (!pipeline::loadM2WithSkin(assets, paths.baseModelPath, *result.model)) return {};
+    }
+
+    for (const auto& texture : result.model->textures) {
+        if (texture.type == 0) decodePlayerImage(assets, result.images, texture.filename);
+    }
+    if (decodePlayerImage(assets, result.images, paths.texturePath)) result.texture = std::move(paths.texturePath);
+    return result;
+}
+
+void EntitySpawner::processNpcEquipment() {
+    if (npcEquipment_.empty() || !renderer_ || !assetManager_) return;
+    auto* characters = renderer_->getCharacterRenderer();
+    auto* ctx = renderer_->getVkContext();
+    if (!characters || !ctx) return;
+
+    using Clock = std::chrono::steady_clock;
+    static const bool profile = envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+    const auto start = Clock::now();
+    auto submit = [assets = assetManager_](NpcEquipmentKey key) {
+        return ThreadPool::ioWorkers().submit([assets, key] {
+            try {
+                return prepareEquipmentPart(*assets, key);
+            } catch (const std::exception& e) {
+                LOG_WARNING("NPC equipment read failed for display ", key.itemDisplay, ": ", e.what());
+                return PreparedNpcEquipment{};
+            }
+        });
+    };
+    auto resident = [&](NpcEquipmentKey key) -> uint32_t {
+        // Non-owning. The renderer drops the model with its last instance.
+        const auto it = npcEquipmentModels_.find(key);
+        if (it == npcEquipmentModels_.end()) return 0;
+        if (characters->getModelData(it->second)) return it->second;
+        npcEquipmentModels_.erase(it);
+        return 0;
+    };
+    auto publish = [&](NpcEquipmentKey key, const NpcEquipmentTarget& target,
+                       uint32_t cached, PreparedNpcEquipment* ready) {
+        const auto instance = creatureInstances_.find(target.guid);
+        const auto display = creatureDisplayIds_.find(target.guid);
+        if (instance == creatureInstances_.end() || instance->second != target.instance ||
+            display == creatureDisplayIds_.end() || display->second != target.display) return;
+        if (key.held()) {
+            const auto state = creatureWeaponSheath_.find(target.guid);
+            if (state == creatureWeaponSheath_.end() || state->second != npcHands(target.guid)) {
+                // Force a fresh request even if the pose flips back before the next retry tick.
+                creatureWeaponsAttached_.erase(target.guid);
+                return;
+            }
+        }
+        const auto* model = cached ? characters->getModelData(cached) : ready->model.get();
+        const auto before = Clock::now();
+        bool attached = false;
+        if (model) {
+            const uint32_t id = cached ? cached : nextWeaponModelId_++;
+            NpcUpload upload(*characters, ctx);
+            if (!cached) characters->setPredecodedBLPCache(&ready->images);
+            const auto slot = target.mainHand ? game::EquipSlot::MAIN_HAND : game::EquipSlot::OFF_HAND;
+            const auto transform = key.held()
+                ? weaponLocalTransform(target.sheathed, slot, target.inventoryType) : glm::mat4(1.0f);
+            attached = characters->attachWeapon(target.instance, target.attachment, *model, id,
+                                                 cached ? std::string{} : ready->texture, transform);
+            if (attached && !cached) npcEquipmentModels_[key] = id;
+            if (!attached && !cached) characters->unloadModelIfUnused(id);
+        }
+        if (target.mainHand) {
+            if (attached) {
+                creatureWeaponAttachAttempts_.erase(target.guid);
+            } else {
+                creatureWeaponsAttached_.erase(target.guid);
+                ++creatureWeaponAttachAttempts_[target.guid];
+            }
+        }
+        if (profile) {
+            const auto now = Clock::now();
+            LOG_WARNING("NPC equipment: display=", target.display, " slot=", target.attachment,
+                        " cached=", cached != 0, " attached=", attached,
+                        " publish=", std::chrono::duration<double, std::milli>(now - before).count(),
+                        "ms age=", std::chrono::duration<double, std::milli>(now - target.queued).count(), "ms");
+        }
+    };
+    npcEquipment_.pump(submit, resident, publish, [&] {
+        return Clock::now() - start >= std::chrono::milliseconds(1);
+    });
+}
+
+EntitySpawner::NpcHands EntitySpawner::npcHands(uint64_t guid) const {
+    const auto entity = gameHandler_ ? gameHandler_->getEntityManager().getEntity(guid) : nullptr;
+    if (!entity) return {};
+    const uint16_t base = game::fieldIndex(game::UF::UNIT_VIRTUAL_ITEM_SLOT_ID);
+    const uint16_t slot = base == 0xFFFF ? 56 : base;
+    return {creatureWeaponState(guid), entity->getField(slot), entity->getField(slot + 1)};
+}
 
 bool EntitySpawner::tryAttachCreatureVirtualWeapons(uint64_t guid, uint32_t instanceId) {
     if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_ || !gameHandler_) return false;
@@ -461,19 +694,22 @@ bool EntitySpawner::tryAttachCreatureVirtualWeapons(uint64_t guid, uint32_t inst
     // And the animation it is playing has the last word, as in the original
     // client: a peasant chopping wood (emote state 234, EmoteWorkNoSheathe)
     // is sent with its axe put away and swings it from his hand.
-    const uint8_t weaponState = creatureWeaponState(guid);
+    const auto hands = npcHands(guid);
+    const uint8_t weaponState = hands.pose;
     const uint8_t sheathState = weaponState & 0x0F;
     const bool sheathed = (weaponState & 16) ? false : ((weaponState & 32) ? true : sheathState != 1);
     {
         // Said when an emote state overrides the sheath state, so a peasant
         // with its axe in the wrong place can be looked up.
         const auto prev = creatureWeaponSheath_.find(guid);
-        if ((weaponState & 48) != 0 && (prev == creatureWeaponSheath_.end() || prev->second != weaponState)) {
+        if ((weaponState & 48) != 0 && (prev == creatureWeaponSheath_.end() || prev->second.pose != weaponState)) {
             LOG_DEBUG("NPC weapons ", (weaponState & 16) ? "in hand" : "put away", " for its emote state: guid 0x",
                       std::hex, guid, std::dec, " sheath state ", static_cast<int>(sheathState));
         }
     }
-    creatureWeaponSheath_[guid] = weaponState;    for (uint32_t point : {kAttachShield, kAttachRightHand, kAttachLeftHand, kAttachBack,
+    creatureWeaponSheath_[guid] = hands;
+    npcEquipment_.cancel(guid, true);
+    for (uint32_t point : {kAttachShield, kAttachRightHand, kAttachLeftHand, kAttachBack,
                            kAttachSheathShield, kAttachHipWeaponLeft, kAttachHipWeaponRight}) {
         charRenderer->detachWeapon(instanceId, point);
     }
@@ -488,7 +724,6 @@ bool EntitySpawner::tryAttachCreatureVirtualWeapons(uint64_t guid, uint32_t inst
         const bool shield = invType == game::InvType::SHIELD;
         const uint32_t attachmentId = weaponAttachment(sheathed, slot, static_cast<uint8_t>(invType));
         if (attachmentId == UINT32_MAX) return true;  // put away where nothing shows
-        const glm::mat4 localTransform = weaponLocalTransform(sheathed, slot, static_cast<uint8_t>(invType));
         uint32_t resolvedDisplayId = resolveDisplayInfoId(itemDisplayId);
         if (resolvedDisplayId == 0) return false;
         int32_t recIdx = itemDisplayDbc->findRecordById(resolvedDisplayId);
@@ -497,23 +732,10 @@ bool EntitySpawner::tryAttachCreatureVirtualWeapons(uint64_t guid, uint32_t inst
         const auto art = pipeline::readItemDisplayArt(*itemDisplayDbc,
                                                       static_cast<uint32_t>(recIdx));
         if (art.modelFile.empty()) return false;
-        const std::string& modelFile = art.modelFile;
-        const std::string& textureName = art.textureName;
-
-        const std::string dir = shield ? "Item\\ObjectComponents\\Shield\\" : "Item\\ObjectComponents\\Weapon\\";
-        std::string m2Path = dir + modelFile;
-        pipeline::M2Model weaponModel;
-        if (!loadWeaponM2(m2Path, weaponModel)) return false;
-
-        std::string texturePath;
-        if (!textureName.empty()) {
-            texturePath = dir + textureName + ".blp";
-            if (!assetManager_->fileExists(texturePath)) texturePath.clear();
-        }
-
-        uint32_t weaponModelId = nextWeaponModelId_++;
-        return charRenderer->attachWeapon(instanceId, attachmentId, weaponModel, weaponModelId, texturePath,
-                                          localTransform);
+        npcEquipment_.enqueue({shield ? NpcPart::Shield : NpcPart::Held, resolvedDisplayId},
+                              {guid, instanceId, displayId, attachmentId,
+                               slot == game::EquipSlot::MAIN_HAND, sheathed, static_cast<uint8_t>(invType)});
+        return true;
     };
 
     auto hasResolvableWeaponModel = [&](uint32_t itemDisplayId) -> bool {
@@ -584,8 +806,8 @@ bool EntitySpawner::tryAttachCreatureVirtualWeapons(uint64_t guid, uint32_t inst
             attachNpcWeaponDisplay(offHand, game::EquipSlot::OFF_HAND);
         }
     }
-    // Success if main-hand attached when there was at least one candidate.
-    return hadWeaponCandidate && attachedMain;
+    // Empty known slots are settled until a VALUES update changes them.
+    return attachedMain || (slotsKnown && !hadWeaponCandidate);
 }
 
 uint32_t EntitySpawner::animationWeaponFlags(uint32_t animId) const {
@@ -633,14 +855,15 @@ uint8_t EntitySpawner::creatureWeaponState(uint64_t guid) const {
 bool EntitySpawner::retryCreatureVirtualWeapons(uint64_t guid, uint32_t instanceId,
                                                 uint8_t maxAttempts) {
     if (creatureWeaponsAttached_.count(guid)) {
-        // Hung already: again only when the sheath state has changed since -
-        // an NPC drawing its weapons to fight, or putting them away after -
-        // or its emote state takes the weapon in hand or puts it away.
+        // The server can replace the items without changing the pose.
         if (!gameHandler_) return false;
-        const uint8_t now = creatureWeaponState(guid);
+        const auto now = npcHands(guid);
         auto it = creatureWeaponSheath_.find(guid);
         if (it == creatureWeaponSheath_.end() || it->second == now) return false;
-        tryAttachCreatureVirtualWeapons(guid, instanceId);
+        if (!tryAttachCreatureVirtualWeapons(guid, instanceId)) {
+            creatureWeaponsAttached_.erase(guid);
+            creatureWeaponAttachAttempts_[guid] = 1;
+        }
         return true;
     }
     const auto attemptIt = creatureWeaponAttachAttempts_.find(guid);
@@ -649,8 +872,8 @@ bool EntitySpawner::retryCreatureVirtualWeapons(uint64_t guid, uint32_t instance
     if (attempts >= maxAttempts) return false;
 
     if (tryAttachCreatureVirtualWeapons(guid, instanceId)) {
+        // Clear the failure counter only when publication succeeds.
         creatureWeaponsAttached_.insert(guid);
-        creatureWeaponAttachAttempts_.erase(guid);
     } else {
         creatureWeaponAttachAttempts_[guid] = static_cast<uint8_t>(attempts + 1);
     }
@@ -1522,44 +1745,9 @@ if (const auto* md = charRenderer->getModelData(modelId)) {
                 const auto* idiL = pipeline::getActiveDBCLayout()
                     ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
 
-                uint32_t capeDisplayId = itExtra->second.equipDisplayId[10];
-                if (capeDisplayId != 0 && itemDisplayDbc) {
-                        int32_t recIdx = itemDisplayDbc->findRecordById(capeDisplayId);
-                        if (recIdx >= 0) {
-                            const uint32_t leftTexField = idiL ? (*idiL)["LeftModelTexture"] : 3u;
-                            const uint32_t rightTexField = idiL ? (*idiL)["RightModelTexture"] : 4u;
-                            std::vector<std::string> capeNames;
-                            auto addName = [&](const std::string& n) {
-                                if (!n.empty() &&
-                                    std::find(capeNames.begin(), capeNames.end(), n) == capeNames.end()) {
-                                    capeNames.push_back(n);
-                                }
-                            };
-                            addName(itemDisplayDbc->getString(static_cast<uint32_t>(recIdx), leftTexField));
-                            addName(itemDisplayDbc->getString(static_cast<uint32_t>(recIdx), rightTexField));
-
-                            const bool npcIsFemale = (itExtra->second.sexId == 1);
-                            // Same list, same order, one place:
-                            // pipeline/item_textures.hpp.
-                            std::vector<std::string> candidates;
-                            for (const auto& raw : capeNames) {
-                                for (auto& c : pipeline::capeTextureCandidates(raw, npcIsFemale)) {
-                                    if (std::find(candidates.begin(), candidates.end(), c) ==
-                                        candidates.end()) {
-                                        candidates.push_back(std::move(c));
-                                    }
-                                }
-                            }
-
-                            for (const auto& p : candidates) {
-                                if (assetManager_->fileExists(p)) {
-                                    hasRenderableCape = true;
-                                    capeTexturePath = p;
-                                    break;
-                                }
-                            }
-                        }
-                }
+                capeTexturePath = npcCapePath(*assetManager_, itExtra->second.equipDisplayId[10],
+                                              itExtra->second.sexId == 1);
+                hasRenderableCape = !capeTexturePath.empty();
 
                 // Read GeosetGroup1 from equipment to drive clothed mesh selection
                 if (itemDisplayDbc) {
@@ -1841,6 +2029,14 @@ if (const auto* md = charRenderer->getModelData(modelId)) {
 // Per instance rather than per model, because two NPCs sharing one model still
 // have their own hair colour - which is why these are texture slot overrides on
 // the instance and not textures on the model.
+NpcInstanceTextures EntitySpawner::npcInstanceTextures(const HumanoidDisplayExtra& extra) const {
+    return NpcInstanceTextures::fromSections(
+        lookupCharSection(extra.raceId, extra.sexId, 3, extra.hairStyleId, extra.hairColorId, 0),
+        lookupCharSection(extra.raceId, extra.sexId, 0, 0, extra.skinId, 1),
+        lookupCharSection(extra.raceId, extra.sexId, 0, 0, extra.skinId, 0),
+        !extra.bakeName.empty(), extra.equipDisplayId);
+}
+
 void EntitySpawner::applyHumanoidInstanceOverrides(uint32_t instanceId, uint32_t modelId,
                                                    uint32_t displayId) {
     auto* charRenderer = renderer_->getCharacterRenderer();
@@ -1853,10 +2049,10 @@ void EntitySpawner::applyHumanoidInstanceOverrides(uint32_t instanceId, uint32_t
             const auto& extra = itExtra2->second;
             const auto* md = charRenderer->getModelData(modelId);
             if (md) {
-                    // Look up hair texture (section 3) via cache
+                    auto layers = npcInstanceTextures(extra);
+                    layers.retainModelSlots(md->textures);
                     rendering::VkTexture* whiteTex = charRenderer->loadTexture("");
-                    std::string hairPath = lookupCharSection(
-                        extra.raceId, extra.sexId, 3, extra.hairStyleId, extra.hairColorId, 0);
+                    const auto& hairPath = layers.hair;
                     if (!hairPath.empty()) {
                         rendering::VkTexture* hairTex = charRenderer->loadTexture(hairPath);
                         if (hairTex && hairTex != whiteTex) {
@@ -1878,18 +2074,8 @@ void EntitySpawner::applyHumanoidInstanceOverrides(uint32_t instanceId, uint32_t
                     // the face detail fell back to the body art and every
                     // NPC wore its skin colour where its eyes should be.
                     {
-                        std::string extraPath = lookupCharSection(
-                            extra.raceId, extra.sexId, 0, 0, extra.skinId, 1);
+                        const auto& extraPath = layers.head;
                         int extraSlots = 0;
-                        // Seven race and sex pairs name no extra art, and
-                        // their models still carry 'Ohren' in the slot - a
-                        // name that is not a file. The body skin is a poor
-                        // substitute for an ear texture and a far better one
-                        // than nothing, which is what those ears had.
-                        if (extraPath.empty()) {
-                            extraPath = lookupCharSection(
-                                extra.raceId, extra.sexId, 0, 0, extra.skinId, 0);
-                        }
                         rendering::VkTexture* extraTex =
                             extraPath.empty() ? nullptr : charRenderer->loadTexture(extraPath);
                         if (extraTex && extraTex != whiteTex) {
@@ -1933,22 +2119,12 @@ void EntitySpawner::applyHumanoidInstanceOverrides(uint32_t instanceId, uint32_t
                     // Look up skin texture (section 0) for per-instance skin color.
                     // Skip when the NPC has a baked texture or composited equipment -
                     // those already encode armor over skin and must not be replaced.
-                    bool hasEquipOrBake = !extra.bakeName.empty();
-                    if (!hasEquipOrBake) {
-                        for (int s = 0; s < 11 && !hasEquipOrBake; s++)
-                            if (extra.equipDisplayId[s] != 0) hasEquipOrBake = true;
-                    }
-                    if (!hasEquipOrBake) {
-                        std::string skinPath = lookupCharSection(
-                            extra.raceId, extra.sexId, 0, 0, extra.skinId, 0);
-                        if (!skinPath.empty()) {
-                            rendering::VkTexture* skinTex = charRenderer->loadTexture(skinPath);
-                            if (skinTex) {
-                                for (size_t ti = 0; ti < md->textures.size(); ti++) {
-                                    uint32_t tt = md->textures[ti].type;
-                                    if (tt == 1 || tt == 11) {
-                                        charRenderer->setTextureSlotOverride(instanceId, static_cast<uint16_t>(ti), skinTex);
-                                    }
+                    if (!layers.skin.empty()) {
+                        if (auto* skinTex = charRenderer->loadTexture(layers.skin)) {
+                            for (size_t ti = 0; ti < md->textures.size(); ++ti) {
+                                const uint32_t tt = md->textures[ti].type;
+                                if (tt == 1 || tt == 11) {
+                                    charRenderer->setTextureSlotOverride(instanceId, static_cast<uint16_t>(ti), skinTex);
                                 }
                             }
                         }
@@ -1964,13 +2140,6 @@ void EntitySpawner::applyCreatureDisplayTextures(uint32_t displayId, uint32_t mo
     if (!charRenderer) return;
     auto texStart = std::chrono::steady_clock::now();
     displayIdTexturesApplied_.insert(displayId);
-
-    // Use pre-decoded textures from async creature load (if available)
-    auto itPreDec = displayIdPredecodedTextures_.find(displayId);
-    bool hasPreDec = (itPreDec != displayIdPredecodedTextures_.end());
-    if (hasPreDec) {
-        charRenderer->setPredecodedBLPCache(&itPreDec->second);
-    }
 
     // Creature skin names are relative to the model's own directory, so the
     // path is asked for here rather than passed in - the caller had it only
@@ -2346,15 +2515,12 @@ void EntitySpawner::applyCreatureDisplayTextures(uint32_t displayId, uint32_t mo
         }
     }
 
-    // Clear pre-decoded cache after applying all display textures
-    charRenderer->setPredecodedBLPCache(nullptr);
-    displayIdPredecodedTextures_.erase(displayId);
     {
         auto texEnd = std::chrono::steady_clock::now();
         float texMs = std::chrono::duration<float, std::milli>(texEnd - texStart).count();
         if (texMs > 50.0f) {
             LOG_WARNING("spawnCreature texture setup took ", texMs, "ms displayId=", displayId,
-                        " hasPreDec=", hasPreDec, " extra=", dispData.extraDisplayId);
+                        " extra=", dispData.extraDisplayId);
         }
     }
 }
@@ -2383,6 +2549,19 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
         creaturePermanentFailureGuids_.insert(guid);
         return;
     }
+
+    static const bool profile = envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+    using Clock = std::chrono::steady_clock;
+    auto started = profile ? Clock::now() : Clock::time_point{};
+    auto mark = [&](const char* stage) {
+        if (!profile) return;
+        const auto now = Clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - started).count();
+        if (ms >= 2.0) {
+            LOG_WARNING("NPC spawn ", stage, " took ", ms, "ms displayId=", displayId);
+        }
+        started = now;
+    };
 
     // Get model path from displayId
     std::string m2Path = getModelPathForDisplayId(displayId);
@@ -2467,15 +2646,6 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
         }
     }
 
-    // Apply skin textures from CreatureDisplayInfo.dbc (only once per displayId model).
-    // Track separately from model cache because async loading may upload the model
-    // before textures are applied.
-    auto itDisplayData = displayDataMap_.find(displayId);
-    bool needsTextures = (displayIdTexturesApplied_.find(displayId) == displayIdTexturesApplied_.end());
-    if (needsTextures && itDisplayData != displayDataMap_.end()) {
-        applyCreatureDisplayTextures(displayId, modelId, itDisplayData->second);
-    }
-
     // Use the entity's latest server-authoritative position rather than the stale spawn
     // position. Movement packets (SMSG_MONSTER_MOVE) can arrive while a creature is still
     // queued in pendingCreatureSpawns_ and get silently dropped. getLatestX/Y/Z returns
@@ -2500,41 +2670,37 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
     // Convert canonical WoW orientation (0=north) -> render yaw (0=west)
     float renderYaw = orientation + glm::radians(90.0f);
 
-    // Create instance (apply server-provided scale from OBJECT_FIELD_SCALE_X)
-    uint32_t instanceId = charRenderer->createInstance(modelId, renderPos,
-        glm::vec3(0.0f, 0.0f, renderYaw), scale);
+    mark("lookup");
+    uint32_t instanceId = 0;
+    {
+        // Both the display and the first instance consume this worker result.
+        // Detach the borrowed pointer before its storage goes away, including
+        // when createInstance fails. Later spawns use the GPU texture cache.
+        auto prepared = displayIdPredecodedTextures_.extract(displayId);
+        NpcUpload upload(*charRenderer, renderer_->getVkContext());
+        if (!prepared.empty()) charRenderer->setPredecodedBLPCache(&prepared.mapped());
 
-    if (instanceId == 0) {
-        LOG_WARNING("Failed to create creature instance for guid 0x", std::hex, guid, std::dec);
-        return;
+        if (!displayIdTexturesApplied_.count(displayId)) {
+            auto data = displayDataMap_.find(displayId);
+            if (data != displayDataMap_.end()) {
+                applyCreatureDisplayTextures(displayId, modelId, data->second);
+            }
+        }
+        mark("display textures");
+        instanceId = charRenderer->createInstance(modelId, renderPos,
+            glm::vec3(0.0f, 0.0f, renderYaw), scale);
+        if (instanceId == 0) {
+            LOG_WARNING("Failed to create creature instance for guid 0x", std::hex, guid, std::dec);
+            return;
+        }
+        mark("create instance");
+        applyHumanoidInstanceOverrides(instanceId, modelId, displayId);
+        mark("instance textures");
+        // The cloak is a body mesh. It consumes its texture from this batch.
+        normalizeHumanoidClothingGeosets(instanceId, modelId, displayId);
+        mark("geosets");
     }
-
-    // Per-instance hair, skin and head-detail overrides. These run for every
-    // NPC, cached model or not, so two NPCs sharing a model still get their own
-    // colouring.
-    applyHumanoidInstanceOverrides(instanceId, modelId, displayId);
-    // A humanoid NPC geoset mask used to be built here, behind
-    // `static constexpr bool kEnableNpcSafeGeosetMask = false`. Same story as
-    // the block below: disabled, unreachable, and edited tonight as though it
-    // were live.
-
-    // The humanoid geoset and equipment overrides that used to sit here are
-    // gone. They were three hundred and ninety-five lines behind
-    // `static constexpr bool kEnableNpcHumanoidOverrides = false`, and the
-    // comment above them said why: too aggressive, made NPCs invisible.
-    //
-    // Code that cannot run is not a record of an idea, it is a place for
-    // mistakes to hide. This block was edited twice tonight - once to stop a
-    // geoset filter hiding a body, once to stop a zero facial-hair variant
-    // becoming a beard - and neither edit could have done anything. Both were
-    // real faults, and both had to be found again in the code that does run.
-    //
-    // git has it if the idea is wanted back.
-
-    // Character-style NPC models can carry several conflicting clothing meshes
-    // at once - a cape and no cape, a robe skirt over trousers. Pick one per
-    // clothing group and leave every other batch of the model alone.
-    normalizeHumanoidClothingGeosets(instanceId, modelId, displayId);
+    mark("submit textures");
 
     // The helm and shoulders a humanoid NPC wears are models, not skin, and
     // CreatureDisplayInfoExtra names them as it names the rest: slots 0 and 1.
@@ -2545,15 +2711,23 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
             auto itExtra = humanoidExtraMap_.find(itDD->second.extraDisplayId);
             if (itExtra != humanoidExtraMap_.end()) {
                 const auto& extra = itExtra->second;
-                attachHelmModel(instanceId, extra.equipDisplayId[0], extra.raceId, extra.sexId);
-                attachShoulderModels(instanceId, extra.equipDisplayId[1], extra.raceId, extra.sexId);
+                const auto request = [&](NpcPart part, uint32_t item, uint32_t point) {
+                    npcEquipment_.enqueue({part, item, extra.raceId, extra.sexId},
+                                          {guid, instanceId, displayId, point});
+                };
+                request(NpcPart::Helm, extra.equipDisplayId[0], kAttachHelm);
+                request(NpcPart::LeftShoulder, extra.equipDisplayId[1], 6);
+                request(NpcPart::RightShoulder, extra.equipDisplayId[1], 5);
             }
         }
     }
 
+    mark("request head and shoulders");
+
     // Try attaching NPC held weapons; if update fields are not ready yet,
     // IN_GAME retry loop will attempt again shortly.
     bool weaponsAttachedNow = tryAttachCreatureVirtualWeapons(guid, instanceId);
+    mark("request held items");
 
     // Start the creature in the pose the server says it is already in: dead,
     // mid-emote, or newly arrived.
@@ -2567,6 +2741,7 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
         auto unit = std::dynamic_pointer_cast<game::Unit>(gameHandler_->getEntityManager().getEntity(guid));
         if (unit && unit->getMountDisplayId() != 0) setRemotePlayerMountDisplayId(guid, unit->getMountDisplayId());
     }
+    mark("pose and mount");
     creatureModelIds_[guid] = modelId;
     creatureDisplayIds_[guid] = displayId;
     creatureRenderPosCache_[guid] = renderPos;

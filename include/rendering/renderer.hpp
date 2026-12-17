@@ -35,6 +35,7 @@ namespace pipeline { class AssetManager; }
 
 namespace rendering {
 
+struct StereoParticleBounds;
 class Camera;
 class CameraController;
 class TerrainRenderer;
@@ -508,6 +509,7 @@ private:
 
 
     // Vulkan frame state
+    static constexpr uint32_t NUM_SECONDARIES = 13;
     VkContext* vkCtx = nullptr;
     VkCommandBuffer currentCmd = VK_NULL_HANDLE;
 
@@ -520,12 +522,20 @@ private:
     void vrBeginViews();
     void vrRenderEyes();
     void vrReplayWorldForEye(uint32_t eye);
+    void vrProfileWorld(uint32_t eye, VkCommandBuffer selection);
+    bool vrGpuDetail_ = false;
+    bool vrSplitM2_ = false;
+    bool vrSpecializeLeaves_ = false;
+    void vrPrepareFrameLights();
+    bool vrEarlyWmo_ = false;
+    uint32_t vrWorldKinds_[NUM_SECONDARIES] = {};
     void vrRecordHands(uint32_t eye, bool secondaryOnly);
     void vrFinishEye(uint32_t eye);
     bool vrEyeWaterAfterPass() const;
     void vrDrawEyeWater(uint32_t eye, VkDescriptorSet perFrameSet);
     enum : uint32_t {
-        kEyeMarkFog, kEyeMarkWorld, kEyeMarkWater, kEyeMarkShafts, kEyeMarkGlow, kEyeMarkCopy, kEyeMarkCount
+        kEyeMarkFog, kEyeMarkWorld, kEyeMarkWater, kEyeMarkShafts, kEyeMarkGlow, kEyeMarkCopy,
+        kEyeMarkSetup, kEyeMarkInject, kEyeMarkHistory, kEyeMarkParticles, kEyeMarkCount
     };
     static const char* vrEyeMark(uint32_t eye, uint32_t stage);
     bool vrLastHeadView(glm::vec3& position, glm::mat4& viewProjection) const;
@@ -549,12 +559,13 @@ private:
     // Soft particles (TASK_10): the M2 particles recorded apart, in
     // SEC_PARTICLES, and drawn after the eye's pass over a copy of its depth.
     bool vrParticlesApart_ = false;
+    const StereoParticleBounds* vrParticleBounds_ = nullptr; // borrowed until the eye workers join
     void vrDrawEyeParticles(uint32_t eye, bool depthCopied);
     // The head of the last stereo frame, for the audio listener: where it is
     // and which way it faces. False without one.
     bool vrHeadPose(glm::vec3& position, glm::vec3& forward, glm::vec3& up) const;
     VkCommandBuffer vrParticlesCmd_ = VK_NULL_HANDLE;
-    VkCommandBuffer vrWorldCmds_[8] = {};
+    VkCommandBuffer vrWorldCmds_[NUM_SECONDARIES] = {};
     uint32_t vrWorldCmdCount_ = 0;
     uint32_t vrWorldSelectionAt_ = UINT32_MAX;
     bool vrWorldInEyes_ = false;                      // the eyes took this frame's world
@@ -639,9 +650,19 @@ private:
     static constexpr uint32_t SEC_M2        = 5;  // M2 + particles + glow (worker 3)
     static constexpr uint32_t SEC_POST      = 6;  // water + weather + effects (worker 4)
     static constexpr uint32_t SEC_IMGUI     = 7;  // ImGui (main thread, non-FSR only)
-    static constexpr uint32_t SEC_PARTICLES = 8;  // M2 particles + ribbons apart, for the eyes' soft particles (worker 3)
-    static constexpr uint32_t NUM_SECONDARIES = 9;
-    static constexpr uint32_t NUM_WORKERS = 5;
+    static constexpr uint32_t SEC_PARTICLES = 8;  // soft particles and ribbons
+    static constexpr uint32_t SEC_M2_BLEND = 9; // VR profiling, same worker as SEC_M2
+    static constexpr uint32_t SEC_WMO_BLEND = 10; // VR glass and translucent batches after sky
+    static constexpr uint32_t SEC_M2_CUTOUT = 11; // opt-in material diagnostics
+    static constexpr uint32_t SEC_M2_FOLIAGE = 12;
+    // Both the window and eye buffers must use the same pool assignment.
+    static constexpr uint32_t workerSecondaries[] = {
+        SEC_TERRAIN, SEC_WMO, SEC_CHARS, SEC_M2, SEC_POST,
+#ifdef WOWEE_VR
+        SEC_PARTICLES,
+#endif
+    };
+    static constexpr uint32_t NUM_WORKERS = sizeof(workerSecondaries) / sizeof(workerSecondaries[0]);
 
     // Per-worker command pools (thread-safe: one pool per thread)
     VkCommandPool workerCmdPools_[NUM_WORKERS] = {};

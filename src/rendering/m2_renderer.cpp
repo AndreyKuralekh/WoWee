@@ -849,10 +849,14 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     // Pipeline derivatives - opaque is the base, others derive from it for shared state optimization
     auto buildM2Pipeline = [&](VkPipelineColorBlendAttachmentState blendState, bool depthWrite,
                                VkPipelineCreateFlags flags = 0, VkPipeline basePipeline = VK_NULL_HANDLE,
-                               bool alphaToCoverage = false) -> VkPipeline {
+                               bool alphaToCoverage = false, bool leaf = false) -> VkPipeline {
+        const VkBool32 enabled = VK_TRUE;
+        const VkSpecializationMapEntry entry{0, 0, sizeof(enabled)};
+        const VkSpecializationInfo spec{1, &entry, sizeof(enabled), &enabled};
+        auto fragment = m2Frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT);
+        if (leaf) fragment.pSpecializationInfo = &spec;
         auto builder = PipelineBuilder()
-            .setShaders(m2Vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
-                        m2Frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
+            .setShaders(m2Vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), fragment)
             .setVertexInput({m2Binding}, m2Attrs)
             .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
             .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
@@ -891,6 +895,13 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     cutoutPipeline_ = buildM2Pipeline(PipelineBuilder::blendDisabled(), true,
                                       VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_,
                                       /*alphaToCoverage=*/true);
+#ifdef WOWEE_VR
+    if (!skyMode_ && (core::envFlagEnabled("WOWEE_VR_LEAF_COMPARE", false) ||
+                     core::envFlagEnabled("WOWEE_VR_LEAF", true))) {
+        leafPipeline_ = buildM2Pipeline(PipelineBuilder::blendDisabled(), true,
+                                        VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_, true, true);
+    }
+#endif
     alphaPipeline_ = buildM2Pipeline(PipelineBuilder::blendAlpha(), false,
                                      VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_);
     // A blended material without the no-depth-write flag (0x10) writes depth,
@@ -1305,7 +1316,6 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     // Shader reads instanceData[push.instanceDataOffset + gl_InstanceIndex].
     {
         static_assert(sizeof(M2InstanceGPU) == 160, "M2InstanceGPU must be 160 bytes (std430)");
-        const VkDeviceSize instBufSize = MAX_INSTANCE_DATA * sizeof(M2InstanceGPU);
 
         // Descriptor pool for 2 sets (double-buffered)
         VkDescriptorPoolSize poolSize{.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 2};
@@ -1313,37 +1323,19 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         poolCi.maxSets = 2;
         poolCi.poolSizeCount = 1;
         poolCi.pPoolSizes = &poolSize;
-        vkCreateDescriptorPool(device, &poolCi, nullptr, &instanceDescPool_);
+        if (vkCreateDescriptorPool(device, &poolCi, nullptr, &instanceDescPool_) != VK_SUCCESS)
+            return false;
 
-        for (int i = 0; i < 2; i++) {
-            VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            bci.size = instBufSize;
-            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-            VmaAllocationCreateInfo aci{};
-            aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-            aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
-            VmaAllocationInfo allocInfo{};
-            vmaCreateBuffer(ctx->getAllocator(), &bci, &aci,
-                            &instanceBuffer_[i], &instanceAlloc_[i], &allocInfo);
-            instanceMapped_[i] = allocInfo.pMappedData;
-
+        for (uint32_t i = 0; i < 2; i++) {
             VkDescriptorSetAllocateInfo setAi{.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             setAi.descriptorPool = instanceDescPool_;
             setAi.descriptorSetCount = 1;
             setAi.pSetLayouts = &instanceSetLayout_;
-            vkAllocateDescriptorSets(device, &setAi, &instanceSet_[i]);
-
-            VkDescriptorBufferInfo bufInfo{};
-            bufInfo.buffer = instanceBuffer_[i];
-            bufInfo.offset = 0;
-            bufInfo.range = instBufSize;
-            VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            write.dstSet = instanceSet_[i];
-            write.dstBinding = 0;
-            write.descriptorCount = 1;
-            write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            write.pBufferInfo = &bufInfo;
-            vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+            if (vkAllocateDescriptorSets(device, &setAi, &instanceSet_[i]) != VK_SUCCESS ||
+                !allocateInstanceBuffer(i, INITIAL_INSTANCE_DATA)) {
+                LOG_ERROR("M2Renderer: failed to allocate instance data for slot ", i);
+                return false;
+            }
         }
     }
 
@@ -1627,30 +1619,23 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
         aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
         aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
 
-        VmaAllocationInfo allocInfo{};
-
-        // Smoke particle buffer
-        bci.size = MAX_SMOKE_PARTICLES * 6 * sizeof(float);
-        vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &smokeVB_, &smokeVBAlloc_, &allocInfo);
-        smokeVBMapped_ = allocInfo.pMappedData;
-
-        // M2 particle buffer
+        const auto createMapped = [&](VkDeviceSize bytes, ::VkBuffer& buffer, VmaAllocation& alloc) -> void* {
+            bci.size = bytes;
+            VmaAllocationInfo info{};
+            if (vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &buffer, &alloc, &info) != VK_SUCCESS ||
+                !info.pMappedData) {
+                LOG_ERROR("M2Renderer: could not allocate a mapped effect buffer of ", bytes, " bytes");
+                return nullptr;
+            }
+            return info.pMappedData;
+        };
         static_assert(kFlameBufferFrames == MAX_FRAMES_IN_FLIGHT);
         for (uint32_t f = 0; f < kFlameBufferFrames; ++f) {
-            bci.size = MAX_M2_PARTICLE_VERTS * 9 * sizeof(float);
-            vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &m2ParticleVB_[f], &m2ParticleVBAlloc_[f], &allocInfo);
-            m2ParticleVBMapped_[f] = allocInfo.pMappedData;
-
-            // Dedicated glow sprite buffer (separate from particle VB to avoid data race)
-            bci.size = MAX_GLOW_SPRITES * 9 * sizeof(float);
-            vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &glowVB_[f], &glowVBAlloc_[f], &allocInfo);
-            glowVBMapped_[f] = allocInfo.pMappedData;
+            smokeVBMapped_[f] = createMapped(MAX_SMOKE_PARTICLES * 6 * sizeof(float), smokeVB_[f], smokeVBAlloc_[f]);
+            ribbonVBMapped_[f] = createMapped(MAX_RIBBON_VERTS * 9 * sizeof(float), ribbonVB_[f], ribbonVBAlloc_[f]);
+            m2ParticleVBMapped_[f] = createMapped(MAX_M2_PARTICLE_VERTS * 9 * sizeof(float), m2ParticleVB_[f], m2ParticleVBAlloc_[f]);
+            glowVBMapped_[f] = createMapped(MAX_GLOW_SPRITES * 9 * sizeof(float), glowVB_[f], glowVBAlloc_[f]);
         }
-
-        // Ribbon vertex buffer - triangle strip: pos(3)+color(3)+alpha(1)+uv(2)=9 floats/vert
-        bci.size = MAX_RIBBON_VERTS * 9 * sizeof(float);
-        vmaCreateBuffer(vkCtx_->getAllocator(), &bci, &aci, &ribbonVB_, &ribbonVBAlloc_, &allocInfo);
-        ribbonVBMapped_ = allocInfo.pMappedData;
     }
 
     // --- Create white fallback texture ---
@@ -1718,7 +1703,44 @@ bool M2Renderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameLayout
     return true;
 }
 
+bool M2Renderer::allocateInstanceBuffer(uint32_t slot, uint32_t capacity) {
+    const auto alloc = vkCtx_->getAllocator();
+    VkBufferCreateInfo bci{.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = sizeof(M2InstanceGPU) * capacity;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    VmaAllocationCreateInfo aci{};
+    aci.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    aci.flags = VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo info{};
+    ::VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    if (vmaCreateBuffer(alloc, &bci, &aci, &buffer, &allocation, &info) != VK_SUCCESS)
+        return false;
+    if (!info.pMappedData) {
+        vmaDestroyBuffer(alloc, buffer, allocation);
+        return false;
+    }
+
+    VkDescriptorBufferInfo binding{buffer, 0, bci.size};
+    VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = instanceSet_[slot];
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    write.pBufferInfo = &binding;
+    vkUpdateDescriptorSets(vkCtx_->getDevice(), 1, &write, 0, nullptr);
+
+    // Retain the previous buffer on any allocation failure.
+    destroy(alloc, instanceBuffer_[slot], instanceAlloc_[slot]);
+    instanceBuffer_[slot] = buffer;
+    instanceAlloc_[slot] = allocation;
+    instanceMapped_[slot] = info.pMappedData;
+    instanceCapacity_[slot] = capacity;
+    return true;
+}
+
 void M2Renderer::invalidateCullOutput(uint32_t frameIndex) {
+    // Called once after the slot fence, before recording either eye.
+    if (frameIndex < 2) instanceCanGrow_[frameIndex] = true;
     // On non-HOST_COHERENT memory, VMA-mapped GPU→CPU buffers need explicit
     // invalidation so the CPU cache sees the latest GPU writes.
     if (frameIndex < 2 && cullOutputAlloc_[frameIndex]) {
@@ -1746,6 +1768,7 @@ void M2Renderer::shutdown() {
         destroyInstanceBones(inst);
     }
     instances.clear();
+    clearAuxIndices();
     spatialGrid.clear();
     instanceIndexById.clear();
     modelParticleOwner_.clear();
@@ -1779,20 +1802,23 @@ void M2Renderer::shutdown() {
     glowTexture_.reset();
 
     // Clean up particle/ribbon buffers
-    destroy(alloc, smokeVB_, smokeVBAlloc_);
     for (uint32_t f = 0; f < kFlameBufferFrames; ++f) {
+        destroy(alloc, smokeVB_[f], smokeVBAlloc_[f]);
+        destroy(alloc, ribbonVB_[f], ribbonVBAlloc_[f]);
+        smokeVBMapped_[f] = nullptr;
+        ribbonVBMapped_[f] = nullptr;
         destroy(alloc, m2ParticleVB_[f], m2ParticleVBAlloc_[f]);
         destroy(alloc, glowVB_[f], glowVBAlloc_[f]);
         m2ParticleVBMapped_[f] = nullptr;
         glowVBMapped_[f] = nullptr;
     }
-    destroy(alloc, ribbonVB_, ribbonVBAlloc_);
     smokeParticles.clear();
 
     // Destroy pipelines
     auto destroyPipeline = [&](VkPipeline& p) { if (p) { vkDestroyPipeline(device, p, nullptr); p = VK_NULL_HANDLE; } };
     destroyPipeline(opaquePipeline_);
     destroyPipeline(cutoutPipeline_);
+    destroyPipeline(leafPipeline_);
     destroyPipeline(alphaTestPipeline_);
     destroyPipeline(alphaPipeline_);
     destroyPipeline(alphaDepthPipeline_);
@@ -1840,6 +1866,8 @@ void M2Renderer::shutdown() {
     for (int i = 0; i < 2; i++) {
         destroy(alloc, instanceBuffer_[i], instanceAlloc_[i]);
         instanceMapped_[i] = nullptr;
+        instanceCapacity_[i] = 0;
+        instanceCanGrow_[i] = false;
         instanceSet_[i] = VK_NULL_HANDLE;
     }
     destroy(device, instanceDescPool_);
@@ -2094,7 +2122,15 @@ void M2Renderer::censusInstance(const M2Instance& instance) {
                 " top=", instance.position.z + gpu.boundMax.z * instance.scale);
 }
 
-bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
+bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId, LoadTimes* times) {
+    using Clock = std::chrono::steady_clock;
+    auto last = times ? Clock::now() : Clock::time_point{};
+    const auto mark = [&](double LoadTimes::*field) {
+        if (!times) return;
+        const auto now = Clock::now();
+        times->*field = std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+    };
     if (models.find(modelId) != models.end()) {
         // Already loaded
         return true;
@@ -2457,6 +2493,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
 
+    mark(&LoadTimes::setup);
     // Build collision mesh + spatial grid from M2 bounding geometry
     gpuModel.collision.vertices = model.collisionVertices;
     gpuModel.collision.indices = model.collisionIndices;
@@ -2466,6 +2503,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             " tris, grid ", gpuModel.collision.gridCellsX, "x", gpuModel.collision.gridCellsY);
     }
 
+    mark(&LoadTimes::collision);
     // Identify idle variation sequences (animation ID 0 = Stand)
     for (int i = 0; i < static_cast<int>(model.sequences.size()); i++) {
         if (model.sequences[i].id == 0 && model.sequences[i].duration > 0) {
@@ -2509,6 +2547,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             vertexData.push_back(static_cast<float>(std::min(v.boneIndices[3], uint8_t(127))));
         }
 
+        mark(&LoadTimes::geometry);
         // Upload vertex buffer to GPU
         {
             auto buf = uploadBuffer(*vkCtx_,
@@ -2532,6 +2571,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
 
+    mark(&LoadTimes::buffers);
     // Load ALL textures from the model into a local vector.
     // textureLoadFailed[i] is true if texture[i] had a named path that failed to load.
     // Such batches are hidden (batchOpacity=0) rather than rendered white.
@@ -2616,6 +2656,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
 
+    mark(&LoadTimes::textures);
     static const bool kGlowDiag = core::envFlagEnabled("WOWEE_M2_GLOW_DIAG", false);
     if (kGlowDiag) {
         if (gpuModel.isLanternLike) {
@@ -2771,16 +2812,17 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
     // Copy texture transform data for UV animation
     gpuModel.textureTransforms = model.textureTransforms;
     gpuModel.textureTransformLookup = model.textureTransformLookup;
-    gpuModel.hasTextureAnimation = false;
-    for (const auto& batch : model.batches) {
-        if (batch.textureAnimIndex >= model.textureTransformLookup.size()) continue;
-        const uint16_t transformIdx = model.textureTransformLookup[batch.textureAnimIndex];
-        if (transformIdx < model.textureTransforms.size() &&
-            model.textureTransforms[transformIdx].translation.hasData()) {
-            gpuModel.scrollsTexture = true;
-            break;
+    // An index of zero often points at an empty transform. Draws only
+    // sample translation, so resolve the two channels independently here.
+    const auto scrollIndex = [&](uint32_t lookup) -> uint16_t {
+        if (lookup < 0xFFFF && lookup < model.textureTransformLookup.size()) {
+            const auto transform = model.textureTransformLookup[lookup];
+            if (transform != 0xFFFF && transform < model.textureTransforms.size() &&
+                model.textureTransforms[transform].translation.hasData())
+                return static_cast<uint16_t>(lookup);
         }
-    }
+        return 0xFFFF;
+    };
 
     // Build per-batch GPU entries
     if (!model.batches.empty()) {
@@ -2810,11 +2852,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
             bgpu.indexCount = batch.indexCount;
             bgpu.priorityPlane = batch.priorityPlane;
 
-            // Store texture animation index from batch
-            bgpu.textureAnimIndex = batch.textureAnimIndex;
-            if (bgpu.textureAnimIndex != 0xFFFF) {
-                gpuModel.hasTextureAnimation = true;
-            }
+            bgpu.textureAnimIndex = scrollIndex(batch.textureAnimIndex);
 
             // Store blend mode and flags from material
             if (batch.materialIndex < model.materials.size()) {
@@ -2881,11 +2919,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
                     if (batch.textureUnit + 1u < model.textureCoordCombos.size()) {
                         bgpu.uvSet2 = model.textureCoordCombos[batch.textureUnit + 1] == 1 ? 1 : 0;
                     }
-                    if (batch.textureAnimIndex != 0xFFFF && batch.textureAnimIndex + 1u < model.textureTransformLookup.size() &&
-                        model.textureTransformLookup[batch.textureAnimIndex + 1] != 0xFFFF) {
-                        bgpu.textureAnimIndex2 = static_cast<uint16_t>(batch.textureAnimIndex + 1);
-                        gpuModel.hasTextureAnimation = true;
-                    }
+                    bgpu.textureAnimIndex2 = scrollIndex(batch.textureAnimIndex + 1u);
                 }
             }            // The searchlight's cone.
             //
@@ -3344,6 +3378,15 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         gpuModel.batches.push_back(bgpu);
     }
 
+    for (const auto& batch : gpuModel.batches) {
+        const bool scroll = batch.textureAnimIndex != 0xFFFF || batch.textureAnimIndex2 != 0xFFFF;
+        gpuModel.scrollsTexture |= scroll;
+        // Transparent batches always have their own record. Static opaque
+        // batches share a single base record within the model/LOD group.
+        if (batch.blendMode >= 2 || scroll || gpuModel.isLavaModel)
+            ++gpuModel.extraInstanceRecords;
+    }
+
     // The crown: the box around the leaves, the alpha-keyed batches of a
     // foliage model. A crown is a mass of cards each turned its own way, and
     // lit by its own normal each card came out a different shade - a canopy
@@ -3383,8 +3426,10 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
 
+    mark(&LoadTimes::materials);
     vkCtx_->endUploadBatch();
 
+    mark(&LoadTimes::submit);
     // Allocate Vulkan descriptor sets and UBOs for each batch
     for (auto& bgpu : gpuModel.batches) {
         // Create combined UBO for M2Params (binding 1) + M2Material (binding 2)
@@ -3530,6 +3575,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId) {
         }
     }
 
+    mark(&LoadTimes::descriptors);
     LOG_DEBUG("Loaded M2 model: ", model.name, " (", models[modelId].vertexCount, " vertices, ",
               models[modelId].indexCount / 3, " triangles, ", models[modelId].batches.size(), " batches)");
 

@@ -19,8 +19,6 @@ layout(push_constant) uniform Push {
 
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec2 aTexCoord;
-layout(location = 2) in vec4 aBoneWeights;
-layout(location = 3) in vec4 aBoneIndicesF;
 
 layout(location = 0) out vec2 TexCoord;
 

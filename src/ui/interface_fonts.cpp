@@ -31,6 +31,8 @@ std::string faceKey(const std::string& pathOrName) {
     return stem;
 }
 
+uint64_t revision = 0;
+
 std::unordered_map<std::string, ImFont*>& faces() {
     static std::unordered_map<std::string, ImFont*> map;
     return map;
@@ -53,7 +55,10 @@ uint32_t beAt(const uint8_t* d, size_t n, size_t at, int bytes) {
 void registerInterfaceFace(const std::string& pathOrName, ImFont* font) {
     if (!font) return;
     faces()[faceKey(pathOrName)] = font;
+    ++revision;
 }
+
+uint64_t interfaceFontRevision() { return revision; }
 
 ImFont* interfaceFace(const std::string& pathOrName) {
     if (pathOrName.empty()) return nullptr;

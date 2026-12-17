@@ -388,7 +388,7 @@ private:
     /// One pool per frame slot, read back when that slot comes round again -
     /// by then its fence has been waited on, so the results are ready and the
     /// read never blocks.
-    static constexpr uint32_t kMaxGpuMarks = 32;
+    static constexpr uint32_t kMaxGpuMarks = 48;  // includes per-eye VR profiling passes and the submission tail
     VkQueryPool gpuQueryPools_[MAX_FRAMES_IN_FLIGHT]{};
     const char* gpuMarkLabels_[MAX_FRAMES_IN_FLIGHT][kMaxGpuMarks]{};
     uint32_t gpuMarkCount_[MAX_FRAMES_IN_FLIGHT]{};

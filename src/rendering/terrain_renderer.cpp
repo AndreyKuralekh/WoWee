@@ -1062,7 +1062,7 @@ bool TerrainRenderer::initializeShadow(VkRenderPass shadowRenderPass) {
     // Pipeline layout: set 0 = shadowParams_.layout, push 128 bytes (lightSpaceMatrix + model)
     VkPushConstantRange pc{};
     // The fragment stage reads the alpha-test flags out of the same block.
-    pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pc.stageFlags = ShadowPush::stages;
     pc.offset = 0;
     pc.size = sizeof(ShadowPush);  // one combined matrix, plus the sway slot
     shadowPipelineLayout_ = createPipelineLayout(device, {shadowParams_.layout}, {pc});
@@ -1082,9 +1082,6 @@ bool TerrainRenderer::initializeShadow(VkRenderPass shadowRenderPass) {
         return false;
     }
 
-    // The shadow shader is shared with the skinned renderers, so it declares
-    // bone inputs terrain has none of; kTerrainShadowVertexAttributes says
-    // where they point and why.
     const VkVertexInputBindingDescription vertBind =
         perVertexBinding(sizeof(pipeline::TerrainVertex));
     const std::vector<VkVertexInputAttributeDescription> vertAttrs =
@@ -1121,7 +1118,7 @@ void TerrainRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSp
     // Terrain is already in world space, so the model matrix it used to push
     // was the identity: the combined matrix is the light-space one.
     ShadowPush push{.lightSpaceModel = lightSpaceMatrix};
-    vkCmdPushConstants(cmd, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+    vkCmdPushConstants(cmd, shadowPipelineLayout_, ShadowPush::stages,
                        0, sizeof(ShadowPush), &push);
 
     // Bind mega buffers once for shadow pass (same as opaque)

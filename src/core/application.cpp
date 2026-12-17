@@ -27,6 +27,7 @@
 #ifdef WOWEE_VR
 #include "xr/xr_server.hpp"
 #include "xr/xr_system.hpp"
+#include "xr/frame_waits.hpp"
 #endif
 #include "core/memory_monitor.hpp"
 #include "rendering/renderer.hpp"
@@ -1349,6 +1350,10 @@ void Application::run() {
     // CPU 0 and defeated all command-recording parallelism.
 
     frameProfileEnabled_ = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+#ifdef WOWEE_VR
+    xr::trackFrameWaits = frameProfileEnabled_;
+    xr::frameWaits = {};
+#endif
     if (frameProfileEnabled_) {
         LOG_WARNING("Frame timing profile enabled (WOWEE_FRAME_PROFILE=1) - "
                     "the per-stage breakdown will be reported at warning");
@@ -4254,7 +4259,11 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
     runInGameStage("spawn/equipment queues", [&] {
         if (entitySpawner_) entitySpawner_->update();
         if (auto* cr = renderer ? renderer->getCharacterRenderer() : nullptr) {
-            cr->processPendingNormalMaps(4);
+            if (frameProfileEnabled_) {
+                runInGameStage("spawn/normal maps", [&] { cr->processPendingNormalMaps(4); });
+            } else {
+                cr->processPendingNormalMaps(4);
+            }
         }
     });
     // Self-heal missing creature visuals: if a nearby UNIT exists in
@@ -5703,7 +5712,12 @@ void Application::render() {
 }
 
 void Application::noteStageTime(const char* stage, float milliseconds) {
-    auto& stat = stageStats_[stage];
+    auto it = stageStats_.try_emplace(stage).first;
+    auto& stat = it->second;
+    if (frameProfileEnabled_ && milliseconds > currentFramePeak_.stageMs) {
+        currentFramePeak_.stageMs = milliseconds;
+        currentFramePeak_.stage = &it->first;
+    }
     stat.totalMs += milliseconds;
     stat.frames += 1;
     if (milliseconds > stat.worstMs) stat.worstMs = milliseconds;
@@ -5712,6 +5726,41 @@ void Application::noteStageTime(const char* stage, float milliseconds) {
 void Application::reportStageTimes() {
     using namespace std::chrono;
     const auto now = steady_clock::now();
+    if (frameProfileEnabled_) {
+        if (lastProfileFrame_ != steady_clock::time_point{}) {
+            const auto ms = duration<double, std::milli>(now - lastProfileFrame_).count();
+            frameIntervalsMs_.push_back(ms);
+#ifdef WOWEE_VR
+            const auto& waits = xr::frameWaits;
+            if (ms > 25.0 && waits.submissions) {
+                LOG_WARNING("VR slow frame #", stageStatFrames_, " in window: ", ms,
+                            "ms stage=", currentFramePeak_.stage ? *currentFramePeak_.stage : "none",
+                            " stageMs=", currentFramePeak_.stageMs, " submissions=", waits.submissions,
+                            " slot=", waits.slot, " acquire=", waits.acquire, " present=", waits.present,
+                            " xrWait=", waits.wait, " images=", waits.images, " release=", waits.release,
+                            " xrEnd=", waits.end, " submitId=", waits.lastId);
+            }
+#endif
+            if (ms > windowPeak_.intervalMs) {
+                windowPeak_ = currentFramePeak_;
+                windowPeak_.intervalMs = ms;
+                windowPeak_.frame = stageStatFrames_;
+            }
+        }
+#ifdef WOWEE_VR
+        xr::frameWaits = {};
+#endif
+        currentFramePeak_ = {};
+        lastProfileFrame_ = now;
+        if (renderer && renderer->getVkContext()) {
+            const auto& gpu = renderer->getVkContext()->gpuTimings();
+            if (!gpu.empty()) {
+                double total = 0.0;
+                for (const auto& mark : gpu) total += mark.second;
+                gpuFrameMs_.push_back(total);
+            }
+        }
+    }
     if (stageStatsSince_.time_since_epoch().count() == 0) {
         stageStatsSince_ = now;
         return;
@@ -5727,6 +5776,32 @@ void Application::reportStageTimes() {
              << "s: " << stageStatFrames_ << " frames, " << fps << " fps, "
              << windowMs / static_cast<float>(stageStatFrames_) << "ms each";
         if (loud) LOG_WARNING(head.str()); else LOG_INFO(head.str());
+        if (loud) {
+            // Independent distributions: the GPU samples lag by a frame slot.
+            const auto reportDistribution = [](const char* label, std::vector<double>& samples) {
+                if (samples.empty()) return;
+                std::sort(samples.begin(), samples.end());
+                const auto percentile = [&](size_t p) {
+                    return samples[(p * samples.size() - 1) / 100]; // nearest rank
+                };
+                const auto over = [&](double ms) {
+                    return samples.end() - std::upper_bound(samples.begin(), samples.end(), ms);
+                };
+                LOG_WARNING("  ", label, " ms: n=", samples.size(), " p50=", percentile(50),
+                            " p95=", percentile(95), " p99=", percentile(99), " max=", samples.back(),
+                            " over72Hz=", over(1000.0 / 72.0), " over90Hz=", over(1000.0 / 90.0),
+                            " over25ms=", over(25.0),
+                            " over50ms=", over(50.0));
+                samples.clear();
+            };
+            reportDistribution("frame interval", frameIntervalsMs_);
+            reportDistribution("GPU frame", gpuFrameMs_);
+            if (windowPeak_.stage) {
+                LOG_WARNING("  longest frame #", windowPeak_.frame, " in window: ",
+                            windowPeak_.intervalMs, "ms, largest measured stage ",
+                            *windowPeak_.stage, " ", windowPeak_.stageMs, "ms");
+            }
+        }
         // Worst first: the stage to look at is the one taking the time, and a
         // long tail matters more than an average on a device that stutters.
         std::vector<std::pair<double, std::string>> byCost;
@@ -5747,11 +5822,7 @@ void Application::reportStageTimes() {
         }
     }
 
-    // The GPU's own breakdown, from the last completed frame rather than an
-    // average: the CPU stages above are where the frame *waits*, and once
-    // beginFrame and endFrame dominate they say nothing about which pass the
-    // GPU spent it in. One frame is enough to rank the passes, and reading a
-    // window of them would mean keeping the marks alive across slots.
+    // Keep the pass breakdown for one completed frame alongside the window totals.
     if (renderer && renderer->getVkContext()) {
         const auto& gpu = renderer->getVkContext()->gpuTimings();
         if (!gpu.empty()) {
@@ -5794,6 +5865,7 @@ void Application::reportStageTimes() {
         }
     }
 
+    windowPeak_ = {};
     stageStats_.clear();
     stageStatFrames_ = 0;
     stageStatsSince_ = now;

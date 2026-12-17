@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "core/frame_pacer.hpp"
+#include "xr/frame_trace.hpp"
 
 using wowee::core::FramePacer;
 
@@ -175,4 +176,127 @@ TEST_CASE("the cap holds a 144Hz frame to its budget", "[pacing]") {
         WARN("sleeps land " << plain << "ns late here; the tight bound is not testable");
         CHECK(bestOvershoot < 2 * plain);
     }
+}
+
+TEST_CASE("GPU results belong to the earlier submission in the same slot", "[xr-trace]") {
+    wowee::xr::FrameHistory<2> history;
+    CHECK(history.take(0).id == 0);
+    wowee::xr::FrameTrace sample;
+    sample.id = ++history.next;
+    sample.end = 100.25;
+    history.save(0, sample);
+    sample.id = ++history.next;
+    sample.end = 133.0;
+    history.save(1, sample);
+    const auto first = history.take(0);
+    CHECK(first.id == 1);
+    CHECK(first.end == 100.25);
+    CHECK(history.take(0).id == 0);
+    sample.id = ++history.next;
+    history.save(0, sample);
+    CHECK(history.take(1).id == 2);
+    CHECK(history.take(0).id == 3);
+}
+
+TEST_CASE("GPU clock conversion keeps signed fractional milliseconds through wrap", "[xr-trace]") {
+    using wowee::xr::gpuOffsetMs;
+    CHECK(gpuOffsetMs(1000000, 2000000, 64, 1.0).value() == -1.0);
+    CHECK(gpuOffsetMs(0xffffffffULL, 0, 32, 1.0).value() == -0.000001);
+    CHECK(gpuOffsetMs(0, 0xffffffffULL, 32, 1.0).value() == 0.000001);
+    CHECK(gpuOffsetMs(0, UINT64_MAX, 64, 2.0).value() == 0.000002);
+    CHECK(gpuOffsetMs(UINT64_MAX, UINT64_MAX - 5, 64, 100.0).value() == 0.0005);
+    CHECK_FALSE(gpuOffsetMs(1, 0, 0, 1));
+    CHECK_FALSE(gpuOffsetMs(1, 0, 65, 1));
+    CHECK_FALSE(gpuOffsetMs(1, 0, 32, 0));
+    CHECK_FALSE(gpuOffsetMs(0x80000000, 0, 32, 1));
+}
+
+TEST_CASE("Eye stage timing follows the slot labels and handles omitted passes", "[xr-trace]") {
+    using wowee::xr::eyeDurations;
+    const char* labels[] = {"frame start", "shadows", "eye 0 terrain", "eye 0 fog", "eye 1 terrain",
+                            "eye 1 blend", "eye 1 to headset", "VR submission tail"};
+    const uint64_t stamps[] = {250, 253, 1, 1, 3, 11, 14, 17};
+    auto result = eyeDurations(stamps, labels, 8, 8, 1000000);
+    CHECK(result[0][3].value() == 4.0);
+    CHECK(result[1][3].value() == 2.0);
+    CHECK(result[0][2].value() == 0.0);
+    CHECK_FALSE(result[0][9].has_value());
+    CHECK(result[1][9].value() == 8.0);
+    CHECK(result[1].back().value() == 3.0);
+    CHECK_FALSE(eyeDurations(nullptr, labels, 8, 8, 1)[0][3].has_value());
+    CHECK_FALSE(eyeDurations(stamps, labels, 8, 64, 1)[1][9].has_value());
+}
+
+TEST_CASE("The surface lighting probe is bracketed and returns to normal", "[xr-trace]") {
+    using namespace wowee::xr;
+    CHECK(gpuProbeMode(0) == GpuMode::Normal);
+    CHECK(gpuProbeMode(15) == GpuMode::Detail);
+    CHECK(gpuProbeMode(22) == GpuMode::NoSurfaceLights);
+    CHECK(gpuProbeMode(29) == GpuMode::Detail);
+    CHECK(gpuProbeMode(36) == GpuMode::Normal);
+    CHECK(gpuProbeMode(1200) == GpuMode::Normal);
+}
+
+TEST_CASE("Atmosphere controls change one variable at a time and restore the default", "[xr-trace]") {
+    using wowee::xr::atmosphereProbe;
+    const auto start = atmosphereProbe(10.999);
+    CHECK_FALSE(start.detail);
+    CHECK(start.mask);
+    CHECK(start.walls);
+    const unsigned modes[] = {3, 1, 0, 2, 0, 1, 3};
+    for (unsigned block = 0; block < 7; ++block) {
+        const auto m = atmosphereProbe(11.0 + block * 4.0);
+        CHECK(m.detail);
+        CHECK((unsigned(m.mask) + 2u * unsigned(m.walls)) == modes[block]);
+    }
+    const auto end = atmosphereProbe(39.0);
+    CHECK_FALSE(end.detail);
+    CHECK(end.mask);
+    CHECK(end.walls);
+}
+
+TEST_CASE("Late WMO glass keeps its own timing in each eye", "[xr-trace]") {
+    const char* labels[] = {"frame start", "eye 0 wmo", "eye 0 sky", "eye 0 wmo_blend",
+                            "eye 1 wmo", "eye 1 sky", "eye 1 wmo_blend"};
+    const uint64_t stamps[] = {0, 10, 14, 16, 29, 32, 33};
+    const auto result = wowee::xr::eyeDurations(stamps, labels, 7, 64, 1000000);
+    for (size_t k = 0; k < std::size(wowee::xr::gpuEyeStages); ++k) {
+        if (wowee::xr::gpuEyeStages[k] == "wmo_blend") {
+            CHECK(result[0][k].value() == 2.0);
+            CHECK(result[1][k].value() == 1.0);
+            return;
+        }
+    }
+    FAIL("Missing late WMO trace field");
+}
+
+TEST_CASE("M2 comparison separates draw order from the shader variant", "[xr-trace]") {
+    using namespace wowee::xr;
+    CHECK_FALSE(m2Probe(30.99).detail);
+    for (int i = 0; i < 7; ++i) {
+        auto probe = m2Probe(31 + 4 * i);
+        CHECK(probe.detail);
+        CHECK(probe.split == (i >= 2 && i <= 4));
+        CHECK(probe.enabled == (i == 1 || i == 2 || i == 4 || i == 5));
+    }
+    CHECK_FALSE(m2Probe(59).detail);
+    CHECK_FALSE(m2Probe(59).split);
+    CHECK_FALSE(m2Probe(59).enabled);
+}
+
+TEST_CASE("M2 cutout and leaf GPU marks remain separate per eye", "[xr-trace]") {
+    using namespace wowee::xr;
+    const char* labels[] = {"frame start", "eye 0 m2", "eye 0 cutout", "eye 0 foliage",
+                            "eye 1 m2", "eye 1 cutout", "eye 1 foliage"};
+    const uint64_t ticks[] = {0, 1, 3, 6, 10, 15, 21};
+    auto eyes = eyeDurations(ticks, labels, 7, 64, 1e6);
+    unsigned matched = 0;
+    for (size_t i = 0; i < std::size(gpuEyeStages); ++i) {
+        if (gpuEyeStages[i] != "cutout" && gpuEyeStages[i] != "foliage") continue;
+        const double t = gpuEyeStages[i] == "cutout" ? 2 : 3;
+        CHECK(eyes[0][i] == t);
+        CHECK(eyes[1][i] == t + 3);
+        ++matched;
+    }
+    CHECK(matched == 2);
 }

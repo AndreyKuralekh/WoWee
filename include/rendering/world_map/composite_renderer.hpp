@@ -17,7 +17,7 @@ class VkContext;
 class VkTexture;
 class VkRenderTarget;
 }
-namespace pipeline { class AssetManager; }
+namespace pipeline { class AssetManager; struct BLPImage; }
 namespace rendering {
 namespace world_map {
 
@@ -51,8 +51,8 @@ public:
     /// Load base tile textures for a zone.
     void loadZoneTextures(int zoneIdx, std::vector<Zone>& zones, const std::string& mapName);
 
-    /// Load exploration overlay textures for a zone.
-    void loadOverlayTextures(int zoneIdx, std::vector<Zone>& zones);
+    /// Decode a zone's base and exploration art on the I/O workers.
+    void streamZoneTextures(int zoneIdx, const std::vector<Zone>& zones);
 
     /// Request a composite for the given zone (deferred to compositePass).
     void requestComposite(int zoneIdx);
@@ -160,6 +160,10 @@ private:
     };
     std::vector<ZoneTextureSlots> zoneTextureSlots_;
 
+    struct ZoneStream;
+    std::unique_ptr<ZoneStream> stream_;
+    void advanceZoneStream();
+    VkTexture* uploadTile(const pipeline::BLPImage& image);
     void ensureTextureSlots(size_t zoneCount, const std::vector<Zone>& zones);
 };
 

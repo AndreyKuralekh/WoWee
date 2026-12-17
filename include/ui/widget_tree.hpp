@@ -203,6 +203,9 @@ struct Widget {
     /// forever - the character sheet's level line stayed the width of the
     /// placeholder its XML shipped with, long after it read something else.
     bool autoSized = false;
+    // SetWidth(0) resets width measurement independently of whether the
+    // height was computed from the text or explicitly supplied by Lua.
+    bool heightFromText = false;
     std::string measuredText;
     /// The size and face the rect above was measured with.
     ///
@@ -642,6 +645,8 @@ struct Widget {
     /// animation system.
     bool  visibleChain = false;
     bool  visible = false;      ///< visibleChain, and anchored somewhere
+    bool  measurementPending = false;
+    uint32_t visibleSlot = 0;   ///< One-based position in visibleIds_, zero when hidden.
     /// Whether the interface has been told this is on screen. Visibility is
     /// not a property a frame sets - it is shown, and every ancestor shown too
     /// - so becoming visible has to be noticed rather than announced at the
@@ -729,6 +734,26 @@ public:
     Widget* get(uint32_t id);
     [[nodiscard]] const Widget* get(uint32_t id) const;
     [[nodiscard]] size_t size() const { return widgets_.size(); }
+
+    // Coalesce writes until the next layout, including writes to hidden
+    // regions. A script may query their size before showing the parent.
+    void queueMeasurement(Widget& w);
+    void setLabelText(Widget& w, std::string text);
+    void setNonSpaceWrap(Widget& w, bool enabled);
+    void refreshFontMetrics(uint64_t revision, float defaultSize);
+
+    // Measurement only writes the region being sized, never calls Lua.
+    template<class Measure>
+    size_t measurePending(Measure&& measure) {
+        const auto count = measureIds_.size();
+        for (uint32_t id : measureIds_) {
+            Widget& w = widgets_[id];
+            w.measurementPending = false;
+            measure(w);
+        }
+        measureIds_.clear();
+        return count;
+    }
 
     /// Anchor helpers. clearPoints is SetPoint's implicit reset when a frame is
     /// re-anchored from scratch, and what SetAllPoints does before pinning both
@@ -956,6 +981,10 @@ public:
     /// the template names rather than a colour the renderer invents.
     [[nodiscard]] uint32_t hoveredWidget() const { return hoveredId_; }
 
+    /// All tooltip widgets, including ones populated without SetOwner.
+    void markTooltip(uint32_t id);
+    [[nodiscard]] const std::vector<uint32_t>& tooltips() const { return tooltips_; }
+
     /// Record which frame a tooltip is describing, so it can be taken away
     /// with it. See hideOrphanedTooltips.
     void setTooltipOwner(uint32_t tooltipId, uint32_t ownerId);
@@ -1098,13 +1127,14 @@ private:
     float userScale_ = 1.0f;
     std::vector<uint32_t> scrollFrames_;
     std::vector<uint32_t> messageFrames_;
+    std::vector<uint32_t> tooltips_;
     std::vector<uint32_t> sizeChanges_;
     std::vector<uint32_t> visibilityChanges_;
-    void setVisible(Widget& w, bool visible) {
-        if (w.visible == visible) return;
-        w.visible = visible;
-        visibilityChanges_.push_back(w.id);
-    }
+    std::vector<uint32_t> measureIds_;
+    uint64_t fontRevision_ = 0;
+    float defaultFontSize_ = 0.0f;
+    std::vector<uint32_t> visibleIds_;
+    void setVisible(Widget& w, bool visible);
     void layoutWidgetSelfNotingSize(uint32_t id, float screenW, float screenH);
     /// Which unit each portrait texture is showing, and the reverse. Two maps
     /// rather than one because both questions are asked every frame: the draw

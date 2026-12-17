@@ -3061,3 +3061,138 @@ TEST_CASE("a hidden frame still answers for its own rect") {
     CHECK(tree.get(inner)->rectW == Catch::Approx(200.0f));
     CHECK(tree.get(inner)->rectH == Catch::Approx(60.0f));
 }
+
+TEST_CASE("only changed art and labels enter the next sizing pass", "[widget][sizing]") {
+    WidgetTree t;
+    const auto panel = t.create(WidgetKind::Frame, t.uiParentId(), "Panel");
+    t.get(panel)->shown = false;
+    const auto id = t.create(WidgetKind::FontString, panel, "");
+    const auto art = t.create(WidgetKind::Texture, panel, "");
+    auto& label = *t.get(id);
+    t.refreshFontMetrics(0, 12);
+    t.setLabelText(label, "Quest");
+    t.setWidth(id, 200);
+    t.setHeight(id, 0);
+    t.setAllPoints(art, panel);
+    std::vector<uint32_t> seen;
+    auto count = [&] {
+        seen.clear();
+        return t.measurePending([&](Widget& w) { seen.push_back(w.id); });
+    };
+    CHECK(count() == 2);
+    REQUIRE(seen.size() == 2);
+    CHECK(seen.front() == id);
+    CHECK(seen.back() == art);
+    t.setLabelText(label, "Quest");
+    t.refreshFontMetrics(0, 12);
+    CHECK(count() == 0);
+    t.setLabelText(label, "Quest 2");
+    t.setLabelText(label, "Quest 3");
+    CHECK(count() == 1);
+    CHECK(label.text == "Quest 3");
+    t.clearPoints(art);
+    t.addPoint(art, Anchor{});
+    REQUIRE(count() == 1);
+    CHECK(seen.front() == art);
+
+    label.wrapsToWidth = true;
+    label.measuredText = label.text;
+    t.setWidth(id, 120);
+    CHECK(label.measuredText.empty());
+    CHECK(count() == 1);
+    label.measuredText = label.text;
+    t.setNonSpaceWrap(label, !label.nonSpaceWrap);
+    CHECK(label.measuredText.empty());
+    CHECK(count() == 1);
+    t.setHeight(id, 0);
+    CHECK(count() == 1);
+    label.fontHeight = 0;  // Follow the default font instead of the XML height.
+    t.refreshFontMetrics(0, 15);
+    CHECK(count() == 1);
+    label.fontHeight = 14;
+    t.refreshFontMetrics(0, 16);
+    CHECK(count() == 0);
+    label.measuredText = label.text;
+    t.refreshFontMetrics(1, 16);
+    CHECK(label.measuredText.empty());
+    CHECK(count() == 1);
+
+    label.heightFromText = true;
+    label.autoSized = true;
+    t.setWidth(id, 0);
+    CHECK_FALSE(label.autoSized);
+    CHECK(label.heightFromText);
+    label.autoSized = true;
+    t.setWidth(id, 140);
+    CHECK(label.wrapsToWidth);
+    t.setHeight(id, 28);
+    CHECK_FALSE(label.heightFromText);
+    CHECK_FALSE(label.wrapsToWidth);
+
+    t.setLabelText(label, "Discard on reload");
+    t.reset();
+    CHECK(count() == 0);
+    t.create(WidgetKind::Texture, t.uiParentId(), "");
+    CHECK(count() == 1);
+}
+
+TEST_CASE("visible index preserves paint and input priority across swaps", "[widget][hittest]") {
+    WidgetTree t;
+    auto panel = [&](const char* name) {
+        auto id = t.create(WidgetKind::Frame, t.uiParentId(), name);
+        t.setAllPoints(id, t.uiParentId());
+        t.get(id)->mouseEnabled = true;
+        t.get(id)->hasBackdrop = true;
+        return id;
+    };
+    const auto a = panel("A"), b = panel("B"), c = panel("C");
+    auto solve = [&] { t.layout(1280, 720); };
+    solve();
+    REQUIRE(t.drawOrder().size() == 3);
+    CHECK(t.hitTest(12, 12) == c);
+    t.get(a)->shown = false;
+    solve();
+    REQUIRE(t.drawOrder().size() == 2);
+    CHECK(t.drawOrder().back()->id == c);
+    t.get(a)->shown = true;
+    t.get(c)->shown = false;
+    solve();
+    REQUIRE(t.drawOrder().size() == 2);
+    CHECK(t.drawOrder().front()->id == a);
+    CHECK(t.hitTest(12, 12) == b);
+    t.get(b)->mouseEnabled = false;
+    t.get(b)->wheelEnabled = true;
+    CHECK(t.hitTest(12, 12) == a);
+    CHECK(t.hitTestWheel(12, 12) == b);
+    t.setParent(b, c);
+    solve();
+    CHECK(t.hitTestWheel(12, 12) == a);
+    t.get(c)->shown = true;
+    solve();
+    CHECK(t.hitTestWheel(12, 12) == b);
+    t.get(c)->shown = false;
+    t.markLayoutDirty();
+    t.resolveWidget(b);
+    CHECK(t.hitTestWheel(12, 12) == a);
+    solve();
+    t.reset();
+    solve();
+    CHECK(t.hitTest(12, 12) == 0);
+    CHECK(t.drawOrder().empty());
+}
+
+TEST_CASE("repeated edge targets use the first edge on each axis", "[widget][anchor]") {
+    WidgetTree t;
+    auto id = t.create(WidgetKind::Frame, t.uiParentId(), "");
+    t.addPoint(id, Anchor{"CENTER", 0, "center", 0, 0});
+    t.addPoint(id, Anchor{"TOPLEFT", 0, "BOTTOMLEFT", 12, 98});
+    t.addPoint(id, Anchor{"LEFT", 0, "BOTTOMLEFT", 99, 0});
+    t.addPoint(id, Anchor{"BOTTOMRIGHT", 0, "bottomleft", 85, 11});
+    t.addPoint(id, Anchor{"RIGHT", 0, "BOTTOMLEFT", 192, 0});
+    t.layout(1280, 768);
+    const auto* w = t.get(id);
+    CHECK(w->left == 12);
+    CHECK(w->bottom == 11);
+    CHECK(w->rectW == 73);
+    CHECK(w->rectH == 87);
+}

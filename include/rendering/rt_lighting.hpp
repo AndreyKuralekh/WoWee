@@ -59,6 +59,9 @@ public:
     /// views changed and the per-frame sets must be written again.
     bool prepare(VkExtent2D sceneExtent);
 
+    /// Before the first scene draw, even on frames without a ray dispatch.
+    void initializeLayouts(VkCommandBuffer cmd);
+
     /// The immutable sampler for per-frame bindings 3 and 4.
     [[nodiscard]] VkSampler sampler() const { return linearSampler_; }
     /// What per-frame set `slot` binds at 3 (sun, AO, distance) and 4 (bounce).

@@ -498,8 +498,7 @@ void WorldMapFacade::render(const glm::vec3& playerRenderPos,
         if (!d.taxiMode &&
             playerZone >= 0 && d.viewState.continentIdx() >= 0 &&
             zoneBelongsToContinent(d.data.zones(), playerZone, d.viewState.continentIdx())) {
-            d.compositor.loadZoneTextures(playerZone, d.data.zones(), d.mapName);
-            d.compositor.loadOverlayTextures(playerZone, d.data.zones());
+            d.compositor.streamZoneTextures(playerZone, d.data.zones());
             d.viewState.setCurrentZoneIdx(playerZone);
             d.viewState.setLevel(ViewLevel::ZONE);
             d.exploration.update(d.data.zones(), displayPlayerRenderPos, playerZone,
@@ -566,9 +565,10 @@ void WorldMapFacade::render(const glm::vec3& playerRenderPos,
             }
             auto zr = d.viewState.zoomIn(candidateZone, validPlayerZone);
             if (zr.changed && zr.targetIdx >= 0) {
-                d.compositor.loadZoneTextures(zr.targetIdx, d.data.zones(), d.mapName);
                 if (zr.newLevel == ViewLevel::ZONE) {
-                    d.compositor.loadOverlayTextures(zr.targetIdx, d.data.zones());
+                    d.compositor.streamZoneTextures(zr.targetIdx, d.data.zones());
+                } else {
+                    d.compositor.loadZoneTextures(zr.targetIdx, d.data.zones(), d.mapName);
                 }
                 d.compositor.requestComposite(zr.targetIdx);
             } else if (zr.changed && zr.newLevel == ViewLevel::WORLD) {
@@ -604,8 +604,7 @@ void WorldMapFacade::render(const glm::vec3& playerRenderPos,
                         d.switchToMap(zoneResult.targetMapName);
                         break;
                     case MapResolveAction::ENTER_ZONE:
-                        d.compositor.loadZoneTextures(hz, d.data.zones(), d.mapName);
-                        d.compositor.loadOverlayTextures(hz, d.data.zones());
+                        d.compositor.streamZoneTextures(hz, d.data.zones());
                         d.compositor.requestComposite(hz);
                         d.viewState.enterZone(hz);
                         break;
@@ -1671,8 +1670,7 @@ bool WorldMapFacade::showAreaZone(uint32_t areaTableId) {
         // What clicking the zone does, art and all: moving the view alone
         // leaves the last zone's picture on screen under the new zone's pins.
         const int idx = static_cast<int>(i);
-        d.compositor.loadZoneTextures(idx, d.data.zones(), d.mapName);
-        d.compositor.loadOverlayTextures(idx, d.data.zones());
+        d.compositor.streamZoneTextures(idx, d.data.zones());
         d.compositor.requestComposite(idx);
         d.viewState.enterZone(idx);
         d.userMapOverride = true;

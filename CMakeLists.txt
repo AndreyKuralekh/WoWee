@@ -499,7 +499,7 @@ function(compile_shaders TARGET_NAME)
     # Shared code lives in .glsli, which the glob above does not pick up. A
     # shader that includes any of it is rebuilt when one changes; the rest are
     # left alone, since their .spv are tracked and a rebuild rewrites them.
-    file(GLOB GLSL_INCLUDES "${SHADER_DIR}/*.glsli")
+    file(GLOB GLSL_INCLUDES CONFIGURE_DEPENDS "${SHADER_DIR}/*.glsli")
     set(SPV_OUTPUTS)
 
     foreach(GLSL_FILE ${GLSL_SOURCES})

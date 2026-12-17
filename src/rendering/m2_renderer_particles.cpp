@@ -109,9 +109,7 @@ glm::vec3 M2Renderer::interpFBlockVec3(const pipeline::M2FBlock& fb, float lifeR
 std::vector<glm::vec3> M2Renderer::getWaterVegetationPositions(const glm::vec3& camPos, float maxDist) const {
     std::vector<glm::vec3> result;
     float maxDistSq = maxDist * maxDist;
-    // The same list, for the same reason; see renderM2Particles. A ribbon
-    // emitter is a particle emitter as far as this list is concerned.
-    for (size_t idx : particleInstanceIndices_) {
+    for (size_t idx : waterVegetationIndices_) {
         if (idx >= instances.size()) continue;
         const auto& inst = instances[idx];
         if (!inst.cachedModel || !inst.cachedModel->isWaterVegetation) continue;
@@ -586,7 +584,9 @@ void M2Renderer::updateRibbons(M2Instance& inst, const M2ModelGPU& gpu, float dt
 // Ribbon rendering
 // ---------------------------------------------------------------------------
 void M2Renderer::renderM2Ribbons(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
-    if (!ribbonPipeline_ || !ribbonAdditivePipeline_ || !ribbonVB_ || !ribbonVBMapped_) return;
+    if (ribbonInstanceIndices_.empty() || !ribbonPipeline_ || !ribbonAdditivePipeline_) return;
+    const uint32_t vbFrame = vkCtx_->getCurrentFrame() % kFlameBufferFrames;
+    if (!ribbonVB_[vbFrame] || !ribbonVBMapped_[vbFrame]) return;
     // Diagnostic: WOWEE_M2_NO_RIBBONS=1 drops every M2 ribbon trail draw.
     static const bool kNoRibbons = envFlagEnabled("WOWEE_M2_NO_RIBBONS");
     if (kNoRibbons) return;
@@ -604,13 +604,15 @@ void M2Renderer::renderM2Ribbons(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
     const glm::vec3 camPos = cachedCamPos_;
     const glm::vec3 upWorld(0.0f, 0.0f, 1.0f);
 
-    float* dst     = static_cast<float*>(ribbonVBMapped_);
+    float* dst     = static_cast<float*>(ribbonVBMapped_[vbFrame]);
     size_t written = 0;
 
     ribbonDraws_.clear();
     auto& draws = ribbonDraws_;
 
-    for (const auto& inst : instances) {
+    for (size_t idx : ribbonInstanceIndices_) {
+        if (idx >= instances.size()) continue;
+        const auto& inst = instances[idx];
         if (!inst.cachedModel) continue;
         const auto& gpu = *inst.cachedModel;
         if (gpu.isInstancePortal) continue;
@@ -716,7 +718,9 @@ void M2Renderer::renderM2Ribbons(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
         if (++ribbonDiagFrame_ % 300 == 1) {
             size_t spellRibbonDraws = 0;
             size_t spellRibbonVerts = 0;
-            for (const auto& inst : instances) {
+            for (size_t idx : ribbonInstanceIndices_) {
+                if (idx >= instances.size()) continue;
+                const auto& inst = instances[idx];
                 if (!inst.cachedModel || !inst.cachedModel->isSpellEffect) continue;
                 for (const auto& ribbonEdge : inst.ribbonEdges) {
                     if (ribbonEdge.size() >= 2) {
@@ -735,17 +739,9 @@ void M2Renderer::renderM2Ribbons(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
 
     if (draws.empty() || written == 0) return;
 
-    VkExtent2D ext = vkCtx_->getSwapchainExtent();
-    VkViewport vp{};
-    vp.x = 0; vp.y = 0;
-    vp.width  = static_cast<float>(ext.width);
-    vp.height = static_cast<float>(ext.height);
-    vp.minDepth = 0.0f; vp.maxDepth = 1.0f;
-    VkRect2D sc{};
-    sc.offset = {.x = 0, .y = 0};
-    sc.extent = ext;
-    vkCmdSetViewport(cmd, 0, 1, &vp);
-    vkCmdSetScissor(cmd, 0, 1, &sc);
+    // The world pass already set the viewport and scissor. The two eyes
+    // replay this buffer at the eye extent, independent of the mirror window.
+    vmaFlushAllocation(vkCtx_->getAllocator(), ribbonVBAlloc_[vbFrame], 0, written * 9 * sizeof(float));
 
     VkPipeline lastPipe = VK_NULL_HANDLE;
     for (const auto& dc : draws) {
@@ -758,12 +754,13 @@ void M2Renderer::renderM2Ribbons(VkCommandBuffer cmd, VkDescriptorSet perFrameSe
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 ribbonPipelineLayout_, 1, 1, &dc.texSet, 0, nullptr);
         VkDeviceSize offset = 0;
-        vkCmdBindVertexBuffers(cmd, 0, 1, &ribbonVB_, &offset);
+        vkCmdBindVertexBuffers(cmd, 0, 1, &ribbonVB_[vbFrame], &offset);
         vkCmdDraw(cmd, dc.vertexCount, 1, dc.firstVertex, 0);
     }
 }
 
-void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
+void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
+                                   const StereoParticleBounds* bounds, ParticleRecordStats* stats) {
     const uint32_t vbFrame = vkCtx_->getCurrentFrame() % kFlameBufferFrames;
     if (!particlePipeline_ || !m2ParticleVB_[vbFrame]) return;
     // Diagnostic: WOWEE_M2_NO_PARTICLES=1 drops every M2 particle draw, which
@@ -822,7 +819,8 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
         float cachedTilesFloat = 1.0f;
         bool cachedIsTiled = false;
         float cachedAnimFraction = 0.0f;
-        float invAnimMs = 1.0f / 1000.0f;
+        constexpr float invAnimMs = 1.0f / 1000.0f;
+        float volumeFade = 1.0f;
 
         // How far this instance's particles actually reach, against how far
         // the model says it extends. A fire twice the height of the hut behind
@@ -835,11 +833,26 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
         for (const auto& p : inst.particles) {
             if (p.emitterIndex < 0 || p.emitterIndex >= static_cast<int>(gpu.particleEmitters.size())) continue;
             if (p.modelInstance != 0) continue;  // drawn as a model; see updateModelParticles
+            if (stats) ++stats->considered;
+            // Use the live sprite position, not the model bound: smoke, trails
+            // and spell effects often travel well beyond the original emitter.
+            if (bounds && !bounds->visible(p.position)) {
+                if (stats) ++stats->rejected;
+                continue;
+            }
 
             if (p.emitterIndex != lastEmitterIdx) {
                 lastEmitterIdx = p.emitterIndex;
                 cachedEm = &gpu.particleEmitters[p.emitterIndex];
                 cachedFlame = isFlameEmitter(gpu, *cachedEm);
+                // A hearth rendered as a volume keeps the emitter's small sparks.
+                // This decision is constant for a run of the same emitter.
+                volumeFade = 1.0f;
+                if (softParticles_ && inst.flameParticleFade < 1.0f) {
+                    for (float scale : cachedEm->particleScale.floatValues) {
+                        if (scale > 0.2f) { volumeFade = inst.flameParticleFade; break; }
+                    }
+                }
 
                 cachedTex = whiteTexture_.get();
                 if (p.emitterIndex < static_cast<int>(gpu.particleTextures.size())) {
@@ -874,14 +887,6 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
             }
 
             const auto& em = *cachedEm;
-            // A hearth burning as a volume (TASK_10) lets its big flames go;
-            // its sparks - small to begin with - stay.
-            float volumeFade = 1.0f;
-            if (softParticles_ && inst.flameParticleFade < 1.0f) {
-                float biggest = 0.0f;
-                for (float v : em.particleScale.floatValues) biggest = std::max(biggest, v);
-                if (biggest > 0.2f) volumeFade = inst.flameParticleFade;
-            }
             if (volumeFade <= 0.01f) continue;
             float lifeRatio = p.life / std::max(p.maxLife, 0.001f);
             glm::vec3 color = interpFBlockVec3(em.particleColor, lifeRatio);
@@ -1022,12 +1027,18 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
         }
     }
 
+    if (stats) {
+        stats->written = vbWritten;
+        stats->runs = static_cast<unsigned>(particleRuns_.size());
+    }
     // Periodic diagnostic: spell effect particle count
     {
         static uint32_t spellParticleDiagFrame_ = 0;
         if (++spellParticleDiagFrame_ % 300 == 1) {
             size_t spellPtc = 0;
-            for (const auto& inst : instances) {
+            for (size_t idx : particleInstanceIndices_) {
+                if (idx >= instances.size()) continue;
+                const auto& inst = instances[idx];
                 if (inst.cachedModel && inst.cachedModel->isSpellEffect)
                     spellPtc += inst.particles.size();
             }
@@ -1048,13 +1059,14 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
                 }
             }
             if (spellPtc > 0) {
-                LOG_INFO("SpellEffect: rendering ", spellPtc, " spell particles (",
-                         totalParticles, " total)");
+                LOG_INFO("SpellEffect: ", spellPtc, " live spell particles, ",
+                         totalParticles, " M2 sprites submitted");
             }
         }
     }
 
     if (totalParticles == 0) return;
+    vmaFlushAllocation(vkCtx_->getAllocator(), m2ParticleVBAlloc_[vbFrame], 0, vbWritten * 9 * sizeof(float));
 
     // Bind per-frame set (set 0) for particle pipeline
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1288,11 +1300,13 @@ void M2Renderer::renderFireVolumes(VkCommandBuffer cmd, VkDescriptorSet perFrame
 }
 
 void M2Renderer::renderSmokeParticles(VkCommandBuffer cmd, VkDescriptorSet perFrameSet) {
-    if (smokeParticles.empty() || !smokePipeline_ || !smokeVB_) return;
+    if (smokeParticles.empty() || !smokePipeline_) return;
+    const uint32_t vbFrame = vkCtx_->getCurrentFrame() % kFlameBufferFrames;
+    if (!smokeVB_[vbFrame] || !smokeVBMapped_[vbFrame]) return;
 
     // Build vertex data: pos(3) + lifeRatio(1) + size(1) + isSpark(1) per particle
     size_t count = std::min(smokeParticles.size(), static_cast<size_t>(MAX_SMOKE_PARTICLES));
-    float* dst = static_cast<float*>(smokeVBMapped_);
+    float* dst = static_cast<float*>(smokeVBMapped_[vbFrame]);
     for (size_t i = 0; i < count; i++) {
         const auto& p = smokeParticles[i];
         *dst++ = p.position.x;
@@ -1307,13 +1321,12 @@ void M2Renderer::renderSmokeParticles(VkCommandBuffer cmd, VkDescriptorSet perFr
     vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS,
                             smokePipelineLayout_, 0, 1, &perFrameSet, 0, nullptr);
 
-    // Push constant: screenHeight
-    float screenHeight = static_cast<float>(vkCtx_->getSwapchainExtent().height);
+    vmaFlushAllocation(vkCtx_->getAllocator(), smokeVBAlloc_[vbFrame], 0, count * 6 * sizeof(float));
     vkCmdPushConstants(cmd, smokePipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0,
-                       sizeof(float), &screenHeight);
+                       sizeof(float), &viewHeight_);
 
     VkDeviceSize offset = 0;
-    vkCmdBindVertexBuffers(cmd, 0, 1, &smokeVB_, &offset);
+    vkCmdBindVertexBuffers(cmd, 0, 1, &smokeVB_[vbFrame], &offset);
     vkCmdDraw(cmd, static_cast<uint32_t>(count), 1, 0, 0);
 }
 

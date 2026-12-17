@@ -56,6 +56,10 @@ def load_aliases(path: Path, canonical: set[str]) -> dict[str, str]:
 
 
 def write_file(path: Path, content: str) -> None:
+    # Both build trees include the same files. Avoid touching unchanged
+    # headers while the other configuration is compiling them.
+    if path.is_file() and path.read_text() == content:
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content)
 

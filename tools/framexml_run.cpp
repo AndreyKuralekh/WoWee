@@ -73,6 +73,9 @@
 
 #include <imgui.h>
 
+#include <algorithm>
+#include <bit>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <cstring>
@@ -81,6 +84,59 @@
 #include <string>
 #include <set>
 #include <vector>
+
+// --bench-layout replays the VR layout cadence without an XR runtime.
+// Hash geometry and input results outside the timed sections so that a
+// faster run that lost a panel or changed the hit target is easy to spot.
+static void benchLayout(wowee::addons::AddonManager& mgr, wowee::ui::WidgetRenderer& widgets) {
+    auto* engine = mgr.getLuaEngine();
+    if (!engine) return;
+    auto& tree = engine->widgets();
+    widgets.setSolveInterval(3);
+    using Clock = std::chrono::steady_clock;
+    const auto us = [](auto d) { return std::chrono::duration<double, std::micro>(d).count(); };
+    std::vector<double> layout, hit, lua;
+    unsigned long long checksum = 0;
+    constexpr int warmup = 30, samples = 450;
+    for (int i = 0; i < warmup + samples; ++i) {
+        wowee::core::advanceTestClock(1.0 / 60.0);
+        const auto start = Clock::now();
+        widgets.layout(tree, 1920.0f, 1080.0f);
+        const auto placed = Clock::now();
+        const auto target = tree.hitTest(static_cast<float>(i * 13 % 1344),
+                                         static_cast<float>(i * 17 % 768));
+        const auto picked = Clock::now();
+        engine->updateVisibility();
+        engine->updateSizeChanges();
+        engine->updateScrollRanges();
+        mgr.update(1.0f / 60.0f);
+        const auto end = Clock::now();
+        if (i < warmup) continue;
+        layout.push_back(us(placed - start));
+        hit.push_back(us(picked - placed));
+        lua.push_back(us(end - picked));
+        checksum = checksum * 65537 + tree.drawOrder().size() + target;
+        for (auto* w : tree.drawOrder()) {
+            checksum = checksum * 257 + w->id;
+            for (float x : {w->left, w->bottom, w->rectW, w->rectH})
+                checksum = checksum * 257 + std::bit_cast<uint32_t>(x);
+        }
+    }
+    widgets.setSolveInterval(1);
+    const auto report = [](const char* name, std::vector<double>& times) {
+        double sum = 0;
+        for (double x : times) sum += x;
+        std::sort(times.begin(), times.end());
+        const size_t p95 = (times.size() * 95 + 99) / 100 - 1;
+        std::printf("BENCH %s mean_us %.3f p95_us %.3f max_us %.3f\n",
+                    name, sum / times.size(), times[p95], times.back());
+    };
+    report("layout", layout);
+    report("hit", hit);
+    report("lua", lua);
+    std::printf("BENCH widgets %zu visible %u checksum %llu\n",
+                tree.size(), tree.lastVisibleCount(), checksum);
+}
 
 int main(int argc, char** argv) {
     // Its own log file, before anything can open one.
@@ -100,6 +156,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr,
                      "usage: framexml_run <expansionDir> [expression ...]\n"
+                     "  --bench-layout   time VR layout, hit testing and Lua updates\n"
                      "  e.g. framexml_run Data/expansions/wotlk 'ToggleGameMenu()'\n");
         return 2;
     }
@@ -309,7 +366,9 @@ int main(int argc, char** argv) {
         int faces = 0;
         for (const char* name : {"frizqt__.ttf", "morpheus.ttf", "skurri.ttf",
                                  "arialn.ttf", "friends.ttf"}) {
-            const std::string file = assetPath + "/misc/fonts/" + name;
+            std::string file = assetPath + "/misc/fonts/" + name;
+            if (!std::filesystem::is_regular_file(file)) file = assetPath + "/fonts/" + name;
+            if (!std::filesystem::is_regular_file(file)) continue;
             ImFontConfig cfg;
             cfg.ExtraSizeScale = wowee::ui::fontEmSizeScaleOfFile(file);
             if (ImFont* f = io.Fonts->AddFontFromFileTTF(file.c_str(), 16.0f, &cfg)) {
@@ -1110,6 +1169,11 @@ int main(int argc, char** argv) {
             // frame spilling its whole child across the window.
             std::printf("   %d clipped away, of %d clipped to something\n",
                         found, clipped);
+            continue;
+        }
+        if (std::strcmp(argv[i], "--bench-layout") == 0) {
+            benchLayout(mgr, widgets);
+            if (errors.size() != before) ++raised;
             continue;
         }
         if (std::strncmp(argv[i], "--tick:", 7) == 0) {

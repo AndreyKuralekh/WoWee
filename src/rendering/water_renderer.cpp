@@ -4,6 +4,7 @@
 #include "rendering/water_renderer.hpp"
 #include "rendering/water_mask.hpp"
 #include "rendering/vk_context.hpp"
+#include "scene_pass_dependency.hpp"
 #include "rendering/vk_pipeline.hpp"
 #include "rendering/vk_shader.hpp"
 #include "rendering/vk_utils.hpp"
@@ -2046,13 +2047,8 @@ void WaterRenderer::createReflectionResources() {
     subpass.pColorAttachments = &colorRef;
     subpass.pDepthStencilAttachment = &depthRef;
 
-    VkSubpassDependency dep{};
-    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
-    dep.dstSubpass = 0;
-    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dep.srcAccessMask = 0;
-    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    // Reflection reuses the scene's sky and terrain pipelines.
+    const auto dep = sceneAttachmentDependency();
 
     std::array<VkAttachmentDescription, 2> attachments = {colorAttach, depthAttach};
     VkRenderPassCreateInfo rpCI{};

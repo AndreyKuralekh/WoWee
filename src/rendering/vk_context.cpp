@@ -3,12 +3,16 @@
 #include <thread>
 #include <mutex>
 #include "rendering/vk_context.hpp"
+#include "scene_pass_dependency.hpp"
 
 #include <fstream>
 #include "rendering/vk_utils.hpp"
 #include "core/logger.hpp"
 #ifdef WOWEE_VR
 #include "xr/xr_system.hpp"
+#ifdef _WIN32
+#include "vr_sync_trace.hpp"
+#endif
 #endif
 #include "pipeline/blp_loader.hpp"
 #include <VkBootstrap.h>
@@ -32,9 +36,12 @@ enum class FrameWait { Slot, Acquire, Present };
 // also waited for its own display would hold both to the slower of the two.
 static bool windowPresentWaits(bool vsync) { return vsync && !xr::system().sessionRunning(); }
 
-// The fake headset shows its two eyes by copying them into the window.
+// endInterfacePass blits the supersampled UI back into the desktop
+// window. The fake headset also copies both eyes there. The swapchain
+// is created before the OpenXR session starts and UI scale can change.
 static VkImageUsageFlags windowExtraUsage() {
-    return xr::system().fakeHeadset() ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0;
+    const auto& xrSystem = xr::system();
+    return (xrSystem.available() || xrSystem.fakeHeadset()) ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0;
 }
 
 // Into the VR debug line, so a frame that does not fit the headset's period
@@ -148,6 +155,9 @@ void VkContext::shutdown() {
         vkDeviceWaitIdle(device);
     }
 
+#if defined(WOWEE_VR) && defined(_WIN32)
+    vrTrace.close();
+#endif
     // Clear deferred cleanup queues WITHOUT executing them.  By this point the
     // sub-renderers (which own the descriptor pools/buffers these lambdas
     // reference) have already been destroyed, so running them would call
@@ -845,6 +855,11 @@ bool VkContext::createLogicalDevice() {
     }
 #endif
 
+#if defined(WOWEE_VR) && defined(_WIN32)
+    const bool profileVr = xr::system().available() && core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+    const bool calibrated = profileVr &&
+        vkbPhysicalDevice_.enable_extension_if_present(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+#endif
     vkb::DeviceBuilder deviceBuilder{vkbPhysicalDevice_};
 
     // Enable optional Vulkan 1.1/1.2 features for FSR2/FSR3 compute shaders.
@@ -1048,6 +1063,9 @@ bool VkContext::createLogicalDevice() {
 
     auto vkbDevice = devRet.value();
     device = vkbDevice.device;
+#if defined(WOWEE_VR) && defined(_WIN32)
+    if (profileVr) vrTrace.open(instance, physicalDevice, device, calibrated);
+#endif
 
     // Resolved once here rather than per barrier. The core name, since the
     // instance is 1.3: the KHR alias was needed only while a 1.2 instance
@@ -1457,6 +1475,9 @@ void VkContext::createGpuQueryPools() {
     vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &familyCount, families.data());
     const uint32_t validBits = (graphicsQueueFamily < familyCount)
         ? families[graphicsQueueFamily].timestampValidBits : 0;
+#if defined(WOWEE_VR) && defined(_WIN32)
+    vrTrace.setBits(validBits);
+#endif
     gpuTimingSupported_ = (timestampPeriodNs_ > 0.0f) && (validBits > 0);
     if (!gpuTimingSupported_) {
         LOG_WARNING("GPU timing unavailable: timestampPeriod=", timestampPeriodNs_,
@@ -1600,7 +1621,13 @@ void VkContext::gpuMark(VkCommandBuffer cmd, const char* label) {
 
 void VkContext::readGpuTimings(uint32_t slot) {
     const uint32_t n = gpuMarkCount_[slot];
-    if (!gpuTimingSupported_ || !gpuMarksPending_[slot] || n < 2) return;
+    if (!gpuTimingSupported_ || !gpuMarksPending_[slot] || n < 2) {
+#if defined(WOWEE_VR) && defined(_WIN32)
+        vrTrace.resolve(slot, device, timestampPeriodNs_, nullptr, 0);
+#endif
+        return;
+    }
+    gpuMarksPending_[slot] = false;
 
     uint64_t stamps[kMaxGpuMarks]{};
     // No WAIT bit: this slot's fence has already been waited on by the caller,
@@ -1609,17 +1636,25 @@ void VkContext::readGpuTimings(uint32_t slot) {
     const VkResult r = vkGetQueryPoolResults(
         device, gpuQueryPools_[slot], 0, n, sizeof(stamps), stamps,
         sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+#if defined(WOWEE_VR) && defined(_WIN32)
+    vrTrace.resolve(slot, device, timestampPeriodNs_, r == VK_SUCCESS ? stamps : nullptr, n, gpuMarkLabels_[slot]);
+#endif
     if (r != VK_SUCCESS) return;   // VK_NOT_READY on a frame that never ran
 
-    gpuTimings_.clear();
     for (uint32_t i = 1; i < n; ++i) {
         // Unsigned subtraction, so a wrapped or out-of-order pair reads as an
         // enormous positive number rather than a negative one. Drop those
         // rather than reporting a pass that took four seconds.
-        if (stamps[i] < stamps[i - 1]) continue;
+        if (stamps[i] < stamps[i - 1]) {
+            gpuTimings_.clear();
+            return;
+        }
         const double ms = static_cast<double>(stamps[i] - stamps[i - 1]) *
                           static_cast<double>(timestampPeriodNs_) / 1.0e6;
-        if (ms > 1000.0) continue;
+        if (ms > 1000.0) {
+            gpuTimings_.clear();
+            return;
+        }
         gpuTimings_.emplace_back(gpuMarkLabels_[slot][i], ms);
     }
 }
@@ -1892,26 +1927,7 @@ bool VkContext::createSwapchainRenderTargets(const char* verb) {
     // Create single-sample depth resolve image for MSAA path (if supported)
     if (!createDepthResolveImage()) return false;
 
-    // These framebuffers share their depth, MSAA colour and depth-resolve
-    // images across frames. UNDEFINED discards contents, but does not order
-    // the new layout transition after the previous frame's writes. Include
-    // prior layout transitions as well as attachment writes in availability,
-    // and wait for readers (HiZ, water copies and post-processing) to finish.
-    // Depth resolves use COLOR_ATTACHMENT_OUTPUT, while depth stores can run
-    // in LATE_FRAGMENT_TESTS. The old zero source access mask left both reuse
-    // and the resolve at vkCmdEndRenderPass with write-after-write hazards.
-    VkSubpassDependency dependency{};
-    dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-    dependency.dstSubpass = 0;
-    dependency.srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    dependency.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-                              VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
-                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
-                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const auto dependency = sceneAttachmentDependency();
 
     bool useMsaa = (msaaSamples_ > VK_SAMPLE_COUNT_1_BIT);
 
@@ -2317,18 +2333,7 @@ bool VkContext::createSceneContinueRenderPass() {
     subpass.pColorAttachments = &colorRef;
     subpass.pDepthStencilAttachment = &depthRef;
 
-    // Must match the scene pass's dependency exactly. This pass is begun against
-    // the scene's own framebuffer, and render pass compatibility is checked
-    // against how that framebuffer was created - a dependency that differs makes
-    // the begin invalid, which is undefined behaviour and rendered the frame into
-    // a corner of the screen on the FXAA path.
-    VkSubpassDependency dependency{};
-    dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
-    dependency.dstSubpass = 0;
-    dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT;
-    dependency.srcAccessMask = 0;
-    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const auto dependency = sceneAttachmentDependency();
 
     VkRenderPassCreateInfo rpInfo{};
     rpInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -2916,6 +2921,8 @@ void VkContext::resetFrameSyncState() {
 }
 
 VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
+    // Failed acquisition or missing timestamps must not repeat a previous sample.
+    gpuTimings_.clear();
     if (deviceLost_) return VK_NULL_HANDLE;
     if (swapchain == VK_NULL_HANDLE) return VK_NULL_HANDLE;  // Swapchain lost; recreate pending
 
@@ -2937,6 +2944,10 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
         fenceResult = vkWaitForFences(device, 1, &frame.inFlightFence, VK_TRUE, 5000000000ULL); // 5 second timeout
     }
     noteFrameWait(FrameWait::Slot, slotWaitStart);
+#if defined(WOWEE_VR) && defined(_WIN32)
+    vrTrace.begin(currentFrame, std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - slotWaitStart).count());
+#endif
     if (fenceResult == VK_TIMEOUT) {
         LOG_ERROR("beginFrame[", beginFrameCounter, "] FENCE TIMEOUT (5s) on frame slot ", currentFrame,
                   " (waiting for timeline ", frame.timelineValue, ") - GPU hang detected!");
@@ -3007,7 +3018,13 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     // wait for their fences and insert a memory barrier so the graphics queue sees
     // the completed layout transitions and transfer writes.
     if (!inFlightBatches_.empty()) {
+#if defined(WOWEE_VR) && defined(_WIN32)
+        const double start = xr::trace.id ? xr::traceNowMs() : 0;
+#endif
         waitAllUploads();
+#if defined(WOWEE_VR) && defined(_WIN32)
+        if (xr::trace.id) xr::trace.uploadMs = xr::traceNowMs() - start;
+#endif
 
         VkMemoryBarrier2 memBarrier{};
         memBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
@@ -3039,6 +3056,12 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     // headset's panel. Here rather than in the renderer so the loading screen, which
     // records its own frames, is covered too.
     xr::system().recordPanel(cmd, swapchainImages[imageIndex], swapchainExtent);
+#ifdef _WIN32
+    if (xr::trace.id && gpuTimingSupported_ && gpuMarkCount_[currentFrame] < kMaxGpuMarks) {
+        gpuMark(cmd, "VR submission tail");
+        xr::trace.tail = true;
+    }
+#endif
 #endif
 
     VkResult endResult = vkEndCommandBuffer(cmd);
@@ -3096,9 +3119,15 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     submitInfo.signalSemaphoreCount = static_cast<uint32_t>(signalSemaphores.size());
     submitInfo.pSignalSemaphores = signalSemaphores.data();
 
+#if defined(WOWEE_VR) && defined(_WIN32)
+    if (xr::trace.id) xr::trace.submit = xr::traceNowMs();
+#endif
     VkResult submitResult = vkQueueSubmit(graphicsQueue, 1, &submitInfo,
                                           frameTimeline_ != VK_NULL_HANDLE ? VK_NULL_HANDLE
                                                                            : frame.inFlightFence);
+#if defined(WOWEE_VR) && defined(_WIN32)
+    if (xr::trace.id) xr::trace.submitted = xr::traceNowMs();
+#endif
     if (submitResult == VK_SUCCESS && frameTimeline_ != VK_NULL_HANDLE) {
         // Only once the submit is in: on failure the timeline is never
         // signalled, and a slot left waiting on an unreachable value would
@@ -3165,6 +3194,13 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     const auto presentStart = std::chrono::steady_clock::now();
     VkResult result = vkQueuePresentKHR(presentQueue, &presentInfo);
     noteFrameWait(FrameWait::Present, presentStart);
+#if defined(WOWEE_VR) && defined(_WIN32)
+    if (xr::trace.id) {
+        xr::trace.presentMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - presentStart).count();
+        vrTrace.save(currentFrame);
+    }
+#endif
     // Presenting unrotated onto a rotated surface is suboptimal by definition,
     // and says so on every frame for as long as the swapchain lives. Rebuilding
     // on that answer rebuilds every frame, which is what stopped the client

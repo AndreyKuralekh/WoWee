@@ -28,7 +28,14 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 localLightColorIntensity[64];
     ivec4 localLightMeta;
     vec4 volumetricParams;  // x = on, y = near, z = 1 / ln(far / near), w = slices
+    mat4 rtViewProj;
+    vec4 rtCameraPos;
+    vec4 rtParams;
+    vec4 lightOriginStep;
+    uvec4 lightSlabs[48];
 };
+
+#include "light_candidates.glsli"
 
 layout(set = 1, binding = 0) uniform VolumeParams {
     vec4 rayOrigin;      // xyz = camera position
@@ -125,6 +132,30 @@ float phaseHG(float cosTheta, float g) {
     return (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cosTheta, 1e-4), 1.5);
 }
 
+vec3 fogLight(int i, vec3 p, vec3 toCamera) {
+    vec3 toLight = localLightPosRadius[i].xyz - p;
+    // Negative: a light standing in a room. Its glow stays in the room: the
+    // volume knows no walls, and from the street it shone through the stone.
+    // Except a transport's cabin lamps: their halo shows round the ship.
+    bool keepsHalo = ((i < 32 ? vol.roomHalo.x >> i : vol.roomHalo.y >> (i - 32)) & 1u) != 0u;
+    if (localLightPosRadius[i].w < 0.0 && vol.haze.z < 0.5 && !keepsHalo) return vec3(0.0);
+    float radius = abs(localLightPosRadius[i].w);
+    float distSq = dot(toLight, toLight);
+    if (radius <= 0.0 || distSq >= radius * radius) return vec3(0.0);
+    float dist = sqrt(distSq);
+    float attenuation = 1.0 - dist / radius;
+    // Mostly forward, as off mist: the air between the eye and a lamp
+    // takes its light toward the eye, so the lamp stands in a halo when
+    // looked at rather than in an even ball of lit air (g 0.5, half of
+    // it: a lamp looked at is about three and a half times the even glow,
+    // side on about two thirds - at g 0.6 and three quarters, eight times,
+    // a street's lamps were blinding at night in a headset).
+    vec3 fromLight = -toLight / max(dist, 1e-3);
+    float lampPhase = mix(1.0, phaseHG(dot(fromLight, toCamera), 0.5), 0.5);
+    return localLightColorIntensity[i].rgb *
+             (localLightColorIntensity[i].w * attenuation * attenuation * lampPhase);
+}
+
 void main() {
     ivec3 cell = ivec3(gl_GlobalInvocationID);
     if (any(greaterThanEqual(cell, vol.dims.xyz))) return;
@@ -175,28 +206,15 @@ void main() {
     // Torches, braziers and lava: the same set, falloff and intensity the
     // surfaces are lit by, so the halo is where the pool of light is.
     vec3 local = vec3(0.0);
-    for (int i = 0; i < min(localLightMeta.x, 64); ++i) {
-        vec3 toLight = localLightPosRadius[i].xyz - p;
-        // Negative: a light standing in a room. Its glow stays in the room: the
-        // volume knows no walls, and from the street it shone through the stone.
-        // Except a transport's cabin lamps: their halo shows round the ship.
-        bool keepsHalo = ((i < 32 ? vol.roomHalo.x >> i : vol.roomHalo.y >> (i - 32)) & 1u) != 0u;
-        if (localLightPosRadius[i].w < 0.0 && vol.haze.z < 0.5 && !keepsHalo) continue;
-        float radius = abs(localLightPosRadius[i].w);
-        float distSq = dot(toLight, toLight);
-        if (radius <= 0.0 || distSq >= radius * radius) continue;
-        float dist = sqrt(distSq);
-        float attenuation = 1.0 - dist / radius;
-        // Mostly forward, as off mist: the air between the eye and a lamp
-        // takes its light toward the eye, so the lamp stands in a halo when
-        // looked at rather than in an even ball of lit air (g 0.5, half of
-        // it: a lamp looked at is about three and a half times the even glow,
-        // side on about two thirds - at g 0.6 and three quarters, eight times,
-        // a street's lamps were blinding at night in a headset).
-        vec3 fromLight = -toLight / max(dist, 1e-3);
-        float lampPhase = mix(1.0, phaseHG(dot(fromLight, toCamera), 0.5), 0.5);
-        local += localLightColorIntensity[i].rgb *
-                 (localLightColorIntensity[i].w * attenuation * attenuation * lampPhase);
+    if (lightOriginStep.w > 0.0) {
+        uvec2 mask = lightCandidates(p);
+        while (mask.x != 0u || mask.y != 0u) {
+            int i = nextLight(mask);
+            local += fogLight(i, p, toCamera);
+        }
+    } else {
+        for (int i = 0; i < min(localLightMeta.x, 64); ++i)
+            local += fogLight(i, p, toCamera);
     }
     // Windows lit from inside at night: the same halo, softer, and in the
     // fog alone. lightDir.w is the night the window glass glows by.

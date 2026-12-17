@@ -10,6 +10,11 @@
 #include "rendering/vk_utils.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "core/logger.hpp"
+#include "core/thread_pool.hpp"
+
+#include <chrono>
+#include <deque>
+#include <future>
 
 #include <algorithm>
 #include <cstddef>
@@ -17,6 +22,49 @@
 namespace wowee {
 namespace rendering {
 namespace world_map {
+
+// Only paths go to the workers. The render thread owns the indices, the
+// texture slots and all Vulkan calls. Limit both queued I/O and uploads.
+struct CompositeRenderer::ZoneStream {
+    struct Tile {
+        std::string path;
+        int overlay; // -1 for the base map, -2 for a cancelled read
+        size_t index;
+        std::future<pipeline::BLPImage> image;
+    };
+    static constexpr size_t maxInFlight = 4;
+    int zone = -1;
+    size_t baseRemaining = 0;
+    std::deque<Tile> waiting;
+    std::deque<Tile> inFlight;
+    std::chrono::steady_clock::time_point started;
+
+    void cancel() {
+        waiting.clear();
+        zone = -1;
+        baseRemaining = 0;
+        // A cancelled read can outlive a map change, never the AssetManager.
+        for (auto& tile : inFlight) tile.overlay = -2;
+    }
+
+    void schedule(pipeline::AssetManager* assets) {
+        while (!waiting.empty() && inFlight.size() < maxInFlight) {
+            auto& tile = waiting.front();
+            tile.image = core::ThreadPool::ioWorkers().submit(
+                [assets, path = tile.path] { return assets->loadTexture(path); });
+            inFlight.push_back(std::move(tile));
+            waiting.pop_front();
+        }
+    }
+};
+
+namespace {
+struct TileUploadBatch {
+    VkContext& ctx;
+    explicit TileUploadBatch(VkContext& context) : ctx(context) { ctx.beginUploadBatch(); }
+    ~TileUploadBatch() { ctx.endUploadBatchSync(); }
+};
+}
 
 CompositeRenderer::CompositeRenderer() = default;
 
@@ -233,6 +281,10 @@ bool CompositeRenderer::initialize(VkContext* ctx, pipeline::AssetManager* am) {
 }
 
 void CompositeRenderer::shutdown() {
+    if (stream_) {
+        for (auto& tile : stream_->inFlight) tile.image.wait();
+        stream_.reset();
+    }
     if (!vkCtx) return;
     VkDevice device = vkCtx->getDevice();
     VmaAllocator alloc = vkCtx->getAllocator();
@@ -256,6 +308,8 @@ void CompositeRenderer::shutdown() {
     if (fogTexture_) { fogTexture_->destroy(device, alloc); fogTexture_.reset(); }
     if (compositeTarget) { compositeTarget->destroy(device, alloc); compositeTarget.reset(); }
 
+    pendingCompositeIdx_ = compositedIdx_ = -1;
+    everComposited_ = false;
     initialized = false;
     vkCtx = nullptr;
 }
@@ -275,78 +329,120 @@ void CompositeRenderer::loadZoneTextures(int zoneIdx, std::vector<Zone>& zones,
     LOG_INFO("loadZoneTextures: zone[", zoneIdx, "] areaName='", zone.areaName,
              "' areaID=", zone.areaID, " mapName='", mapName, "'");
 
-    VkDevice device = vkCtx->getDevice();
+    // Overview navigation needs hasAnyTile immediately for its fallback.
     int loaded = 0;
-
-    for (int i = 0; i < 12; i++) {
-        std::string path = "Interface\\WorldMap\\" + folder + "\\" +
-                           folder + std::to_string(i + 1) + ".blp";
-        auto blpImage = assetManager->loadTexture(path);
-        if (!blpImage.isValid()) {
-            slots.tileTextures[i] = nullptr;
-            continue;
+    {
+        TileUploadBatch batch(*vkCtx);
+        for (int i = 0; i < 12; i++) {
+            const std::string path = "Interface\\WorldMap\\" + folder + "\\" +
+                                     folder + std::to_string(i + 1) + ".blp";
+            if (!slots.tileTextures[i]) slots.tileTextures[i] = uploadTile(assetManager->loadTexture(path));
+            if (slots.tileTextures[i]) ++loaded;
         }
-
-        auto tex = std::make_unique<VkTexture>();
-        tex->upload(*vkCtx, blpImage.data.data(), blpImage.width, blpImage.height,
-                    VK_FORMAT_R8G8B8A8_UNORM, false);
-        tex->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
-                           VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f);
-
-        slots.tileTextures[i] = tex.get();
-        zoneTextures.push_back(std::move(tex));
-        loaded++;
     }
 
     LOG_INFO("CompositeRenderer: loaded ", loaded, "/12 tiles for '", folder, "'");
 }
 
-void CompositeRenderer::loadOverlayTextures(int zoneIdx, std::vector<Zone>& zones) {
+VkTexture* CompositeRenderer::uploadTile(const pipeline::BLPImage& image) {
+    if (!image.isValid()) return nullptr;
+    auto tex = std::make_unique<VkTexture>();
+    const bool uploaded = image.isBlockCompressed()
+        ? tex->uploadBLP(*vkCtx, image)
+        : tex->upload(*vkCtx, image.data.data(), image.width, image.height, VK_FORMAT_R8G8B8A8_UNORM, false);
+    if (!uploaded) return nullptr;
+    // Retain even a failed sampler's image until its recorded copy has completed.
+    zoneTextures.push_back(std::move(tex));
+    auto* tile = zoneTextures.back().get();
+    if (!tile->createSampler(vkCtx->getDevice(), VK_FILTER_LINEAR, VK_FILTER_LINEAR,
+                             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f)) return nullptr;
+    return tile;
+}
+
+void CompositeRenderer::streamZoneTextures(int zoneIdx, const std::vector<Zone>& zones) {
     if (zoneIdx < 0 || zoneIdx >= static_cast<int>(zones.size())) return;
+    if (!stream_) stream_ = std::make_unique<ZoneStream>();
+    auto& stream = *stream_;
+    if (stream.zone == zoneIdx) return;
+    stream.cancel();
     ensureTextureSlots(zones.size(), zones);
-
     const auto& zone = zones[zoneIdx];
-    auto& slots = zoneTextureSlots_[zoneIdx];
-    if (zone.overlays.empty()) return;
-
-    const std::string& folder = zone.areaName;
-    if (folder.empty()) return;
-
-    VkDevice device = vkCtx->getDevice();
-    int totalLoaded = 0;
-
-    for (size_t oi = 0; oi < zone.overlays.size(); oi++) {
-        const auto& ov = zone.overlays[oi];
-        auto& ovSlots = slots.overlays[oi];
-        if (ovSlots.tilesLoaded) continue;
-        ovSlots.tilesLoaded = true;
-
-        int tileCount = ov.tileCols * ov.tileRows;
-        for (int t = 0; t < tileCount; t++) {
-            std::string tileName = ov.textureName + std::to_string(t + 1);
-            std::string path = "Interface\\WorldMap\\" + folder + "\\" + tileName + ".blp";
-            auto blpImage = assetManager->loadTexture(path);
-            if (!blpImage.isValid()) {
-                ovSlots.tiles[t] = nullptr;
-                continue;
-            }
-
-            auto tex = std::make_unique<VkTexture>();
-            tex->upload(*vkCtx, blpImage.data.data(), blpImage.width, blpImage.height,
-                        VK_FORMAT_R8G8B8A8_UNORM, false);
-            tex->createSampler(device, VK_FILTER_LINEAR, VK_FILTER_LINEAR,
-                               VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, 1.0f);
-
-            ovSlots.tiles[t] = tex.get();
-            zoneTextures.push_back(std::move(tex));
-            totalLoaded++;
+    const auto& slots = zoneTextureSlots_[zoneIdx];
+    if (zone.areaName.empty()) return;
+    const std::string root = "Interface\\WorldMap\\" + zone.areaName + "\\";
+    if (!slots.tilesLoaded) {
+        for (size_t i = 0; i < 12; ++i) {
+            if (slots.tileTextures[i]) continue;
+            stream.waiting.push_back({root + zone.areaName + std::to_string(i + 1) + ".blp", -1, i, {}});
+            ++stream.baseRemaining;
         }
     }
+    for (size_t oi = 0; oi < zone.overlays.size(); ++oi) {
+        const auto& ov = slots.overlays[oi];
+        if (ov.tilesLoaded) continue;
+        for (size_t t = 0; t < ov.tiles.size(); ++t) {
+            if (ov.tiles[t]) continue;
+            stream.waiting.push_back({root + zone.overlays[oi].textureName + std::to_string(t + 1) + ".blp",
+                                      static_cast<int>(oi), t, {}});
+        }
+    }
+    if (stream.waiting.empty()) return;
+    stream.zone = zoneIdx;
+    stream.started = std::chrono::steady_clock::now();
+    stream.schedule(assetManager);
+}
 
-    LOG_INFO("CompositeRenderer: loaded ", totalLoaded, " overlay tiles for '", folder, "'");
+void CompositeRenderer::advanceZoneStream() {
+    if (!stream_ || stream_->inFlight.empty()) return;
+    auto& stream = *stream_;
+    const auto ready = [&] {
+        return !stream.inFlight.empty() &&
+               stream.inFlight.front().image.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    };
+    if (!ready()) return;
+
+    // Retire at most maxInFlight tiles before scheduling the next group.
+    {
+        TileUploadBatch batch(*vkCtx);
+        while (ready()) {
+            auto tile = std::move(stream.inFlight.front());
+            stream.inFlight.pop_front();
+            if (tile.overlay == -2) continue;
+            auto& slots = zoneTextureSlots_[stream.zone];
+            VkTexture* texture = nullptr;
+            try {
+                texture = uploadTile(tile.image.get());
+            } catch (const std::exception& e) {
+                LOG_WARNING("World map: failed to load ", tile.path, ": ", e.what());
+            }
+            if (tile.overlay < 0) {
+                slots.tileTextures[tile.index] = texture;
+                if (--stream.baseRemaining == 0) {
+                    slots.tilesLoaded = true;
+                    invalidateComposite();
+                    requestComposite(stream.zone);
+                }
+            } else {
+                slots.overlays[tile.overlay].tiles[tile.index] = texture;
+            }
+        }
+    }
+    stream.schedule(assetManager);
+    if (stream.zone >= 0 && stream.inFlight.empty()) {
+        for (auto& ov : zoneTextureSlots_[stream.zone].overlays) ov.tilesLoaded = true;
+        invalidateComposite();
+        requestComposite(stream.zone);
+        LOG_INFO("World map: zone ", stream.zone, " art ready in ",
+                 std::chrono::duration<double, std::milli>(
+                     std::chrono::steady_clock::now() - stream.started).count(), "ms elapsed");
+        stream.zone = -1;
+    }
 }
 
 void CompositeRenderer::detachZoneTextures() {
+    if (stream_) stream_->cancel();
+    pendingCompositeIdx_ = -1;
+    invalidateComposite();
     if (!zoneTextures.empty() && vkCtx) {
         // Defer destruction until all in-flight frames have completed.
         // This avoids calling vkDeviceWaitIdle mid-frame, which can trigger
@@ -363,15 +459,6 @@ void CompositeRenderer::detachZoneTextures() {
     }
     zoneTextures.clear();
 
-    // Clear CPU-side tracking immediately so new zones get fresh loads
-    for (auto& slots : zoneTextureSlots_) {
-        for (auto& tex : slots.tileTextures) tex = nullptr;
-        slots.tilesLoaded = false;
-        for (auto& ov : slots.overlays) {
-            for (auto& t : ov.tiles) t = nullptr;
-            ov.tilesLoaded = false;
-        }
-    }
     zoneTextureSlots_.clear();
 }
 
@@ -381,6 +468,7 @@ void CompositeRenderer::flushStaleTextures() {
 }
 
 void CompositeRenderer::requestComposite(int zoneIdx) {
+    if (stream_ && stream_->zone >= 0 && stream_->zone != zoneIdx) stream_->cancel();
     pendingCompositeIdx_ = zoneIdx;
 }
 
@@ -398,7 +486,9 @@ void CompositeRenderer::compositePass(VkCommandBuffer cmd,
                                        const std::vector<Zone>& zones,
                                        const std::unordered_set<int>& exploredOverlays,
                                        bool hasServerMask) {
-    if (!initialized || pendingCompositeIdx_ < 0 || !compositeTarget) return;
+    if (!initialized || !compositeTarget) return;
+    advanceZoneStream();
+    if (pendingCompositeIdx_ < 0) return;
     if (pendingCompositeIdx_ >= static_cast<int>(zones.size())) {
         pendingCompositeIdx_ = -1;
         return;

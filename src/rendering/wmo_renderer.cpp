@@ -1813,7 +1813,7 @@ void WMORenderer::prepareRender() {
 }
 
 void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
-                         const glm::vec3* viewerPos) {
+                         const glm::vec3* viewerPos, VkCommandBuffer late) {
     if (!opaquePipeline_ || instances.empty()) {
         lastDrawCalls = 0;
         return;
@@ -2059,14 +2059,22 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
     // ── Phase 2: Vulkan draw ────────────────────────────────
     // Select pipeline based on wireframe mode
     VkPipeline activePipeline = (wireframeMode && wireframePipeline_) ? wireframePipeline_ : opaquePipeline_;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, activePipeline);
-
-    // Bind per-frame descriptor set (set 0)
-    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
-                             0, 1, &perFrameSet, 0, nullptr);
-
-    // Track which pipeline is currently bound: 0=opaque, 1=transparent, 2=glass
-    int currentPipelineKind = 0;
+    // One visibility walk. The two secondaries do not inherit pipeline,
+    // buffers, push constants or descriptor state from one another.
+    struct Stream {
+        VkCommandBuffer buffer;
+        int pipelineKind = -1;
+        glm::vec4 cloth{0.0f};
+        bool instanceBound = false;
+        bool groupBound = false;
+    };
+    Stream mainStream{cmd}, lateStream{late};
+    const auto bindFrame = [&](VkCommandBuffer buffer) {
+        vkCmdBindDescriptorSets(buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                                0, 1, &perFrameSet, 0, nullptr);
+    };
+    bindFrame(cmd);
+    if (late) bindFrame(late);
 
     for (const auto& dl : drawLists_) {
         if (dl.instanceIndex >= instances.size() || dl.model == nullptr) continue;
@@ -2074,15 +2082,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
         const ModelData& model = *dl.model;
 
 
-        // Push model matrix. The cloth half is written per batch below; this
-        // sets the instance's matrix and clears the cloth for everything that
-        // is not one.
-        WMOPushConstants push{};
-        push.model = instance.modelMatrix;
-        push.cloth = glm::vec4(0.0f);
-        vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
-                            0, sizeof(WMOPushConstants), &push);
-        glm::vec4 pushedCloth(0.0f);
+        mainStream.instanceBound = lateStream.instanceBound = false;
 
         // LOD shell groups render only beyond this distance squared (190 units)
         static constexpr float LOD_SHELL_DIST_SQ = 196.0f * 196.0f;
@@ -2105,10 +2105,7 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
             // Skip groups with invalid GPU resources
             if (group.vertexBuffer == VK_NULL_HANDLE || group.indexBuffer == VK_NULL_HANDLE) continue;
 
-            // Bind vertex + index buffers
-            VkDeviceSize offset = 0;
-            vkCmdBindVertexBuffers(cmd, 0, 1, &group.vertexBuffer, &offset);
-            vkCmdBindIndexBuffer(cmd, group.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
+            mainStream.groupBound = lateStream.groupBound = false;
 
             // Render each merged batch
             for (const auto& mb : group.mergedBatches) {
@@ -2122,38 +2119,56 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                     neededPipeline = 1; // transparent (alpha blend, no depth write)
                 }
 
+                // Classify by the actual pipeline. Alpha-tested cutouts write
+                // depth only where they survive. Glass blends even though it
+                // also writes depth, so it needs the finished sky behind it.
+                Stream& stream = (late && neededPipeline != 0) ? lateStream : mainStream;
                 // Switch pipeline if needed (descriptor sets and push constants
                 // are preserved across compatible pipeline layout switches)
-                if (neededPipeline != currentPipelineKind) {
+                if (neededPipeline != stream.pipelineKind) {
                     VkPipeline targetPipeline = activePipeline;
                     if (neededPipeline == 1) targetPipeline = transparentPipeline_;
                     else if (neededPipeline == 2) targetPipeline = glassPipeline_;
                     if (targetPipeline == VK_NULL_HANDLE) continue;
 
-                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
-                    currentPipelineKind = neededPipeline;
+                    vkCmdBindPipeline(stream.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
+                    stream.pipelineKind = neededPipeline;
                 }
 
                 // Bind material descriptor set (set 1)
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
+                vkCmdBindDescriptorSets(stream.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_,
                                          1, 1, &mb.materialSet, 0, nullptr);
+
+                if (!stream.groupBound) {
+                    const VkDeviceSize offset = 0;
+                    vkCmdBindVertexBuffers(stream.buffer, 0, 1, &group.vertexBuffer, &offset);
+                    vkCmdBindIndexBuffer(stream.buffer, group.indexBuffer, 0, VK_INDEX_TYPE_UINT16);
+                    stream.groupBound = true;
+                }
 
                 // Where this batch's cloth hangs, when it is cloth. Written
                 // only when it changes: most batches are walls and share the
                 // zero that says "not cloth".
                 const glm::vec4 wantCloth(mb.clothTop, mb.clothDrop,
                                           mb.clothCentreX, mb.clothCentreY);
-                if (wantCloth != pushedCloth) {
-                    pushedCloth = wantCloth;
-                    vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+                if (!stream.instanceBound) {
+                    WMOPushConstants push{};
+                    push.model = instance.modelMatrix;
+                    push.cloth = stream.cloth = wantCloth;
+                    vkCmdPushConstants(stream.buffer, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+                                       0, sizeof(push), &push);
+                    stream.instanceBound = true;
+                } else if (wantCloth != stream.cloth) {
+                    stream.cloth = wantCloth;
+                    vkCmdPushConstants(stream.buffer, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
                                        offsetof(WMOPushConstants, cloth),
-                                       sizeof(glm::vec4), &pushedCloth);
+                                       sizeof(glm::vec4), &stream.cloth);
                 }
 
                 // Issue draw calls for each range in this merged batch
                 for (const auto& dr : mb.draws) {
                     if (dr.indexCount == 0) continue;
-                    vkCmdDrawIndexed(cmd, dr.indexCount, 1, dr.firstIndex, 0, 0);
+                    vkCmdDrawIndexed(stream.buffer, dr.indexCount, 1, dr.firstIndex, 0, 0);
                     lastDrawCalls++;
                 }
             }
@@ -2178,7 +2193,7 @@ bool WMORenderer::initializeShadow(VkRenderPass shadowRenderPass) {
     // Create shadow pipeline layout: set 1 = shadowParams_.layout, push constants = 128 bytes
     VkPushConstantRange pc{};
     // The fragment stage reads the alpha-test flags out of the same block.
-    pc.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    pc.stageFlags = ShadowPush::stages;
     pc.offset = 0;
     pc.size = sizeof(ShadowPush);  // one combined matrix, plus the sway slot
     shadowPipelineLayout_ = createPipelineLayout(device, {shadowParams_.layout}, {pc});
@@ -2198,9 +2213,6 @@ bool WMORenderer::initializeShadow(VkRenderPass shadowRenderPass) {
         return false;
     }
 
-    // The shadow shader is shared with the skinned renderers, so it declares
-    // bone inputs this geometry has none of; kWmoShadowVertexAttributes says
-    // where they point and why.
     const VkVertexInputBindingDescription vertBind = perVertexBinding(sizeof(WMOVertex));
     const std::vector<VkVertexInputAttributeDescription> vertAttrs =
         toVkAttributes(kWmoShadowVertexAttributes);
@@ -2250,7 +2262,7 @@ void WMORenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& lightSpaceM
 
         // A building does not sway, so the sway slot stays zero.
         ShadowPush push{.lightSpaceModel = lightSpaceMatrix * instance.modelMatrix};
-        vkCmdPushConstants(cmd, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
+        vkCmdPushConstants(cmd, shadowPipelineLayout_, ShadowPush::stages,
                            0, sizeof(ShadowPush), &push);
 
         for (size_t gi = 0; gi < model.groups.size(); ++gi) {
@@ -2830,6 +2842,8 @@ bool WMORenderer::walkPortals(const ModelData& model, const glm::mat4& modelMatr
 bool WMORenderer::updateEnclosure(const Camera& camera) {
     const uint32_t before = enclosingInstanceId_;
     enclosingInstanceId_ = 0;
+    enclosingModel_ = nullptr;
+    visibleRoomBoxes_.clear();
     if (!portalWalk_) return false;
     const glm::vec3 camPos = camera.getPosition();
     Frustum frustum;
@@ -2856,7 +2870,15 @@ bool WMORenderer::updateEnclosure(const Camera& camera) {
         enclosingBoundsMin_ = instance.worldBoundsMin;
         enclosingBoundsMax_ = instance.worldBoundsMax;
         enclosingModel_ = &model;
-        enclosingVisibleGroups_ = visible;
+        // Freeze just the boxes reached by the current portal walk. No
+        // per-instance allocations or full city walk on entering a room.
+        visibleRoomBoxes_.reserve(visible.size());
+        for (const auto index : visible) {
+            if (index >= model.groups.size() || index >= 0x7FFF) continue;
+            const auto& groupData = model.groups[index];
+            visibleRoomBoxes_.emplace_back(groupData.boundingBoxMin, groupData.boundingBoxMax);
+        }
+        enclosingVisibleGroups_ = std::move(visible);
         break;
     }
     if (before != enclosingInstanceId_) {
@@ -2867,10 +2889,21 @@ bool WMORenderer::updateEnclosure(const Camera& camera) {
     return enclosingInstanceId_ != 0;
 }
 
+bool WMORenderer::enclosureShowsModel(const glm::vec3& worldPos, unsigned& floorTests) const {
+    if (!enclosingModel_ || !insideEnclosureBounds(worldPos)) return false;
+    const auto result = classifyRoom(visibleRoomBoxes_, enclosingInvMatrix_, worldPos);
+    if (result == RoomVisibility::Visible) return true;
+    // The legacy list uses signed 16-bit indices. Group 32767 can still
+    // be returned as a floor even though the box loop stops before it.
+    if (result == RoomVisibility::Hidden && enclosingModel_->groups.size() <= 0x7FFF) return false;
+    ++floorTests;
+    return enclosureShowsGroup(static_cast<int16_t>(groupAtInEnclosure(worldPos)));
+}
+
 int WMORenderer::groupAtInEnclosure(const glm::vec3& worldPos) const {
     if (enclosingInstanceId_ == 0 || !enclosingModel_) return -1;
     // A little above the model's origin: it stands on the floor, not in it.
-    const glm::vec3 local = glm::vec3(enclosingInvMatrix_ * glm::vec4(worldPos + glm::vec3(0.0f, 0.0f, 0.3f), 1.0f));
+    const glm::vec3 local = glm::vec3(enclosingInvMatrix_ * glm::vec4(worldPos + glm::vec3(0.0f, 0.0f, enclosureLift), 1.0f));
     return findCameraGroup(*enclosingModel_, local);
 }
 
@@ -2880,7 +2913,7 @@ void WMORenderer::groupsAtInEnclosure(const glm::vec3& worldPos, std::vector<int
     const int floorGroup = groupAtInEnclosure(worldPos);
     if (floorGroup >= 0) out.push_back(static_cast<int16_t>(floorGroup));
     const glm::vec3 local = glm::vec3(enclosingInvMatrix_ * glm::vec4(worldPos, 1.0f));
-    constexpr float kSlack = 0.5f;
+    constexpr float kSlack = enclosureSlack;
     const auto& groups = enclosingModel_->groups;
     for (size_t gi = 0; gi < groups.size() && gi < 0x7FFF; ++gi) {
         if (static_cast<int>(gi) == floorGroup) continue;
@@ -2897,7 +2930,7 @@ void WMORenderer::groupsAtInEnclosure(const glm::vec3& worldPos, std::vector<int
 int WMORenderer::findCameraGroup(const ModelData& model, const glm::vec3& localPos) const {
     // A little slack round the boxes: a camera on a floor sits at the box's
     // bottom face.
-    constexpr float kSlack = 0.5f;
+    constexpr float kSlack = enclosureSlack;
     thread_local std::vector<uint32_t> tris;
     int best = -1;
     float bestGap = std::numeric_limits<float>::max();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rendering/collision_geometry.hpp"
+#include "rendering/stereo_particle_bounds.hpp"
 #include "rendering/m2_view_distance.hpp"
 #include "rendering/spatial_grid.hpp"
 #include "rendering/shadow_params.hpp"
@@ -279,12 +280,8 @@ struct M2ModelGPU {
     std::vector<uint8_t> pingPongBones;
     bool isTransportDoodad = false; // Animated ship sail/paddle child
     bool isBoat = false;            // Small boat; bobs if it turns out to be afloat
-    bool hasTextureAnimation = false; // True if any batch has UV animation
-    // True if some batch's lookup reaches a transform with translation keys,
-    // the one thing a draw samples from it. hasTextureAnimation is set by any
-    // lookup index at all, and nearly every model carries index 0 pointing at
-    // an empty slot.
-    bool scrollsTexture = false;
+    bool scrollsTexture = false; // Either UV channel has translation keys.
+    uint32_t extraInstanceRecords = 0; // Upper bound across LODs for a non-faded instance.
     bool hasTransparentBatches = false; // True if any batch uses alpha-blend or additive (blendMode >= 2)
     uint8_t availableLODs = 0;  // Bitmask: bit N set if any batch has submeshLevel==N
 
@@ -432,12 +429,6 @@ struct M2Instance {
     float portalSpinAngle = 0.0f;  // Accumulated spin angle for portal rotation
     const M2ModelGPU* cachedModel = nullptr;  // Avoid per-frame hash lookups
 
-    // Result of the most recent GPU cull dispatch that actually covered this
-    // instance, matched back by instance ID (never by array index - see
-    // cullSubmittedIds_).  Defaults to visible so an instance created after the
-    // in-flight dispatch draws immediately instead of waiting ~2 frames for its
-    // first cull result.
-    uint8_t lastCullVisible = 1;
     // Consecutive frames this instance has been culled (capped at 3), used for
     // the HiZ `previouslyVisible` hysteresis.  Defaults to 2 ("not recently
     // visible") so a freshly spawned instance skips the HiZ test rather than
@@ -586,7 +577,11 @@ public:
     void shutdown();
 
     [[nodiscard]] bool hasModel(uint32_t modelId) const;
-    bool loadModel(const pipeline::M2Model& model, uint32_t modelId);
+    struct LoadTimes {
+        double setup = 0, collision = 0, geometry = 0, buffers = 0, textures = 0;
+        double materials = 0, submit = 0, descriptors = 0;
+    };
+    bool loadModel(const pipeline::M2Model& model, uint32_t modelId, LoadTimes* times = nullptr);
     /** Force-remove a model and all its GPU resources. Caller must ensure no instances reference it. */
     void unloadModel(uint32_t modelId);
     /** Mark a loaded model as a spell effect (full-brightness particles, no collision). */
@@ -616,7 +611,10 @@ public:
     void prepareRender(uint32_t frameIndex, const Camera& camera);
     /** Dispatch GPU frustum culling compute shader on primary cmd before render pass. */
     void dispatchCullCompute(VkCommandBuffer cmd, uint32_t frameIndex, const Camera& camera);
-    void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera);
+    void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
+                VkCommandBuffer blendCmd = VK_NULL_HANDLE,
+                VkCommandBuffer cutoutCmd = VK_NULL_HANDLE, VkCommandBuffer foliageCmd = VK_NULL_HANDLE,
+                bool specializeLeaves = false);
 
     /** Gather the nearest authored glow cards as inexpensive scene point lights. */
     uint32_t gatherLocalLights(const glm::vec3& cameraPos,
@@ -706,7 +704,11 @@ public:
     /**
      * Render M2 particle emitters (point sprites)
      */
-    void renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrameSet);
+    void renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
+                           const StereoParticleBounds* bounds = nullptr, ParticleRecordStats* stats = nullptr);
+    // The model worker also binds the fallback depth set for glow sprites.
+    // Only record concurrently after the main thread has allocated the pool.
+    bool particleDepthReady() const { return particleDepthPool_ != VK_NULL_HANDLE; }
 
     /** Soft particles (TASK_10, the headset's): the particles fade where they
      *  meet the scene, by the depth under them - a copy of the eye's depth
@@ -905,6 +907,8 @@ public:
     [[nodiscard]] uint32_t getModelCount() const { return static_cast<uint32_t>(models.size()); }
     [[nodiscard]] uint32_t getInstanceCount() const { return static_cast<uint32_t>(instances.size()); }
     [[nodiscard]] uint32_t getTotalTriangleCount() const;
+    [[nodiscard]] uint32_t leafDraws() const { return lastLeafDraws_; }
+    [[nodiscard]] uint32_t specializedDraws() const { return lastSpecializedDraws_; }
     [[nodiscard]] uint32_t getDrawCallCount() const { return lastDrawCallCount; }
 
     /**
@@ -951,7 +955,13 @@ public:
     /// The camera shut in a building (WMORenderer::updateEnclosure): a model
     /// is drawn only if it stands in one of the building's groups the portals
     /// show, or is a game object; null draws everything.
-    void setEnclosure(const WMORenderer* wmo);
+    void setEnclosure(const WMORenderer* wmo) { enclosure_ = wmo; }
+    struct RoomStats {
+        unsigned tested = 0, shown = 0, floors = 0;
+        double cullMs = 0;
+    };
+    const RoomStats& roomStats() const { return roomStats_; }
+    void verifyEnclosure();
     /// The height of the image the next pass draws into - the window's, or
     /// an eye's - which sizes the particles.
     void setViewHeight(float height) { viewHeight_ = height; }
@@ -1035,12 +1045,10 @@ private:
     bool initialized_ = false;
     bool insideInterior = false;
     const WMORenderer* enclosure_ = nullptr;
-    uint32_t enclosureBuilding_ = 0;
-    size_t enclosureInstanceCount_ = 0;
-    size_t enclosureLogged_ = 0;
-    // The building groups each model may be seen in (floor and boxes),
-    // found once per building.
-    std::unordered_map<uint32_t, std::vector<int16_t>> enclosureGroupOf_;
+    RoomStats roomStats_{};
+    uint32_t verifyBuilding_ = 0;
+    size_t verifyCursor_ = 0;
+    unsigned verifyCount_ = 0, verifyMismatch_ = 0;
     float viewHeight_ = 1080.0f;
     pipeline::AssetManager* assetManager = nullptr;
 
@@ -1053,6 +1061,7 @@ private:
     /// Blend disabled with alpha-to-coverage on, which is what turns the
     /// shader's sharpened alpha into per-sample coverage.
     VkPipeline cutoutPipeline_ = VK_NULL_HANDLE;
+    VkPipeline leafPipeline_ = VK_NULL_HANDLE;
     /// The ablation's clutter phase; see setSkipGroundDetail.
     bool skipGroundDetail_ = false;
     /// The ablation's far-doodad phase; see setDoodadDistanceCap.
@@ -1159,13 +1168,15 @@ private:
         glm::vec4 roomDirect{0.0f};   // 16 bytes @ offset 128
         glm::vec4 roomToLight{0.0f};  // 16 bytes @ offset 144
     };
-    // How many instances one frame may hand the GPU, not how many exist. Ground
-    // clutter is what fills it: it is drawn by the thousand and every tuft
-    // takes a slot of its own, so at 16384 a dwarf standing in Dun Morogh
-    // grass was already losing whole models for a frame at a time - which reads
-    // as clutter blinking rather than as anything being over budget. Two
-    // buffers of 112 bytes a slot, so this costs 7 MB rather than 3.5.
-    static constexpr uint32_t MAX_INSTANCE_DATA = 32768;
+    // 5 MiB per slot initially. Only grow a retired slot, before its first
+    // descriptor bind. Keep an upper bound of 20 MiB per slot.
+    static constexpr uint32_t INITIAL_INSTANCE_DATA = 32768;
+    static constexpr uint32_t MAX_INSTANCE_DATA = INITIAL_INSTANCE_DATA * 4;
+    bool allocateInstanceBuffer(uint32_t slot, uint32_t capacity);
+    uint32_t instanceCapacity_[2] = {};
+    bool instanceCanGrow_[2] = {};
+    uint32_t peakInstanceRecords_ = 0;
+    std::chrono::steady_clock::time_point lastInstanceWarning_{};
     VkDescriptorSetLayout instanceSetLayout_ = VK_NULL_HANDLE;
     VkDescriptorPool instanceDescPool_ = VK_NULL_HANDLE;
     ::VkBuffer instanceBuffer_[2] = {};
@@ -1254,21 +1265,18 @@ private:
     std::vector<uint32_t> cullSubmittedIds_[2];
     std::vector<uint32_t> cullReadableIds_[2];
 
-    // Dynamic ribbon vertex buffer (CPU-written triangle strip)
-    static constexpr size_t MAX_RIBBON_VERTS = 2048;  // 9 floats each
-    ::VkBuffer ribbonVB_ = VK_NULL_HANDLE;
-    VmaAllocation ribbonVBAlloc_ = VK_NULL_HANDLE;
-    void* ribbonVBMapped_ = nullptr;
-
-    // Dynamic particle buffers
-    ::VkBuffer smokeVB_ = VK_NULL_HANDLE;
-    VmaAllocation smokeVBAlloc_ = VK_NULL_HANDLE;
-    void* smokeVBMapped_ = nullptr;
     // One per frame in flight (MAX_FRAMES_IN_FLIGHT): these are rewritten while
     // recording, and with a single buffer the next frame overwrote what the
     // GPU was still drawing. A headset's second eye, drawn last, showed it as
     // flames flickering in that eye alone.
     static constexpr uint32_t kFlameBufferFrames = 2;
+    static constexpr size_t MAX_RIBBON_VERTS = 2048;  // 9 floats each
+    ::VkBuffer ribbonVB_[kFlameBufferFrames] = {};
+    VmaAllocation ribbonVBAlloc_[kFlameBufferFrames] = {};
+    void* ribbonVBMapped_[kFlameBufferFrames] = {};
+    ::VkBuffer smokeVB_[kFlameBufferFrames] = {};
+    VmaAllocation smokeVBAlloc_[kFlameBufferFrames] = {};
+    void* smokeVBMapped_[kFlameBufferFrames] = {};
     ::VkBuffer m2ParticleVB_[kFlameBufferFrames] = {};
     VmaAllocation m2ParticleVBAlloc_[kFlameBufferFrames] = {};
     void* m2ParticleVBMapped_[kFlameBufferFrames] = {};
@@ -1312,7 +1320,7 @@ private:
     uint32_t instanceAlreadyAt(const DedupKey& key);
 
     uint32_t nextInstanceId = 1;
-    uint32_t lastDrawCallCount = 0;
+    uint32_t lastDrawCallCount = 0, lastLeafDraws_ = 0, lastSpecializedDraws_ = 0;
     size_t modelCacheLimit_ = 6000;
     uint32_t modelLimitRejectWarnings_ = 0;
 
@@ -1363,6 +1371,8 @@ private:
     void rebuildSpatialIndex();
     // The per-kind index lists only (smoke, portals, animated, ...), after
     // instances were swap-removed; leaves the grid and the id map alone.
+    void clearAuxIndices();
+    void appendAuxIndices(size_t index);
     void rebuildAuxIndices();
     void gatherCandidates(const glm::vec3& queryMin, const glm::vec3& queryMax, std::vector<size_t>& outIndices) const;
 
@@ -1388,6 +1398,7 @@ private:
         uint32_t modelId;
         float distSq;
         float effectiveMaxDistSq;
+        std::array<uint32_t, 2> lightMask;
     };
     std::vector<VisibleEntry> sortedVisible_;  // Reused each frame
     std::vector<VisibleEntry> transparentVisible_; // Only models needing pass 2
@@ -1488,7 +1499,10 @@ private:
     // Fast-path instance index lists (rebuilt in rebuildSpatialIndex / on create)
     std::vector<size_t> animatedInstanceIndices_;   // hasAnimation && !disableAnimation
     std::vector<size_t> particleOnlyInstanceIndices_; // !hasAnimation && hasParticleEmitters
-    std::vector<size_t> particleInstanceIndices_;    // ALL instances with particle emitters
+    std::vector<size_t> particleInstanceIndices_;
+    // A model can have a trail or attract insects without emitting any particles.
+    std::vector<size_t> ribbonInstanceIndices_;
+    std::vector<size_t> waterVegetationIndices_;
     // Instances whose animation clock anything reads: bones, particles,
     // ribbons, texture scrolling, a spell effect's fade, a boat. Advancing
     // the clock of every instance took two milliseconds a frame in a forest

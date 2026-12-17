@@ -4,6 +4,8 @@
 #include "xr/xr_system.hpp"
 
 #include "core/logger.hpp"
+#include "xr/frame_waits.hpp"
+#include "xr/frame_trace.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_utils.hpp"
 
@@ -324,6 +326,12 @@ struct XrSystem::FrameData {
     XrTime lastDisplayTime = 0;
     uint32_t frames = 0;
     uint32_t notRendered = 0;
+    uint32_t stereoSubmitted = 0;
+    double releaseMs = 0.0;
+    double endCallMs = 0.0;
+    double maxReleaseMs = 0.0;
+    double maxEndCallMs = 0.0;
+    XrDuration displayPeriod = 0;
     uint32_t missed = 0;
     double cpuMs = 0.0;
     double waitMs = 0.0;
@@ -339,7 +347,22 @@ double millisecondsSince(std::chrono::steady_clock::time_point start) {
 }  // namespace
 
 void XrSystem::addTiming(Timing which, double milliseconds) {
-    if (frame_ && running_) frame_->timing[static_cast<size_t>(which)] += milliseconds;
+    if (!frame_ || !running_) return;
+    frame_->timing[static_cast<size_t>(which)] += milliseconds;
+    if (!trackFrameWaits) return;
+    switch (which) {
+    case Timing::SlotWait: frameWaits.slot += milliseconds; break;
+    case Timing::WindowAcquire:
+        frameWaits.acquire += milliseconds;
+        trace.acquireMs += milliseconds;
+        break;
+    case Timing::WindowPresent: frameWaits.present += milliseconds; break;
+    case Timing::XrImages:
+        frameWaits.images += milliseconds;
+        trace.imagesMs += milliseconds;
+        break;
+    default: break;
+    }
 }
 
 XrSystem::XrSystem() = default;
@@ -819,14 +842,21 @@ void XrSystem::beginFrame() {
     frameState.type = XR_TYPE_FRAME_STATE;
     const auto waitStart = std::chrono::steady_clock::now();
     XrResult result = xrWaitFrame(session_, nullptr, &frameState);
-    f.waitMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
+    const auto waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count();
+    f.waitMs += waitMs;
+    if (trackFrameWaits) {
+        frameWaits.wait += waitMs;
+        trace.waitMs = waitMs;
+    }
     if (XR_FAILED(result)) {
         LOG_WARNING("VR: xrWaitFrame failed: ", resultName(result));
         return;
     }
     const auto beginStart = std::chrono::steady_clock::now();
     result = xrBeginFrame(session_, nullptr);
-    addTiming(Timing::XrBegin, millisecondsSince(beginStart));
+    const double beginMs = millisecondsSince(beginStart);
+    addTiming(Timing::XrBegin, beginMs);
+    if (trackFrameWaits) trace.beginMs = beginMs;
     if (XR_FAILED(result)) {
         LOG_WARNING("VR: xrBeginFrame failed: ", resultName(result));
         return;
@@ -837,6 +867,13 @@ void XrSystem::beginFrame() {
     f.handsCopied = 0;
     f.cpuStart = std::chrono::steady_clock::now();
     f.displayTime = frameState.predictedDisplayTime;
+    f.displayPeriod = frameState.predictedDisplayPeriod;
+#ifdef _WIN32
+    if (trace.id) {
+        trace.periodMs = f.displayPeriod / 1e6;
+        trace.predicted = predictedDisplayMs(f.displayTime);
+    }
+#endif
     f.shouldRender = frameState.shouldRender == XR_TRUE;
 
     // A gap of more than one period between two predicted display times is a
@@ -1577,6 +1614,15 @@ void XrSystem::endFrame(bool submitted) {
     if (f.beamFilling && submitted && released) f.beamFilled = true;
     f.beamFilling = false;
     release(f.vignette);
+    if (debug_ || trackFrameWaits) {
+        const double releaseMs = millisecondsSince(endStart);
+        if (trackFrameWaits) {
+            frameWaits.release += releaseMs;
+            trace.releaseMs = releaseMs;
+        }
+        f.releaseMs += releaseMs;
+        f.maxReleaseMs = std::max(f.maxReleaseMs, releaseMs);
+    }
     if (f.vignetteFilling && submitted && released) f.vignetteFilled = true;
     f.vignetteFilling = false;
 
@@ -1725,7 +1771,28 @@ void XrSystem::endFrame(bool submitted) {
     endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     endInfo.layerCount = layerCount;
     endInfo.layers = layerCount > 0 ? layers : nullptr;
+    const auto submitStart = std::chrono::steady_clock::now();
+#ifdef _WIN32
+    if (trace.id) trace.end = traceNowMs();
+#endif
     const XrResult result = xrEndFrame(session_, &endInfo);
+#ifdef _WIN32
+    if (trace.id) {
+        trace.returned = traceNowMs();
+        trace.world = submitted && showWorld && XR_SUCCEEDED(result);
+    }
+#endif
+    if (debug_ || trackFrameWaits) {
+        const double endCallMs = millisecondsSince(submitStart);
+        if (trackFrameWaits) {
+            frameWaits.end += endCallMs;
+            ++frameWaits.submissions;
+            frameWaits.lastId = trace.id;
+        }
+        f.endCallMs += endCallMs;
+        f.maxEndCallMs = std::max(f.maxEndCallMs, endCallMs);
+        if (showWorld && XR_SUCCEEDED(result)) ++f.stereoSubmitted;
+    }
     if (XR_FAILED(result)) LOG_WARNING("VR: xrEndFrame failed: ", resultName(result));
     f.begun = false;
     f.worldShown = showWorld;
@@ -1749,10 +1816,17 @@ void XrSystem::endFrame(bool submitted) {
                         t(Timing::WindowAcquire), " / window present ", t(Timing::WindowPresent),
                         " / xr begin ", t(Timing::XrBegin), " / xr images ", t(Timing::XrImages),
                         " / xr end ", t(Timing::XrEnd), " ms");
+            LOG_WARNING("VR submission: stereo ", f.stereoSubmitted, "/", f.frames,
+                        " / release ", f.releaseMs * perFrame, " ms / xrEndFrame ",
+                        f.endCallMs * perFrame, " ms / period ", f.displayPeriod * 1.0e-6,
+                        " ms / max release ", f.maxReleaseMs, " ms / max xrEndFrame ", f.maxEndCallMs, " ms");
         }
         f.statsStart = now;
         f.frames = 0;
         f.notRendered = 0;
+        f.stereoSubmitted = 0;
+        f.releaseMs = f.endCallMs = 0.0;
+        f.maxReleaseMs = f.maxEndCallMs = 0.0;
         f.missed = 0;
         f.cpuMs = 0.0;
         f.waitMs = 0.0;

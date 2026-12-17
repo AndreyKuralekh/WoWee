@@ -1,5 +1,9 @@
 #pragma once
 
+#include "core/player_model_loads.hpp"
+#include "core/game_object_loads.hpp"
+#include "core/npc_equipment_queue.hpp"
+#include <map>
 #include "game/character.hpp"
 #include "game/game_services.hpp"
 #include "pipeline/blp_loader.hpp"
@@ -20,7 +24,7 @@
 namespace wowee {
 
 // Forward declarations
-namespace rendering { class Renderer; }
+namespace rendering { class Renderer; struct WMOPreparedGroups; }
 namespace pipeline { class AssetManager; struct M2Model; struct WMOModel; }
 namespace audio { enum class VoiceType; }
 namespace game { class GameHandler; }
@@ -28,6 +32,7 @@ namespace game { class GameHandler; }
 namespace core {
 
 class Application;
+struct NpcInstanceTextures;
 
 class EntitySpawner {
 public:
@@ -387,6 +392,7 @@ private:
         // 0=helm, 1=shoulder, 2=shirt, 3=chest, 4=belt, 5=legs, 6=feet, 7=wrist, 8=hands, 9=tabard, 10=cape
         uint32_t equipDisplayId[11] = {0};
     };
+    NpcInstanceTextures npcInstanceTextures(const HumanoidDisplayExtra& extra) const;
     std::unordered_map<uint32_t, CreatureDisplayData> displayDataMap_;  // displayId → display data
     std::unordered_map<uint32_t, HumanoidDisplayExtra> humanoidExtraMap_;  // extraDisplayId → humanoid data
     std::unordered_map<uint32_t, std::string> modelIdToPath_;   // modelId → M2 path (from CreatureModelData.dbc)
@@ -443,7 +449,24 @@ private:
     std::unordered_set<uint64_t> creatureWeaponsAttached_;
     std::unordered_map<uint64_t, uint8_t> creatureWeaponAttachAttempts_;
     // The sheath state each NPC's weapons were last hung for.
-    std::unordered_map<uint64_t, uint8_t> creatureWeaponSheath_;
+    struct NpcHands {
+        uint8_t pose;
+        uint32_t main, off;
+        bool operator==(const NpcHands&) const = default;
+    };
+    NpcHands npcHands(uint64_t guid) const;
+    std::unordered_map<uint64_t, NpcHands> creatureWeaponSheath_;
+
+    struct PreparedNpcEquipment {
+        std::shared_ptr<pipeline::M2Model> model;
+        std::string texture;
+        std::unordered_map<std::string, pipeline::BLPImage> images;
+    };
+    static PreparedNpcEquipment prepareEquipmentPart(pipeline::AssetManager& assets,
+                                                       NpcEquipmentKey key, bool playerHeld = false);
+    void processNpcEquipment();
+    NpcEquipmentQueue<PreparedNpcEquipment> npcEquipment_;
+    std::map<NpcEquipmentKey, uint32_t> npcEquipmentModels_;
     std::unordered_map<uint32_t, bool> modelIdIsWolfLike_;
 
     void syncCreatureStealthVisuals();
@@ -576,19 +599,37 @@ private:
     void processDeferredEquipmentQueue();
     struct PreparedEquipmentUpdate {
         uint64_t guid;
+        uint32_t instance;
+        std::array<PreparedNpcEquipment, playerEquipmentParts.size()> parts;
+        std::vector<std::pair<int, std::string>> regionLayers;
+        size_t nextPart = 0;
         std::array<uint32_t, 19> displayInfoIds;
         std::array<uint8_t, 19> inventoryTypes;
         std::unordered_map<std::string, pipeline::BLPImage> predecodedTextures;
     };
     struct AsyncEquipmentLoad {
+        uint64_t guid = 0;
+        bool cancelled = false;
         std::future<PreparedEquipmentUpdate> future;
+        std::unique_ptr<PreparedEquipmentUpdate> ready;
     };
     std::vector<AsyncEquipmentLoad> asyncEquipmentLoads_;
     void processAsyncEquipmentResults();
-    std::vector<std::string> resolveEquipmentTexturePaths(uint64_t guid,
-        const std::array<uint32_t, 19>& displayInfoIds,
-        const std::array<uint8_t, 19>& inventoryTypes) const;
+    static void prepareEquipmentTextures(pipeline::AssetManager& assets,
+        const OnlinePlayerAppearanceState& state, PreparedEquipmentUpdate& result);
+    void cancelPlayerEquipment(uint64_t guid);
     std::unordered_map<uint32_t, uint32_t> playerModelCache_;
+    PlayerModelLoads playerModelLoads_;
+    using PlayerImages = std::unordered_map<std::string, pipeline::BLPImage>;
+    static bool decodePlayerImage(pipeline::AssetManager& assets, PlayerImages& images, std::string path);
+    struct PlayerSkin {
+        std::string body, extra, hair, lower, upper;
+        std::vector<std::string> underwear;
+        PlayerImages images;
+    };
+    static PlayerSkin preparePlayerSkin(pipeline::AssetManager& assets, uint8_t raceId,
+                                        uint8_t genderId, uint32_t appearanceBytes);
+    PlayerAssetLoads<PlayerSkin> playerSkinLoads_;
     /// Which runtime texture slot of a player model takes which art. Type 8 is
     /// Skin Extra - the head detail sheet, not the underwear, though on the
     /// models the game shipped the underwear art is what ends up in it.
@@ -649,7 +690,16 @@ private:
         uint32_t displayId;
         float x, y, z, orientation;
         float scale = 1.0f;
+        std::chrono::steady_clock::time_point queued = std::chrono::steady_clock::now();
     };
+    struct PreparedGameObjectM2 {
+        std::shared_ptr<pipeline::M2Model> model;
+        std::unordered_map<std::string, pipeline::BLPImage> textures;
+        double readMs = 0, parseMs = 0, textureMs = 0;
+    };
+    static PreparedGameObjectM2 prepareGameObjectM2(pipeline::AssetManager& assets,
+                                                    const std::string& path);
+    GameObjectLoads<PendingGameObjectSpawn, PreparedGameObjectM2> gameObjectM2Loads_;
     std::deque<PendingGameObjectSpawn> pendingGameObjectSpawns_;
     void processGameObjectSpawnQueue();
 
@@ -661,12 +711,17 @@ private:
         float x, y, z, orientation;
         float scale = 1.0f;
         std::shared_ptr<pipeline::WMOModel> wmoModel;
+        std::shared_ptr<rendering::WMOPreparedGroups> groups;
         std::unordered_map<std::string, pipeline::BLPImage> predecodedTextures;
+        std::unordered_map<std::string, pipeline::BLPImage> normals;
+        std::unordered_map<std::string, float> variances;
+        double prepareMs = 0;
         bool valid = false;
         bool isWmo = false;
         std::string modelPath;
     };
     struct AsyncGameObjectLoad {
+        uint32_t displayId = 0;
         std::future<PreparedGameObjectWMO> future;
     };
 
@@ -705,7 +760,15 @@ private:
     std::unordered_map<uint64_t, RemotePlayerMount> remotePlayerMounts_;
     std::unordered_map<uint64_t, uint32_t> pendingRemotePlayerMounts_;
     void processPendingRemotePlayerMounts();
-    bool loadRemoteMountModel(uint32_t displayId, uint32_t& modelId,
+    struct RemoteMountModel {
+        std::shared_ptr<pipeline::M2Model> model;
+        PlayerImages images;
+        std::array<std::string, 3> skins;
+    };
+    static RemoteMountModel prepareRemoteMount(pipeline::AssetManager& assets,
+                                               const std::string& modelPath, CreatureDisplayData skin);
+    PlayerAssetLoads<RemoteMountModel> mountLoads_;
+    std::optional<bool> loadRemoteMountModel(uint32_t displayId, uint32_t& modelId,
                               std::string& modelPath, float& riderHeight);
     void removeRemotePlayerMount(uint64_t guid);
 
@@ -723,14 +786,12 @@ private:
     // --- Spawn internal methods ---
     void spawnOnlineCreature(uint64_t guid, uint32_t displayId,
                              float x, float y, float z, float orientation, float scale = 1.0f);
-    void spawnOnlinePlayer(uint64_t guid, uint8_t raceId, uint8_t genderId,
-                           uint32_t appearanceBytes, uint8_t facialFeatures,
-                           float x, float y, float z, float orientation);
-    void setOnlinePlayerEquipment(uint64_t guid,
-                                  const std::array<uint32_t, 19>& displayInfoIds,
-                                  const std::array<uint8_t, 19>& inventoryTypes);
+    enum class PlayerSpawnResult { Waiting, Spawned, Skipped };
+    PlayerSpawnResult trySpawnOnlinePlayer(const PendingPlayerSpawn& spawn);
+    void setOnlinePlayerEquipment(const PreparedEquipmentUpdate& result);
     void spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_t displayId,
-                               float x, float y, float z, float orientation, float scale = 1.0f);
+                               float x, float y, float z, float orientation, float scale,
+                               PreparedGameObjectM2* prepared = nullptr);
 };
 
 } // namespace core

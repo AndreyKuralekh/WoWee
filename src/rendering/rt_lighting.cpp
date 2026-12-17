@@ -410,6 +410,35 @@ void RtLighting::writeSlotSets(uint32_t slotIndex) {
     s.boundDepth = depthImage_;
 }
 
+void RtLighting::initializeLayouts(VkCommandBuffer cmd) {
+    if (!imagesNeedInit_ || !traceExtent_.width) return;
+    imagesNeedInit_ = false;
+    std::vector<VkImageMemoryBarrier2> barriers;
+    auto add = [&](const Target& t) {
+        VkImageMemoryBarrier2 b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = t.img.image;
+        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        barriers.push_back(b);
+    };
+    for (const Target* t : {&raw_, &rawGi_, &tmp_, &tmpGi_}) add(*t);
+    for (auto& sl : slots_) {
+        for (const Target* t : {&sl.gbuf, &sl.hist, &sl.histGi, &sl.out, &sl.outGi}) add(*t);
+    }
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+    dep.pImageMemoryBarriers = barriers.data();
+    cmdPipelineBarrier2(cmd, dep);
+}
+
 void RtLighting::record(VkCommandBuffer cmd, VkImage sceneDepth, VkExtent2D sceneExtent,
                         bool depthMsaa, const FrameInputs& in) {
     if (!active() || traceExtent_.width == 0 || sceneDepth == VK_NULL_HANDLE) return;
@@ -427,32 +456,7 @@ void RtLighting::record(VkCommandBuffer cmd, VkImage sceneDepth, VkExtent2D scen
 
     scene_->update(cmd);
 
-    if (imagesNeedInit_) {
-        imagesNeedInit_ = false;
-        std::vector<VkImageMemoryBarrier2> barriers;
-        auto add = [&](const Target& t) {
-            VkImageMemoryBarrier2 b{};
-            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            b.srcStageMask = VK_PIPELINE_STAGE_2_NONE;
-            b.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            b.dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
-            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            b.image = t.img.image;
-            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            barriers.push_back(b);
-        };
-        for (const Target* t : {&raw_, &rawGi_, &tmp_, &tmpGi_}) add(*t);
-        for (auto& sl : slots_) {
-            for (const Target* t : {&sl.gbuf, &sl.hist, &sl.histGi, &sl.out, &sl.outGi}) add(*t);
-        }
-        VkDependencyInfo dep{};
-        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        dep.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
-        dep.pImageMemoryBarriers = barriers.data();
-        cmdPipelineBarrier2(cmd, dep);
-    }
+    initializeLayouts(cmd); // Also supports callers that only record the trace pass.
 
     // Last frame's slot holds history only if last frame traced into it.
     const bool havePrev = havePrev_ && resultFrame_ != 0 && resultFrame_ + 1 == frameCounter_;

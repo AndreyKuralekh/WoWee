@@ -75,6 +75,10 @@ HelmVisual resolveHelmVisual(pipeline::AssetManager& assets,
                              uint8_t raceId,
                              uint8_t genderId);
 
+// Shoulder pieces use the same race-specific model and texture fallback.
+HelmVisual resolveShoulderVisual(pipeline::AssetManager& assets, uint32_t displayId,
+                                 uint8_t raceId, uint8_t genderId, bool left);
+
 /// Whether this head item covers the hair.
 ///
 /// Not every head slot item does: a circlet, tiara or crown sits over the hair

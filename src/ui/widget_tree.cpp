@@ -27,6 +27,17 @@ int layerRank(DrawLayer l) { return static_cast<int>(l); }
 } // namespace
 
 AnchorPoint resolveAnchorPoint(const std::string& rawName) {
+    // The XML emitter and most Lua callers already use a canonical name.
+    // Keep loose, case-insensitive matching for the rest.
+    if (rawName == "CENTER")      return {0.5f, 0.5f};
+    if (rawName == "TOPLEFT")     return {0.0f, 1.0f};
+    if (rawName == "BOTTOMRIGHT") return {1.0f, 0.0f};
+    if (rawName == "LEFT")        return {0.0f, 0.5f};
+    if (rawName == "RIGHT")       return {1.0f, 0.5f};
+    if (rawName == "TOP")         return {0.5f, 1.0f};
+    if (rawName == "BOTTOM")      return {0.5f, 0.0f};
+    if (rawName == "TOPRIGHT")    return {1.0f, 1.0f};
+    if (rawName == "BOTTOMLEFT")  return {0.0f, 0.0f};
     const std::string name = upper(rawName);
     AnchorPoint p;
     // Vertical: TOP is 1, BOTTOM is 0, neither is centred. Tested before the
@@ -98,12 +109,18 @@ WidgetTree::WidgetTree() {
 
 void WidgetTree::reset() {
     widgets_.clear();
+    measureIds_.clear();
+    visibleIds_.clear();
+    generationAtLastPass_ = 0;
+    fontRevision_ = 0;
+    defaultFontSize_ = 0.0f;
     drawOrder_.clear();
     linkRects_.clear();
     scrollFrames_.clear();
     messageFrames_.clear();
     sizeChanges_.clear();
     visibilityChanges_.clear();
+    tooltips_.clear();
     ownedTooltips_.clear();
     portraitsByUnit_.clear();
     portraitUnitOf_.clear();
@@ -139,6 +156,7 @@ uint32_t WidgetTree::create(WidgetKind kind, uint32_t parent, const std::string&
     Widget& w = widgets_.back();
     w.id = id;
     w.kind = kind;
+    queueMeasurement(w);
     // Its first size is recorded rather than announced, as by the walk this
     // list replaced, and from then on it is compared.
     sizeChanges_.push_back(id);
@@ -208,6 +226,14 @@ void WidgetTree::markMessageFrame(uint32_t id) {
     if (!w || w->isMessageFrame) return;
     w->isMessageFrame = true;
     messageFrames_.push_back(id);
+}
+
+void WidgetTree::markTooltip(uint32_t id) {
+    Widget* w = get(id);
+    if (!w || w->isTooltip) return;
+    // Keep the original widget order for anchored tooltips.
+    tooltips_.insert(std::lower_bound(tooltips_.begin(), tooltips_.end(), id), id);
+    w->isTooltip = true;
 }
 
 void WidgetTree::setTooltipOwner(uint32_t tooltipId, uint32_t ownerId) {
@@ -317,15 +343,79 @@ const Widget* WidgetTree::get(uint32_t id) const {
     return &widgets_[id];
 }
 
+void WidgetTree::queueMeasurement(Widget& w) {
+    if (w.kind == WidgetKind::Frame || w.measurementPending) return;
+    measureIds_.push_back(w.id);
+    w.measurementPending = true;
+}
+
+void WidgetTree::setLabelText(Widget& w, std::string text) {
+    if (w.text == text) return;
+    w.text = std::move(text);
+    queueMeasurement(w);
+}
+
+void WidgetTree::setNonSpaceWrap(Widget& w, bool enabled) {
+    if (w.nonSpaceWrap == enabled) return;
+    w.nonSpaceWrap = enabled;
+    w.measuredText.clear();
+    queueMeasurement(w);
+}
+
+void WidgetTree::refreshFontMetrics(uint64_t revision, float defaultSize) {
+    if (fontRevision_ == revision && defaultFontSize_ == defaultSize) return;
+    // Newly registered fonts may replace the fallback without changing
+    // the requested face name. On the first pass all regions are queued.
+    if (defaultFontSize_ != 0.0f) {
+        for (auto& w : widgets_) {
+            if (w.kind != WidgetKind::FontString) continue;
+            if (fontRevision_ == revision && w.fontHeight > 0.0f) continue;
+            w.measuredText.clear();
+            queueMeasurement(w);
+        }
+    }
+    fontRevision_ = revision;
+    defaultFontSize_ = defaultSize;
+}
+
+void WidgetTree::setVisible(Widget& w, bool visible) {
+    if (w.visible != visible) {
+        w.visible = visible;
+        visibilityChanges_.push_back(w.id);
+    }
+    // The painter sorts independently and hit testing breaks ties by
+    // creation order. Swapping the tail into a vacated slot is safe.
+    if (visible && !w.visibleSlot) {
+        visibleIds_.push_back(w.id);
+        w.visibleSlot = static_cast<uint32_t>(visibleIds_.size());
+    } else if (!visible && w.visibleSlot) {
+        const auto moved = visibleIds_.back();
+        visibleIds_[w.visibleSlot - 1] = moved;
+        widgets_[moved].visibleSlot = w.visibleSlot;
+        visibleIds_.pop_back();
+        w.visibleSlot = 0;
+    }
+}
+
 void WidgetTree::clearPoints(uint32_t id) {
     markLayoutDirty();
-    if (Widget* w = get(id)) w->anchors.clear();
+    if (Widget* w = get(id)) {
+        w->anchors.clear();
+        queueMeasurement(*w);
+    }
 }
 
 void WidgetTree::setWidth(uint32_t id, float width) {
     markLayoutDirty();
     Widget* w = get(id);
     if (!w || !std::isfinite(width)) return;
+    if (width > 0.0f && w->autoSized) {
+        w->autoSized = false;
+        w->wrapsToWidth = w->heightFromText;
+        w->measuredText.clear();
+    }
+    if (w->width != width && w->wrapsToWidth) w->measuredText.clear();
+    queueMeasurement(*w);
     // Zero on a font string means "as wide as your text", not "no width".
     // That is WoW's convention and the interface leans on it:
     // PanelTemplates_TabResize ends with tabText:SetWidth(0) for a tab that
@@ -356,6 +446,7 @@ void WidgetTree::setHeight(uint32_t id, float height) {
     markLayoutDirty();
     Widget* w = get(id);
     if (!w || !std::isfinite(height)) return;
+    queueMeasurement(*w);
     // Zero height on a font string is "be as tall as your text needs", the
     // same shape SetWidth(0) handles above - and it needs the same clearing of
     // the measured mark, for a reason that is easy to miss: the string is only
@@ -372,8 +463,10 @@ void WidgetTree::setHeight(uint32_t id, float height) {
     // zero and the tracker showed its POI badges over empty rows. Objectives
     // whose text had changed in the meantime - a kill count ticking over - were
     // re-measured and did appear, which is what made it look intermittent.
-    if (height <= 0.0f && w->kind == WidgetKind::FontString) {
-        w->measuredText.clear();
+    if (w->kind == WidgetKind::FontString) {
+        w->heightFromText = false;
+        if (height <= 0.0f) w->measuredText.clear();
+        else w->wrapsToWidth = false;
     }
     w->height = height;
     w->rectH = height;
@@ -384,6 +477,7 @@ void WidgetTree::pinToCurrentPosition(uint32_t id) {
     markLayoutDirty();
     Widget* w = get(id);
     if (!w) return;
+    queueMeasurement(*w);
     const Widget* parent = get(w->parent);
     const float px = parent ? parent->left : 0.0f;
     const float py = parent ? parent->bottom : 0.0f;
@@ -452,6 +546,7 @@ void WidgetTree::resizeBy(uint32_t id, const std::string& point,
     markLayoutDirty();
     Widget* w = get(id);
     if (!w) return;
+    queueMeasurement(*w);
 
     // A frame sized by two opposing anchors has no width of its own to change,
     // so pin it to what it is currently drawn at first - the same reason
@@ -609,6 +704,7 @@ void WidgetTree::addPoint(uint32_t id, const Anchor& anchor) {
     // screen, so an arithmetic slip upstream arrives here rather than being
     // caught where it was made.
     if (!std::isfinite(anchor.x) || !std::isfinite(anchor.y)) return;
+    queueMeasurement(*w);
     // One anchor per point: setting a point that is already set replaces it
     // rather than adding a second. FrameXML depends on this, because it
     // repositions frames with a bare SetPoint and no ClearAllPoints -
@@ -638,6 +734,7 @@ void WidgetTree::setAllPoints(uint32_t id, uint32_t relativeTo) {
     markLayoutDirty();
     Widget* w = get(id);
     if (!w) return;
+    queueMeasurement(*w);
     w->anchors.clear();
     // Two opposing corners, which is exactly what makes the size fall out of
     // the solver below rather than needing an explicit one.
@@ -996,10 +1093,25 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     // different fractions give the size as well as the position, and that is how
     // a frame pinned at two opposing corners gets sized without anyone calling
     // SetSize.
-    struct Constraint { float f; float target; };
-    std::vector<Constraint> cx, cy;
-    cx.reserve(w->anchors.size());
-    cy.reserve(w->anchors.size());
+    // An anchor can name only an edge or the centre. The first target
+    // for each wins, regardless of how many redundant points Lua supplied.
+    struct Axis {
+        float low = 0, high = 0, centre = 0;
+        bool hasLow = false, hasHigh = false, hasCentre = false;
+        void add(float f, float target) {
+            if (f == 0.0f) {
+                if (!hasLow) low = target;
+                hasLow = true;
+            } else if (f == 1.0f) {
+                if (!hasHigh) high = target;
+                hasHigh = true;
+            } else {
+                if (!hasCentre) centre = target;
+                hasCentre = true;
+            }
+        }
+    };
+    Axis cx, cy;
 
     for (const Anchor& a : w->anchors) {
         const Widget* rel = (a.relativeTo != 0) ? get(a.relativeTo) : parent;
@@ -1013,14 +1125,14 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
         const AnchorPoint mp = resolveAnchorPoint(a.point);
         // The offset is in this frame's units; the anchor it hangs from is
         // already resolved, so only the offset is scaled.
-        cx.push_back({.f = mp.fx, .target = relLeft   + rp.fx * relW + a.x * es});
-        cy.push_back({.f = mp.fy, .target = relBottom + rp.fy * relH + a.y * es});
+        cx.add(mp.fx, relLeft   + rp.fx * relW + a.x * es);
+        cy.add(mp.fy, relBottom + rp.fy * relH + a.y * es);
     }
 
-    auto solveAxis = [](const std::vector<Constraint>& cs, float explicitSize,
+    auto solveAxis = [](const Axis& cs, float explicitSize,
                         float parentOrigin, float parentSize,
                         float& outOrigin, float& outSize) {
-        if (cs.empty()) {
+        if (!cs.hasLow && !cs.hasHigh && !cs.hasCentre) {
             // Unanchored: WoW leaves this undefined, and centring on the parent
             // is the least surprising thing to draw.
             outSize = explicitSize;
@@ -1044,14 +1156,9 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
         // stretched to that height and drawn on top of the last, which is why
         // the reputation tab showed a stack of overlapping names behind two
         // enormous yellow bars.
-        size_t lo = 0, hi = 0;
-        for (size_t i = 1; i < cs.size(); ++i) {
-            if (cs[i].f < cs[lo].f) lo = i;
-            if (cs[i].f > cs[hi].f) hi = i;
-        }
-        if (cs[lo].f < 0.01f && cs[hi].f > 0.99f) {
-            outSize = cs[hi].target - cs[lo].target;
-            outOrigin = cs[lo].target;
+        if (cs.hasLow && cs.hasHigh) {
+            outSize = cs.high - cs.low;
+            outOrigin = cs.low;
             // Two edges that have crossed describe nothing, not a negative
             // region. It happens with art that assumes more room than it got:
             // a scroll bar's middle stretches from the top piece's bottom to
@@ -1090,12 +1197,10 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
             // reputation rows depend on - their y constraints are a top edge
             // and a centre, and the top edge is both the first anchor and the
             // edge, so it is chosen either way.
-            size_t pick = 0;
-            for (size_t i = 0; i < cs.size(); ++i) {
-                if (cs[i].f < 0.01f || cs[i].f > 0.99f) { pick = i; break; }
-            }
             outSize = explicitSize;
-            outOrigin = cs[pick].target - cs[pick].f * outSize;
+            if (cs.hasLow) outOrigin = cs.low;
+            else if (cs.hasHigh) outOrigin = cs.high - outSize;
+            else outOrigin = cs.centre - 0.5f * outSize;
         }
     };
 
@@ -1211,7 +1316,11 @@ uint32_t WidgetTree::hitTestWheel(float x, float y) const {
 
 uint32_t WidgetTree::hitTestFor(float x, float y, bool forWheel) const {
     const Widget* best = nullptr;
-    for (const Widget& w : widgets_) {
+    // Before the first solve a caller can supply provisional rects.
+    const bool initial = generationAtLastPass_ == 0;
+    const size_t count = initial ? widgets_.size() : visibleIds_.size();
+    for (size_t i = 0; i < count; ++i) {
+        const Widget& w = widgets_[initial ? i : visibleIds_[i]];
         if (w.id == 0 || w.kind != WidgetKind::Frame) continue;
         if (!w.visible) continue;
         // The wheel is enabled separately from the mouse and a scroll frame
@@ -1309,9 +1418,8 @@ bool WidgetTree::buttonArtVisible(const Widget& w) const {
 
 void WidgetTree::collectDrawOrder() {
     drawOrder_.clear();
-    for (const Widget& w : widgets_) {
-        if (w.id == 0) continue;
-        if (!w.visible) continue;
+    for (uint32_t id : visibleIds_) {
+        const Widget& w = widgets_[id];
         if (w.alpha <= 0.001f) continue;
         // Frames are containers, except when they carry a backdrop or are a
         // status bar - then the frame itself has something to paint, and it

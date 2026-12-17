@@ -20,12 +20,8 @@ std::string stripExtension(std::string name) {
     return name;
 }
 
-} // namespace
-
-HelmVisual resolveHelmVisual(pipeline::AssetManager& assets,
-                             uint32_t itemDisplayInfoId,
-                             uint8_t raceId,
-                             uint8_t genderId) {
+HelmVisual resolvePiece(pipeline::AssetManager& assets, uint32_t itemDisplayInfoId,
+                        uint8_t raceId, uint8_t genderId, const std::string& dir, bool left) {
     HelmVisual out;
     if (itemDisplayInfoId == 0) return out;
 
@@ -36,28 +32,40 @@ HelmVisual resolveHelmVisual(pipeline::AssetManager& assets,
 
     const auto* layout = pipeline::getActiveDBCLayout()
         ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-    const uint32_t modelField = layout ? (*layout)["LeftModel"] : 1u;
-    const uint32_t textureField = layout ? (*layout)["LeftModelTexture"] : 3u;
+    const uint32_t modelField = layout ? (*layout)[left ? "LeftModel" : "RightModel"] : (left ? 1u : 2u);
+    const uint32_t textureField = layout ? (*layout)[left ? "LeftModelTexture" : "RightModelTexture"]
+                                         : (left ? 3u : 4u);
 
     const std::string modelName =
         stripExtension(dbc->getString(static_cast<uint32_t>(row), modelField));
     if (modelName.empty()) return out;
 
     const std::string suffix = raceGenderSuffix(raceId, genderId);
-    if (!suffix.empty()) out.racialModelPath = kHeadDir + modelName + suffix + ".m2";
-    out.baseModelPath = kHeadDir + modelName + ".m2";
+    if (!suffix.empty()) out.racialModelPath = dir + modelName + suffix + ".m2";
+    out.baseModelPath = dir + modelName + ".m2";
 
     const std::string textureName = dbc->getString(static_cast<uint32_t>(row), textureField);
     if (!textureName.empty()) {
         if (!suffix.empty()) {
-            const std::string racial = kHeadDir + textureName + suffix + ".blp";
+            const std::string racial = dir + textureName + suffix + ".blp";
             if (assets.fileExists(racial)) out.texturePath = racial;
         }
-        if (out.texturePath.empty()) out.texturePath = kHeadDir + textureName + ".blp";
+        if (out.texturePath.empty()) out.texturePath = dir + textureName + ".blp";
     }
     return out;
 }
 
+} // namespace
+
+HelmVisual resolveHelmVisual(pipeline::AssetManager& assets, uint32_t displayId,
+                             uint8_t raceId, uint8_t genderId) {
+    return resolvePiece(assets, displayId, raceId, genderId, kHeadDir, true);
+}
+
+HelmVisual resolveShoulderVisual(pipeline::AssetManager& assets, uint32_t displayId,
+                                 uint8_t raceId, uint8_t genderId, bool left) {
+    return resolvePiece(assets, displayId, raceId, genderId, "Item\\ObjectComponents\\Shoulder\\", left);
+}
 
 namespace {
 

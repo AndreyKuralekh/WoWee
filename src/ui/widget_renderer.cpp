@@ -349,6 +349,7 @@ void WidgetRenderer::sizeFontStringWidget(Widget* w, ImFont* font) {
         // decide whether there is a box to wrap inside, and this string is
         // exactly the kind that has one.
         w->wrapsToWidth = true;
+        w->heightFromText = true;
         const int rows = static_cast<int>(
             wrapText(parseMarkup(w->text), w->width, w->nonSpaceWrap,
                      measureRun).size());
@@ -370,7 +371,8 @@ void WidgetRenderer::sizeFontStringWidget(Widget* w, ImFont* font) {
     const int rows = static_cast<int>(
         wrapText(parseMarkup(w->text), 0.0f, false, measureRun).size());
     w->wrappedLines = rows > 0 ? rows : 1;
-    if (w->height <= 0.0f || w->autoSized) {
+    if (w->height <= 0.0f || w->heightFromText) {
+        w->heightFromText = true;
         w->height = size * 1.2f * static_cast<float>(w->wrappedLines);
     }
     w->autoSized = true;
@@ -594,30 +596,16 @@ void WidgetRenderer::sizeTooltipWidget(Widget* w, ImFont* font, WidgetTree& tree
     }
 }
 
-/// Every label and every texture that decides its own size, in one pass.
-///
-/// These were two passes, each walking all 28018 widgets to act on the few
-/// thousand of its own kind. The work per widget is small and the walk is
-/// not: a Widget is a large struct, so two scans of the array is twice the
-/// memory traffic for the same answers. The two are independent - a label is
-/// measured from its own text and a texture from its own image, the kinds are
-/// disjoint, and neither writes to any widget but its own - so one scan
-/// dispatching on kind gives the same result.
-///
-/// Tooltips are deliberately not in here; see sizeTooltipWidget.
-void WidgetRenderer::sizeArtAndText(WidgetTree& tree) {
-    ImFont* font = interfaceFace("frizqt__");
-    if (!font) font = ImGui::GetFont();
-
-    for (size_t id = 1; id < tree.size(); ++id) {
-        Widget* w = tree.get(static_cast<uint32_t>(id));
-        if (!w) continue;
-        if (font && w->kind == WidgetKind::FontString) sizeFontStringWidget(w, font);
-        else if (w->kind == WidgetKind::Texture) sizeTextureWidget(w);
-    }
+// The pending list includes hidden regions. They can anchor other widgets
+// and must already have a size on the first frame they are shown.
+size_t WidgetRenderer::sizeArtAndText(WidgetTree& tree) {
+    tree.refreshFontMetrics(interfaceFontRevision(), interfaceFontSize(0.0f));
+    ImFont* font = interfaceFaceOrDefault("");
+    return tree.measurePending([&](Widget& w) {
+        if (w.kind == WidgetKind::FontString && font) sizeFontStringWidget(&w, font);
+        else if (w.kind == WidgetKind::Texture) sizeTextureWidget(&w);
+    });
 }
-
-
 
 float WidgetRenderer::drawMarkupText(ImDrawList* dl, ImFont* font, float size,
                                      ImVec2 at, uint32_t fallback, float alpha,
@@ -1269,6 +1257,7 @@ void WidgetRenderer::layout(WidgetTree& tree, float screenW, float screenH) {
     static const bool profile = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
     struct PassTimes {
         double sizing = 0.0, solve = 0.0;
+        size_t regions = 0, passes = 0;
         int frames = 0;
         double reportedAt = 0.0;
     };
@@ -1281,7 +1270,7 @@ void WidgetRenderer::layout(WidgetTree& tree, float screenW, float screenH) {
             std::chrono::steady_clock::now() - t0).count();
     };
 
-    // Labels and textures, in a single scan; see sizeArtAndText.
+    // Measure pending regions just before solving anchors.
     //
     // Tooltips are not sized here any more. This pass runs before FrameXML's
     // OnUpdate handlers, and the micro button's tooltip is rebuilt by one of
@@ -1297,7 +1286,13 @@ void WidgetRenderer::layout(WidgetTree& tree, float screenW, float screenH) {
                       (ImGui::IsMouseDown(ImGuiMouseButton_Left) || ImGui::IsMouseDown(ImGuiMouseButton_Right));
     if (++callsSinceSolve_ >= solveInterval_ || held) {
         callsSinceSolve_ = 0;
-        mark(times.sizing, [&] { sizeArtAndText(tree); });
+        mark(times.sizing, [&] {
+            const auto regions = sizeArtAndText(tree);
+            if (profile) {
+                times.regions += regions;
+                ++times.passes;
+            }
+        });
 
         mark(times.solve, [&] { tree.layout(screenW, screenH); });
     }
@@ -1317,6 +1312,9 @@ void WidgetRenderer::layout(WidgetTree& tree, float screenW, float screenH) {
                         tree.totalPasses(),
                         " passes had nothing to lay out; ", tree.lastVisibleCount(),
                         " of ", tree.size(), " widgets were visible");
+            LOG_WARNING("    sizing candidates: ", times.regions, " over ", times.passes,
+                        " solves, ", times.regions / static_cast<double>(std::max<size_t>(times.passes, 1)),
+                        " per solve");
             tree.resetPassCounts();
             times = PassTimes{};
             times.reportedAt = now;
@@ -2072,8 +2070,8 @@ void WidgetRenderer::draw(WidgetTree& tree, float screenW, float screenH) {
         // six rounds of reasoning about the code had each been wrong.
         static const bool tipDiag = std::getenv("WOWEE_TOOLTIP_DIAG") != nullptr;
         int seenTooltip = 0, seenVisible = 0, seenWithLines = 0, sized = 0;
-        for (size_t id = 1; id < tree.size(); ++id) {
-            Widget* w = tree.get(static_cast<uint32_t>(id));
+        for (uint32_t id : tree.tooltips()) {
+            Widget* w = tree.get(id);
             if (!w || !w->isTooltip) continue;
             ++seenTooltip;
             if (w->visible) ++seenVisible;

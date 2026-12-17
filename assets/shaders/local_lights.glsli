@@ -1,0 +1,47 @@
+#include "light_candidates.glsli"
+
+vec3 surfaceLight(int i, vec3 pos, vec3 normal, vec3 albedo, bool interior, bool room) {
+    vec3 toLight = localLightPosRadius[i].xyz - pos;
+    float signedRadius = localLightPosRadius[i].w;
+    bool roomLight = signedRadius < 0.0;
+    if (roomLight && !room) return vec3(0.0);
+    float radius = abs(signedRadius);
+    float distSq = dot(toLight, toLight);
+    if (radius <= 0.0 || distSq >= radius * radius) return vec3(0.0);
+    float dist = sqrt(distSq);
+    float attenuation = 1.0 - dist / radius;
+    attenuation *= attenuation;
+    float wrappedDiffuse = 0.22 + 0.78 * max(dot(normal, toLight / max(dist, 0.001)), 0.0);
+    float share = 1.0;
+#ifdef WMO_SURFACE
+    // A room's candles and fires are already baked into the walls.
+    // meta.y..z index the original array; candidate masks never renumber it.
+    if (interior && ((roomLight && isTransportRoom == 0) ||
+                     (i >= localLightMeta.y && i < localLightMeta.z)))
+        share = float(localLightMeta.w) / 1000.0;
+#endif
+    return albedo * localLightColorIntensity[i].rgb *
+           (localLightColorIntensity[i].w * attenuation * wrappedDiffuse * share);
+}
+
+vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo, bool interior, bool room) {
+    vec3 sum = vec3(0.0);
+    if (lightOriginStep.w == 0.0) {
+        for (int i = 0; i < min(localLightMeta.x, 64); ++i)
+            sum += surfaceLight(i, pos, normal, albedo, interior, room);
+        return sum;
+    }
+    uvec2 mask = lightCandidates(pos);
+    // Low bits first to keep the original summation order.
+    while (mask.x != 0u || mask.y != 0u) {
+        int i = nextLight(mask);
+        sum += surfaceLight(i, pos, normal, albedo, interior, room);
+    }
+    return sum;
+}
+
+#ifndef WMO_SURFACE
+vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo) {
+    return localLightContribution(pos, normal, albedo, false, true);
+}
+#endif

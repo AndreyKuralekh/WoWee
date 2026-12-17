@@ -64,6 +64,7 @@
 #include "core/logger.hpp"
 #ifdef WOWEE_VR
 #include "xr/xr_system.hpp"
+#include "xr/frame_trace.hpp"
 #endif
 #include "game/world.hpp"
 #include "game/zone_manager.hpp"
@@ -799,6 +800,9 @@ void Renderer::updatePerFrameUBO() {
         static_cast<int32_t>(lavaLightCount + fireLightCount),
         static_cast<int32_t>(std::lround(M2Renderer::fireInteriorMix() * 1000.0f)));
     if (m2Renderer) m2Renderer->setLocalLights(currentFrameData.localLightPosRadius, localLightCount);
+#ifdef WOWEE_VR
+    vrPrepareFrameLights();
+#endif
 
     if (rtLighting_) {
         const RtLighting::ConsumerData rt = rtLighting_->consumerData();
@@ -1558,10 +1562,13 @@ void Renderer::beginFrame() {
         return;
     }
 
+    beginMarks.mark(0, "acquire");
     // This slot's fence has just been waited on, so a frame it copied for the
     // recording two frames ago is complete.
-    beginMarks.mark(0, "acquire");
     collectRecordedFrame();
+    // The first eye and the water reflection can bind the previous slot's
+    // lighting before any RT dispatch. Establish its descriptor layout now.
+    if (rtLighting_) rtLighting_->initializeLayouts(currentCmd);
 
 #ifdef WOWEE_VR
     // A headset frame: from here the camera is the head, until the eyes are drawn.
@@ -1711,7 +1718,6 @@ void Renderer::endFrame() {
     if (postProcessPipeline_) {
         postProcessPipeline_->executePostProcessing(
             currentCmd, currentImageIndex, camera.get(), lastDeltaTime_);
-        if (vkCtx) vkCtx->gpuMark(currentCmd, "post-process");
     }
 
     // The scene is complete: close its pass so the water refraction copy can run
@@ -1720,6 +1726,7 @@ void Renderer::endFrame() {
     // the water. The overlay pass is single-sampled and colour-only, which is
     // also why the UI costs the same here whatever MSAA the scene uses.
     vkCmdEndRenderPass(currentCmd);
+    vkCtx->gpuMark(currentCmd, "window scene/post-process");
 
     // Only when water could not be moved out of the scene pass (MSAA). Otherwise
     // renderWorld already took the copy at the one point in the frame where the
@@ -3522,8 +3529,28 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
     const bool skipM2 = envSkipM2 || ablated(AblationPass::M2);
     // Shut in a building with no portal in view reaching outside: the world
     // beyond its walls is not drawn (WMORenderer::updateEnclosure).
+#ifdef WOWEE_VR
+    const auto enclosureStart = std::chrono::steady_clock::now();
+#endif
     const bool enclosed = wmoRenderer && camera && wmoRenderer->updateEnclosure(*camera);
     if (m2Renderer) m2Renderer->setEnclosure(enclosed ? wmoRenderer.get() : nullptr);
+#ifdef WOWEE_VR
+    if (vrEyePass_ && xr::trace.id) {
+        auto& trace = xr::trace;
+        const auto end = std::chrono::steady_clock::now();
+        trace.enclosureMs += std::chrono::duration<double, std::milli>(end - enclosureStart).count();
+        if (enclosed) {
+            trace.building = wmoRenderer->enclosingInstance();
+            trace.roomCount = static_cast<unsigned>(wmoRenderer->visibleRoomCount());
+        }
+        static const bool verify = core::envFlagEnabled("WOWEE_ENCLOSURE_VERIFY", false);
+        if (verify && m2Renderer) {
+            m2Renderer->verifyEnclosure();
+            trace.verifyMs += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - end).count();
+        }
+    }
+#endif
     const bool skipTerrain = envSkipTerrain || enclosed || ablated(AblationPass::Terrain);
     const bool skipSky = envSkipSky || ablated(AblationPass::Sky);
     const bool skipGrass = enclosed || ablated(AblationPass::Grass);
@@ -3603,72 +3630,102 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             });
         }
 
+        bool earlyWmo = false, wmoReady = false;
+#ifdef WOWEE_VR
+        earlyWmo = vrEyePass_ && vrEarlyWmo_ && skySystem && !skipSky;
+#endif
         if (wmoRenderer && camera && !skipWMO) {
             wmoFuture = core::ThreadPool::frameWorkers().submit([&]() -> double {
                 auto t0 = std::chrono::steady_clock::now();
                 VkCommandBuffer cmd = beginSecondary(SEC_WMO);
                 setSecondaryViewportScissor(cmd);
-                wmoRenderer->render(cmd, perFrameSet, *camera, &characterPosition);
+                VkCommandBuffer late = VK_NULL_HANDLE;
+                if (earlyWmo) {
+                    late = beginSecondary(SEC_WMO_BLEND);
+                    setSecondaryViewportScissor(late);
+                }
+                wmoRenderer->render(cmd, perFrameSet, *camera, &characterPosition, late);
+                if (late) vkEndCommandBuffer(late);
                 vkEndCommandBuffer(cmd);
                 return std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0).count();
             });
         }
 
+        static const bool frameProfile = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+        std::future<double> particleFuture;
+        ParticleRecordStats particleStats{};
+        const StereoParticleBounds* bounds = nullptr;
+        bool apart = false, splitParticles = false;
+#ifdef WOWEE_VR
+        static const bool particleWorker = core::envFlagEnabled("WOWEE_VR_PARTICLE_WORKER", true);
+        apart = vrParticlesApart_;
+        bounds = vrParticleBounds_;
+        // Glow and soft particles both bind depth descriptors. Never race their
+        // lazy creation. The separate particle buffer has its own command pool.
+        splitParticles = apart && particleWorker && m2Renderer && m2Renderer->particleDepthReady();
+#endif
+        using Clock = std::chrono::steady_clock;
+        const auto elapsedMs = [](auto from, auto to) {
+            return std::chrono::duration<double, std::milli>(to - from).count();
+        };
+        double modelMs = 0, smokeMs = 0, particleMs = 0, ribbonMs = 0;
+        double particleWorkerMs = 0, charMs = 0, postMs = 0;
+        auto recordParticles = [&](VkCommandBuffer cmd) {
+            const auto start = Clock::now();
+            if (apart) m2Renderer->renderFireVolumes(cmd, perFrameSet);
+            m2Renderer->renderM2Particles(cmd, perFrameSet, bounds, frameProfile ? &particleStats : nullptr);
+            const auto parts = Clock::now();
+            m2Renderer->renderM2Ribbons(cmd, perFrameSet);
+            particleMs = elapsedMs(start, parts);
+            ribbonMs = elapsedMs(parts, Clock::now());
+        };
+        auto recordApart = [&]() {
+            const auto start = Clock::now();
+            VkCommandBuffer cmd = beginSecondary(SEC_PARTICLES);
+            setSecondaryViewportScissor(cmd);
+            recordParticles(cmd);
+            vkEndCommandBuffer(cmd);
+            return elapsedMs(start, Clock::now());
+        };
+        bool m2Ready = false;
+        [[maybe_unused]] bool particlesReady = false;
         if (m2Renderer && camera && !skipM2) {
             m2Renderer->setViewHeight(static_cast<float>(activeRenderExtent_.height));
+            if (splitParticles) particleFuture = core::ThreadPool::frameWorkers().submit(recordApart);
             m2Future = core::ThreadPool::frameWorkers().submit([&]() -> double {
-                auto t0 = std::chrono::steady_clock::now();
+                const auto start = Clock::now();
                 VkCommandBuffer cmd = beginSecondary(SEC_M2);
                 setSecondaryViewportScissor(cmd);
-                const auto tBegin = std::chrono::steady_clock::now();
-                m2Renderer->render(cmd, perFrameSet, *camera);
-                const auto tModels = std::chrono::steady_clock::now();
-                m2Renderer->renderSmokeParticles(cmd, perFrameSet);
-                const auto tSmoke = std::chrono::steady_clock::now();
-                // In the eyes with soft particles the particles go in a buffer
-                // of their own, drawn after the pass over its depth.
-                VkCommandBuffer particleCmd = cmd;
+                const auto begin = Clock::now();
+                bool specializeLeaves = false;
+                VkCommandBuffer blend = VK_NULL_HANDLE, cutout = VK_NULL_HANDLE, foliage = VK_NULL_HANDLE;
 #ifdef WOWEE_VR
-                if (vrParticlesApart_) {
-                    particleCmd = beginSecondary(SEC_PARTICLES);
-                    setSecondaryViewportScissor(particleCmd);
-                    m2Renderer->renderFireVolumes(particleCmd, perFrameSet);
+                specializeLeaves = vrSpecializeLeaves_;
+                if (vrSplitM2_) {
+                    cutout = beginSecondary(SEC_M2_CUTOUT);
+                    setSecondaryViewportScissor(cutout);
+                    foliage = beginSecondary(SEC_M2_FOLIAGE);
+                    setSecondaryViewportScissor(foliage);
+                }
+                if (vrGpuDetail_) {
+                    blend = beginSecondary(SEC_M2_BLEND);
+                    setSecondaryViewportScissor(blend);
                 }
 #endif
-                m2Renderer->renderM2Particles(particleCmd, perFrameSet);
-                const auto tParts = std::chrono::steady_clock::now();
-                m2Renderer->renderM2Ribbons(particleCmd, perFrameSet);
-                const auto tParticles = std::chrono::steady_clock::now();
-                if (particleCmd != cmd) vkEndCommandBuffer(particleCmd);
+                m2Renderer->render(cmd, perFrameSet, *camera, blend, cutout, foliage, specializeLeaves);
+                if (foliage) vkEndCommandBuffer(foliage);
+                if (cutout) vkEndCommandBuffer(cutout);
+                const auto models = Clock::now();
+                VkCommandBuffer effects = blend ? blend : cmd;
+                m2Renderer->renderSmokeParticles(effects, perFrameSet);
+                modelMs = elapsedMs(begin, models);
+                smokeMs = elapsedMs(models, Clock::now());
+                if (!apart) recordParticles(effects);
+                else if (!splitParticles) recordApart();
+                if (blend) vkEndCommandBuffer(blend);
                 vkEndCommandBuffer(cmd);
-
-                // This worker is the critical path of renderWorld, and the
-                // model pass inside it accounts for barely a fifth of what it
-                // takes: the cull, the sort and the draw recording together
-                // measure half a millisecond against the three this returns.
-                // So the rest is timed too - the particles and ribbons that
-                // share the buffer, and ending the buffer itself, which on
-                // this driver is where a secondary is actually encoded.
-                static const bool prof = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
-                if (prof) {
-                    static auto lastSaid = std::chrono::steady_clock::now();
-                    const auto tEnd = std::chrono::steady_clock::now();
-                    if (tEnd - lastSaid > std::chrono::seconds(10)) {
-                        lastSaid = tEnd;
-                        const auto ms = [](auto a, auto b) {
-                            return std::chrono::duration<double, std::milli>(b - a).count();
-                        };
-                        LOG_WARNING("  m2 worker: begin ", ms(t0, tBegin),
-                                    "ms, models ", ms(tBegin, tModels),
-                                    "ms, smoke ", ms(tModels, tSmoke),
-                                    "ms, particles ", ms(tSmoke, tParts),
-                                    "ms, ribbons ", ms(tParts, tParticles),
-                                    "ms, endCommandBuffer ", ms(tParticles, tEnd), "ms");
-                    }
-                }
-                return std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now() - t0).count();
+                return elapsedMs(start, Clock::now());
             });
         }
 
@@ -3753,22 +3810,75 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         // Guard with try-catch: future::get() re-throws any exception from the
         // async task. Without this, a single bad_alloc in a render worker would
         // propagate as an unhandled exception and terminate the process.
+        [[maybe_unused]] const auto waitStart = Clock::now();
         try { if (terrainFuture.valid()) lastTerrainRenderMs = terrainFuture.get(); }
         catch (const std::exception& e) { LOG_ERROR("Terrain render worker: ", e.what()); }
-        try { if (wmoFuture.valid()) lastWMORenderMs = wmoFuture.get(); }
+        try {
+            if (wmoFuture.valid()) {
+                lastWMORenderMs = wmoFuture.get();
+                wmoReady = true;
+            }
+        }
         catch (const std::exception& e) { LOG_ERROR("WMO render worker: ", e.what()); }
-        try { if (m2Future.valid()) lastM2RenderMs = m2Future.get(); }
+        try {
+            if (m2Future.valid()) {
+                lastM2RenderMs = m2Future.get();
+                m2Ready = true;
+                particlesReady = apart && !splitParticles;
+            }
+        }
         catch (const std::exception& e) { LOG_ERROR("M2 render worker: ", e.what()); }
-        try { if (charFuture.valid()) (void)charFuture.get(); }
+        try {
+            if (particleFuture.valid()) {
+                particleWorkerMs = particleFuture.get();
+                particlesReady = true;
+            }
+        } catch (const std::exception& e) { LOG_ERROR("Particle render worker: ", e.what()); }
+        try { if (charFuture.valid()) charMs = charFuture.get(); }
         catch (const std::exception& e) { LOG_ERROR("Character render worker: ", e.what()); }
-        try { if (postFuture.valid()) (void)postFuture.get(); }
+        try { if (postFuture.valid()) postMs = postFuture.get(); }
         catch (const std::exception& e) { LOG_ERROR("Post render worker: ", e.what()); }
 
         // prepareRender() does the GPU allocations that are not thread-safe, so it runs
         // on the main thread and is not covered by the worker timings. Name the culprit
         // when a frame runs long instead of leaving renderWorld as one opaque number.
         const double prepTotalMs = prepWmoMs + prepM2Ms + prepCharMs;
-        const double worstWorkerMs = std::max({lastTerrainRenderMs, lastWMORenderMs, lastM2RenderMs});
+        const double worstWorkerMs = std::max({lastTerrainRenderMs, lastWMORenderMs, lastM2RenderMs,
+                                               particleWorkerMs, charMs, postMs});
+#ifdef WOWEE_VR
+        if (vrEyePass_ && xr::trace.id) {
+            const auto done = Clock::now();
+            auto& t = xr::trace;
+            t.recordMs += elapsedMs(renderStart, done);
+            t.workerWaitMs += elapsedMs(waitStart, done);
+            t.terrainMs += lastTerrainRenderMs;
+            t.wmoMs += lastWMORenderMs;
+            t.m2Ms += lastM2RenderMs;
+            t.charMs += charMs;
+            t.postMs += postMs;
+            t.particleWorkerMs += particleWorkerMs;
+            t.modelMs += modelMs;
+            t.particleMs += particleMs;
+            t.considered += particleStats.considered;
+            t.rejected += particleStats.rejected;
+            t.written += particleStats.written;
+            t.runs += particleStats.runs;
+            t.split = splitParticles;
+            // Counters refer to the last recorded eye. Read after worker joins.
+            if (drawTerrain) t.terrainChunks += terrainRenderer->getRenderedChunkCount();
+            if (wmoReady) t.wmoDraws += wmoRenderer->getDrawCallCount();
+            if (m2Ready) {
+                t.m2Draws += m2Renderer->getDrawCallCount();
+                t.leafDraws += m2Renderer->leafDraws();
+                t.specializedDraws += m2Renderer->specializedDraws();
+                const auto& rooms = m2Renderer->roomStats();
+                t.roomTests += rooms.tested;
+                t.roomShown += rooms.shown;
+                t.floorTests += rooms.floors;
+                t.m2CullMs += rooms.cullMs;
+            }
+        }
+#endif
 
         // The same breakdown on a timer, not only when a frame runs long.
         //
@@ -3777,12 +3887,15 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         // spends here decides the frame as much as any pass does - and the
         // 40ms threshold below only ever speaks when something has already
         // gone wrong. This says where the steady state goes.
-        static const bool frameProfile = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
         if (frameProfile) {
             static auto lastSaid = std::chrono::steady_clock::now();
             const auto sayNow = std::chrono::steady_clock::now();
             if (sayNow - lastSaid > std::chrono::seconds(10)) {
                 lastSaid = sayNow;
+                LOG_WARNING("  m2 worker: models ", modelMs, "ms, smoke ", smokeMs,
+                            "ms, particles ", particleMs, "ms, ribbons ", ribbonMs,
+                            "ms, separate worker ", particleWorkerMs, "ms, rejected ",
+                            particleStats.rejected, "/", particleStats.considered);
                 LOG_WARNING("  renderWorld: prepare ", prepTotalMs,
                             "ms (wmo ", prepWmoMs, " m2 ", prepM2Ms,
                             " char ", prepCharMs, "), workers terrain ",
@@ -3800,6 +3913,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                         "ms (wmo=", prepWmoMs, " m2=", prepM2Ms, " char=", prepCharMs,
                         ") workers: terrain=", lastTerrainRenderMs,
                         " wmo=", lastWMORenderMs, " m2=", lastM2RenderMs,
+                        " particles=", particleWorkerMs, " char=", charMs, " post=", postMs,
                         // Terrain is usually the critical path here, and its cost
                         // is one descriptor bind plus one draw per surviving
                         // chunk - so the counts say whether a slow frame is draw
@@ -3813,69 +3927,52 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
         }
 
         // --- Execute all secondary buffers in correct draw order ---
-        VkCommandBuffer validCmds[8];
-        const char* validLabels[8];
+        VkCommandBuffer validCmds[NUM_SECONDARIES];
         uint32_t numCmds = 0;
-        // Terrain first, then the sky. Every sky layer sits on the far plane
-        // and depth-tests against what is already there, so drawing it after
-        // the ground skips the clouds' noise on every pixel a hill covers,
-        // which outdoors is most of them. Only the terrain goes ahead of it:
-        // it is the one pass that is opaque throughout. Buildings carry
-        // blended windows and doodads carry leaves and particles, and blended
-        // pixels leave no depth behind, so a sky drawn after them would paint
-        // over whichever of them stood against it.
-        const auto queue = [&](VkCommandBuffer buffer, const char* label) {
-            validLabels[numCmds] = label;
-            validCmds[numCmds++] = buffer;
+        // Draw depth-writing walls before the far-plane sky. Blended
+        // materials and glass stay after it in their original relative order.
+        const auto append = [&](uint32_t kind) {
+#ifdef WOWEE_VR
+            if (vrEyePass_) vrWorldKinds_[numCmds] = kind;
+#endif
+            validCmds[numCmds++] = secondaryCmds_[kind][frameIdx];
         };
-        if (drawTerrain || drawGrass)
-            queue(secondaryCmds_[SEC_TERRAIN][frameIdx], "terrain");
-        queue(secondaryCmds_[SEC_SKY][frameIdx], "sky");
-        if (wmoRenderer && camera && !skipWMO)
-            queue(secondaryCmds_[SEC_WMO][frameIdx], "wmo");
-        queue(secondaryCmds_[SEC_SELECTION][frameIdx], "selection");
-        queue(secondaryCmds_[SEC_CHARS][frameIdx], "characters");
-        if (m2Renderer && camera && !skipM2)
-            queue(secondaryCmds_[SEC_M2][frameIdx], "m2");
-        queue(secondaryCmds_[SEC_POST][frameIdx], "water/effects");
+        if (drawTerrain || drawGrass) append(SEC_TERRAIN);
+        if (wmoReady && earlyWmo) append(SEC_WMO);
+        append(SEC_SKY);
+        if (wmoReady) append(earlyWmo ? SEC_WMO_BLEND : SEC_WMO);
+#ifdef WOWEE_VR
+        if (vrEyePass_ && xr::trace.id) xr::trace.earlyWmo = wmoReady && earlyWmo;
+#endif
+        append(SEC_SELECTION);
+        append(SEC_CHARS);
+        if (m2Ready) {
+            append(SEC_M2);
+#ifdef WOWEE_VR
+            if (vrSplitM2_) {
+                append(SEC_M2_CUTOUT);
+                append(SEC_M2_FOLIAGE);
+            }
+            if (vrGpuDetail_) append(SEC_M2_BLEND);
+#endif
+        }
+        append(SEC_POST);
 
 #ifdef WOWEE_VR
         // Kept for the second eye; see Renderer::vrRenderEyes.
         if (vrEyePass_) {
-            if (vrParticlesApart_ && m2Renderer && camera && !skipM2) vrParticlesCmd_ = secondaryCmds_[SEC_PARTICLES][frameIdx];
+            if (particlesReady) vrParticlesCmd_ = secondaryCmds_[SEC_PARTICLES][frameIdx];
             vrWorldCmdCount_ = numCmds;
             vrWorldSelectionAt_ = UINT32_MAX;
             for (uint32_t i = 0; i < numCmds; ++i) {
                 vrWorldCmds_[i] = validCmds[i];
-                if (validCmds[i] == secondaryCmds_[SEC_SELECTION][frameIdx]) vrWorldSelectionAt_ = i;
+                if (vrWorldKinds_[i] == SEC_SELECTION) vrWorldSelectionAt_ = i;
             }
         }
+        if (vrGpuDetail_) vrProfileWorld(0, VK_NULL_HANDLE);
+        else
 #endif
-
-        // One at a time, with a mark after each.
-        //
-        // Batched, the whole world was a single gap in the timeline and its
-        // 43 of 48 milliseconds could not be attributed to a pass. The
-        // secondaries execute in this order either way; issuing them
-        // separately costs six calls on the CPU and nothing on the GPU, and
-        // buys the breakdown that says which pass to look at. The marks are
-        // written from the primary buffer, so the threads that recorded the
-        // secondaries never touch the shared mark counter.
-        for (uint32_t i = 0; i < numCmds; ++i) {
-            vkCmdExecuteCommands(currentCmd, 1, &validCmds[i]);
-            if (vkCtx) vkCtx->gpuMark(currentCmd, validLabels[i]);
-        }
-        // The world, as one mark.
-        //
-        // Every pass inside it is marked on the single-threaded path below and
-        // none of them are here, because these were recorded into secondary
-        // buffers. So on the path this machine actually takes, the next mark
-        // after shadows was post-process - and the gap to it, which is the
-        // whole scene, was being read as the cost of post-processing. 46 of a
-        // 50ms frame landed under a label that did not earn it.
-        // ...and the whole of it, for the one-line answer.
-        if (vkCtx) vkCtx->gpuMark(currentCmd, "world total");
-
+        if (numCmds) vkCmdExecuteCommands(currentCmd, numCmds, validCmds);
     } else {
         // ── Fallback: single-threaded inline recording (original path) ──
 
@@ -3989,6 +4086,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
     // brightness applied to the water compounded through the loop and pumped.
     if (waterDrawsInContinuePass() && camera) {
         vkCmdEndRenderPass(currentCmd);
+        if (parallelRecordingEnabled_) vkCtx->gpuMark(currentCmd, "world total");
 
         VkImage sceneColor = VK_NULL_HANDLE;
         VkImage sceneDepth = VK_NULL_HANDLE;
@@ -4906,7 +5004,6 @@ bool Renderer::createSecondaryCommandResources() {
     allocInfo.commandBufferCount = 1;
 
     // Each concurrently recorded worker secondary owns a dedicated command pool.
-    const uint32_t workerSecondaries[] = { SEC_TERRAIN, SEC_WMO, SEC_CHARS, SEC_M2, SEC_POST };
     for (uint32_t w = 0; w < NUM_WORKERS; ++w) {
         allocInfo.commandPool = workerCmdPools_[w];
         for (uint32_t f = 0; f < MAX_FRAMES; ++f) {
@@ -4916,15 +5013,6 @@ bool Renderer::createSecondaryCommandResources() {
             }
         }
     }
-    // The particles apart (SEC_PARTICLES) are recorded by the M2 worker.
-    allocInfo.commandPool = workerCmdPools_[3];
-    for (uint32_t f = 0; f < MAX_FRAMES; ++f) {
-        if (vkAllocateCommandBuffers(device, &allocInfo, &secondaryCmds_[SEC_PARTICLES][f]) != VK_SUCCESS) {
-            LOG_ERROR("Failed to allocate the particle secondary buffer f=", f);
-            return false;
-        }
-    }
-
     for (uint32_t w = 0; w < NUM_SHADOW_SECONDARIES; ++w) {
         allocInfo.commandPool = workerCmdPools_[w];
         for (uint32_t f = 0; f < MAX_FRAMES; ++f) {

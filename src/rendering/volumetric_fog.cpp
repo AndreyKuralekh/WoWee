@@ -501,6 +501,7 @@ void VolumetricFog::record(VkCommandBuffer cmd, uint32_t frame, VkDescriptorSet 
                   (size_.y + kInjectGroup - 1) / kInjectGroup,
                   (size_.z + kInjectGroup - 1) / kInjectGroup);
 
+    if (in.injectMark) ctx_->gpuMark(cmd, in.injectMark);
     VkMemoryBarrier2 cells{.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     cells.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
     cells.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;

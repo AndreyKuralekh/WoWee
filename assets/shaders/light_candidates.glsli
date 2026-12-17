@@ -1,0 +1,25 @@
+// See rendering/light_slabs.hpp. Two adjacent slabs share one std140 slot.
+// Clamping also covers positions outside the grid, including distant lights.
+uvec2 slabMask(int index) {
+    uvec4 pair = lightSlabs[index >> 1];
+    return (index & 1) == 0 ? pair.xy : pair.zw;
+}
+
+uvec2 lightCandidates(vec3 pos) {
+    vec3 cell = (pos - lightOriginStep.xyz) * lightOriginStep.w + 16.0;
+    ivec3 p = ivec3(clamp(cell, 0.0, 31.0));
+    return slabMask(p.x) & slabMask(32 + p.y) & slabMask(64 + p.z);
+}
+
+// Consume the original indices in ascending order. The two words also
+// index room halo exceptions, so candidates must never be renumbered.
+int nextLight(inout uvec2 mask) {
+    if (mask.x != 0u) {
+        int i = findLSB(mask.x);
+        mask.x &= mask.x - 1u;
+        return i;
+    }
+    int i = 32 + findLSB(mask.y);
+    mask.y &= mask.y - 1u;
+    return i;
+}

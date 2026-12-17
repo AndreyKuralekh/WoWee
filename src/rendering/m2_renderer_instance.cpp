@@ -413,9 +413,7 @@ bool M2Renderer::clockMatters(const M2Instance& instance) {
            !model->ribbonEmitters.empty();
 }
 
-void M2Renderer::rebuildAuxIndices() {
-    // Rebuild the lightweight auxiliary index vectors (smoke, portal, etc.)
-    // These are small vectors of indices that are rebuilt cheaply.
+void M2Renderer::clearAuxIndices() {
     smokeInstanceIndices_.clear();
     portalInstanceIndices_.clear();
     animatedInstanceIndices_.clear();
@@ -423,18 +421,31 @@ void M2Renderer::rebuildAuxIndices() {
     particleInstanceIndices_.clear();
     timedInstanceIndices_.clear();
     lightInstanceIndices_.clear();
-    for (size_t i = 0; i < instances.size(); i++) {
-        auto& ri = instances[i];
-        if (ri.cachedIsSmoke) smokeInstanceIndices_.push_back(i);
-        if (ri.cachedIsInstancePortal) portalInstanceIndices_.push_back(i);
-        if (ri.cachedHasParticleEmitters) particleInstanceIndices_.push_back(i);
-        if (clockMatters(ri)) timedInstanceIndices_.push_back(i);
-        if (ri.cachedModel && givesLight(*ri.cachedModel)) lightInstanceIndices_.push_back(i);
-        if (ri.cachedHasAnimation && !ri.cachedDisableAnimation)
-            animatedInstanceIndices_.push_back(i);
-        else if (ri.cachedHasParticleEmitters)
-            particleOnlyInstanceIndices_.push_back(i);
+    ribbonInstanceIndices_.clear();
+    waterVegetationIndices_.clear();
+}
+
+// Use the same classification on insertion, swap removal and spatial rebuild.
+void M2Renderer::appendAuxIndices(size_t i) {
+    const auto& inst = instances[i];
+    if (inst.cachedIsSmoke) smokeInstanceIndices_.push_back(i);
+    if (inst.cachedIsInstancePortal) portalInstanceIndices_.push_back(i);
+    if (inst.cachedHasParticleEmitters) particleInstanceIndices_.push_back(i);
+    if (clockMatters(inst)) timedInstanceIndices_.push_back(i);
+    if (const auto* model = inst.cachedModel) {
+        if (givesLight(*model)) lightInstanceIndices_.push_back(i);
+        if (!model->ribbonEmitters.empty()) ribbonInstanceIndices_.push_back(i);
+        if (model->isWaterVegetation) waterVegetationIndices_.push_back(i);
     }
+    if (inst.cachedHasAnimation && !inst.cachedDisableAnimation)
+        animatedInstanceIndices_.push_back(i);
+    else if (inst.cachedHasParticleEmitters)
+        particleOnlyInstanceIndices_.push_back(i);
+}
+
+void M2Renderer::rebuildAuxIndices() {
+    clearAuxIndices();
+    for (size_t i = 0; i < instances.size(); ++i) appendAuxIndices(i);
 }
 
 void M2Renderer::setInstanceIsGameObject(uint32_t instanceId, bool isGameObject) {
@@ -711,13 +722,7 @@ void M2Renderer::clear() {
     for (auto& ids : cullSubmittedIds_) ids.clear();
     for (auto& ids : cullReadableIds_) ids.clear();
     smokeParticles.clear();
-    smokeInstanceIndices_.clear();
-    portalInstanceIndices_.clear();
-    animatedInstanceIndices_.clear();
-    particleOnlyInstanceIndices_.clear();
-    particleInstanceIndices_.clear();
-    timedInstanceIndices_.clear();
-    lightInstanceIndices_.clear();
+    clearAuxIndices();
     smokeEmitAccum = 0.0f;
 
     // Clear texture cache so stale textures don't block loads for the next
@@ -748,13 +753,7 @@ void M2Renderer::clearInstances() {
     instanceDedupMap_.clear();
     for (auto& ids : cullSubmittedIds_) ids.clear();
     for (auto& ids : cullReadableIds_) ids.clear();
-    smokeInstanceIndices_.clear();
-    portalInstanceIndices_.clear();
-    animatedInstanceIndices_.clear();
-    particleOnlyInstanceIndices_.clear();
-    particleInstanceIndices_.clear();
-    timedInstanceIndices_.clear();
-    lightInstanceIndices_.clear();
+    clearAuxIndices();
     smokeParticles.clear();
     smokeEmitAccum = 0.0f;
 }
@@ -777,13 +776,7 @@ void M2Renderer::rebuildSpatialIndex() {
     boneSeedInstanceByModel_.clear();
     instanceDedupMap_.clear();
     instanceIndexById.reserve(instances.size());
-    smokeInstanceIndices_.clear();
-    portalInstanceIndices_.clear();
-    animatedInstanceIndices_.clear();
-    particleOnlyInstanceIndices_.clear();
-    particleInstanceIndices_.clear();
-    timedInstanceIndices_.clear();
-    lightInstanceIndices_.clear();
+    clearAuxIndices();
 
     for (size_t i = 0; i < instances.size(); i++) {
         auto& inst = instances[i];
@@ -802,25 +795,7 @@ void M2Renderer::rebuildSpatialIndex() {
             instanceDedupMap_[dk] = inst.id;
         }
 
-        if (inst.cachedIsSmoke) {
-            smokeInstanceIndices_.push_back(i);
-        }
-        if (inst.cachedIsInstancePortal) {
-            portalInstanceIndices_.push_back(i);
-        }
-        if (inst.cachedHasParticleEmitters) {
-            particleInstanceIndices_.push_back(i);
-        }
-        if (clockMatters(inst)) timedInstanceIndices_.push_back(i);
-        if (inst.cachedModel && givesLight(*inst.cachedModel)) {
-            lightInstanceIndices_.push_back(i);
-        }
-        if (inst.cachedHasAnimation && !inst.cachedDisableAnimation) {
-            animatedInstanceIndices_.push_back(i);
-        } else if (inst.cachedHasParticleEmitters) {
-            particleOnlyInstanceIndices_.push_back(i);
-        }
-
+        appendAuxIndices(i);
         insertBounds(spatialGrid, inst.worldBoundsMin, inst.worldBoundsMax, inst.id);
     }
     spatialIndexDirty_ = false;
@@ -1844,6 +1819,7 @@ void M2Renderer::recreatePipelines() {
     // Destroy old main-pass pipelines (NOT shadow, NOT pipeline layouts)
     destroy(device, opaquePipeline_);
     destroy(device, cutoutPipeline_);
+    destroy(device, leafPipeline_);
     destroy(device, alphaTestPipeline_);
     destroy(device, alphaPipeline_);
     destroy(device, alphaDepthPipeline_);

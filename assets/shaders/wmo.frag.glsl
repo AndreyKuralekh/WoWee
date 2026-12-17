@@ -20,6 +20,8 @@ layout(set = 0, binding = 0) uniform PerFrame {
     mat4 rtViewProj;
     vec4 rtCameraPos;
     vec4 rtParams;
+    vec4 lightOriginStep;
+    uvec4 lightSlabs[48];
 };
 
 #include "rt_lighting.glsli"
@@ -82,42 +84,8 @@ float sampleShadowPCF(sampler2DShadow smap, vec3 coords) {
     return shadow / 9.0;
 }
 
-vec3 localLightContribution(vec3 pos, vec3 normal, vec3 albedo, bool interior, bool room) {
-    vec3 sum = vec3(0.0);
-    // Fire lights (the headset's, TASK_10) are meta.y..z of the list. An
-    // interior already has its fire's light baked into its vertex colour, so
-    // it takes only part of them - meta.w thousandths - for the warmth and the
-    // flicker, rather than a second full light over the baked one.
-    float interiorFireShare = float(localLightMeta.w) / 1000.0;
-    for (int i = 0; i < min(localLightMeta.x, 64); ++i) {
-        vec3 toLight = localLightPosRadius[i].xyz - pos;
-        float radius = localLightPosRadius[i].w;
-        // Negative: a light of a model standing in a room. It lights rooms
-        // only - a candle in the abbey's window niche lit the stone outside.
-        bool roomLight = radius < 0.0;
-        if (roomLight) {
-            if (!room) continue;
-            radius = -radius;
-        }
-        // Rejected on the squared distance, before the square root and the
-        // divide: most of the sixty-four are out of range of any one pixel,
-        // and this is what each of them costs.
-        float distSq = dot(toLight, toLight);
-        if (radius <= 0.0 || distSq >= radius * radius) continue;
-        float dist = sqrt(distSq);
-        vec3 lightVector = toLight / max(dist, 0.001);
-        float attenuation = 1.0 - dist / radius;
-        attenuation *= attenuation;
-        float wrappedDiffuse = 0.22 + 0.78 * max(dot(normal, lightVector), 0.0);
-        // A room's candles are baked into its walls just as its fires are.
-        float share = (interior && ((roomLight && isTransportRoom == 0) ||
-                                    (i >= localLightMeta.y && i < localLightMeta.z)))
-                    ? interiorFireShare : 1.0;
-        sum += albedo * localLightColorIntensity[i].rgb *
-               (localLightColorIntensity[i].w * attenuation * wrappedDiffuse * share);
-    }
-    return sum;
-}
+#define WMO_SURFACE
+#include "local_lights.glsli"
 
 // LOD factor from screen-space UV derivatives
 float computeLodFactor() {

@@ -1246,6 +1246,9 @@ register_test_target(test_anim_capability)
 # ── test_indoor_shadows ──────────────────────────────────────
 wowee_add_test(test_indoor_shadows
     SOURCES test_indoor_shadows.cpp)
+if(TARGET Vulkan::Vulkan)
+    target_link_libraries(test_indoor_shadows PRIVATE Vulkan::Vulkan)
+endif()
 
 # ── test_zone_ambience ─────────────────────────────────────────
 wowee_add_test(test_zone_ambience

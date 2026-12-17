@@ -1,5 +1,6 @@
 #include "core/entity_spawner.hpp"
 #include "core/helm_visual.hpp"
+#include "core/env_flag.hpp"
 #include "core/geoset_rules.hpp"
 #include "core/character_paths.hpp"
 #include "pipeline/char_sections.hpp"
@@ -77,115 +78,44 @@ uint16_t selectHairScalpGeoset(const std::unordered_map<uint32_t, uint16_t>& hai
 }
 } // namespace
 
-void EntitySpawner::spawnOnlinePlayer(uint64_t guid,
-                                    uint8_t raceId,
-                                    uint8_t genderId,
-                                    uint32_t appearanceBytes,
-                                    uint8_t facialFeatures,
-                                    float x, float y, float z, float orientation) {
-    if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_ || !assetManager_->isInitialized()) return;
-    if (playerInstances_.count(guid)) return;
-
-    // Skip local player - already spawned as the main character
-    if (gameHandler_) {
-        uint64_t localGuid = gameHandler_->getPlayerGuid();
-        uint64_t activeGuid = gameHandler_->getActiveCharacterGuid();
-        if ((localGuid != 0 && guid == localGuid) ||
-            (activeGuid != 0 && guid == activeGuid) ||
-            (spawnedPlayerGuid_ != 0 && guid == spawnedPlayerGuid_)) {
-            return;
-        }
-    }
-    auto* charRenderer = renderer_->getCharacterRenderer();
-
-    // Base geometry model: cache by (race, gender)
-    uint32_t cacheKey = (static_cast<uint32_t>(raceId) << 8) | static_cast<uint32_t>(genderId & 0xFF);
-    uint32_t modelId = 0;
-    auto itCache = playerModelCache_.find(cacheKey);
-    if (itCache != playerModelCache_.end()) {
-        modelId = itCache->second;
-        if (!charRenderer->getModelData(modelId)) {
-            LOG_WARNING("spawnOnlinePlayer: cached player model missing after world reload, reloading modelId=",
-                        modelId, " race=", static_cast<int>(raceId),
-                        " gender=", static_cast<int>(genderId));
-            playerTextureSlotsByModelId_.erase(modelId);
-            playerModelCache_.erase(itCache);
-            modelId = 0;
-        }
-    }
-    if (modelId == 0) {
-        game::Race race = static_cast<game::Race>(raceId);
-        game::Gender gender = (genderId == 1) ? game::Gender::FEMALE : game::Gender::MALE;
-        std::string m2Path = game::getPlayerModelPath(race, gender);
-        if (m2Path.empty()) {
-            LOG_WARNING("spawnOnlinePlayer: unknown race/gender for guid 0x", std::hex, guid, std::dec,
-                        " race=", static_cast<int>(raceId), " gender=", static_cast<int>(genderId));
-            return;
-        }
-
-        auto m2Data = assetManager_->readFile(m2Path);
-        if (m2Data.empty()) {
-            LOG_WARNING("spawnOnlinePlayer: failed to read M2: ", m2Path);
-            return;
-        }
-
-        pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-        if (model.vertices.empty()) {
-            LOG_WARNING("spawnOnlinePlayer: failed to parse M2: ", m2Path);
-            return;
-        }
-
-        // Skin file (only for WotLK M2s - vanilla has embedded skin)
-        std::string skinPath = pipeline::skinPathForM2(m2Path);
-        auto skinData = assetManager_->readFile(skinPath);
-        if (!skinData.empty() && model.version >= 264) {
-            pipeline::M2Loader::loadSkin(skinData, model);
-        }
-
-        // After skin loading, full model must be valid (vertices + indices)
-        if (!model.isValid()) {
-            LOG_WARNING("spawnOnlinePlayer: failed to load skin for M2: ", m2Path);
-            return;
-        }
-
-        // Only the three animations a standing player needs. Loading every
-        // external sequence of a character model stalls the frame.
-        pipeline::loadExternalAnimations(
-            *assetManager_, m2Path, m2Data, model,
-            {rendering::anim::STAND, rendering::anim::WALK, rendering::anim::RUN});
-
-        modelId = nextPlayerModelId_++;
-        if (!charRenderer->loadModel(std::move(model), modelId)) {
-            LOG_WARNING("spawnOnlinePlayer: failed to load model to GPU: ", m2Path);
-            return;
-        }
-
-        playerModelCache_[cacheKey] = modelId;
+static std::shared_ptr<pipeline::M2Model> decodePlayerModel(pipeline::AssetManager& assets,
+                                                           const std::string& m2Path) {
+    auto m2Data = assets.readFile(m2Path);
+    if (m2Data.empty()) {
+        LOG_WARNING("spawnOnlinePlayer: failed to read M2: ", m2Path);
+        return {};
     }
 
-    // Determine texture slots once per model
-    {
-        auto [slotIt, inserted] = playerTextureSlotsByModelId_.try_emplace(modelId);
-        if (inserted) {
-            PlayerTextureSlots slots;
-            if (const auto* md = charRenderer->getModelData(modelId)) {
-                for (size_t ti = 0; ti < md->textures.size(); ti++) {
-                    uint32_t t = md->textures[ti].type;
-                    if (t == 1 && slots.skin < 0) slots.skin = static_cast<int>(ti);
-                    else if (t == 6 && slots.hair < 0) slots.hair = static_cast<int>(ti);
-                    else if (t == 8 && slots.skinExtra < 0) slots.skinExtra = static_cast<int>(ti);
-                }
-            }
-            slotIt->second = slots;
-        }
+    pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
+    if (model.vertices.empty()) {
+        LOG_WARNING("spawnOnlinePlayer: failed to parse M2: ", m2Path);
+        return {};
     }
 
-    // Create instance at server position
-    glm::vec3 renderPos = core::coords::canonicalToRender(glm::vec3(x, y, z));
-    float renderYaw = orientation + glm::radians(90.0f);
-    uint32_t instanceId = charRenderer->createInstance(modelId, renderPos, glm::vec3(0.0f, 0.0f, renderYaw), 1.0f);
-    if (instanceId == 0) return;
+    // Skin file (only for WotLK M2s - vanilla has embedded skin)
+    std::string skinPath = pipeline::skinPathForM2(m2Path);
+    if (model.version >= 264) {
+        auto skinData = assets.readFile(skinPath);
+        if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
+    }
 
+    // After skin loading, full model must be valid (vertices + indices)
+    if (!model.isValid()) {
+        LOG_WARNING("spawnOnlinePlayer: failed to load skin for M2: ", m2Path);
+        return {};
+    }
+
+    // Only the three animations a standing player needs. Loading every
+    // external sequence of a character model stalls the frame.
+    pipeline::loadExternalAnimations(
+        assets, m2Path, m2Data, model,
+        {rendering::anim::STAND, rendering::anim::WALK, rendering::anim::RUN});
+
+    return std::make_shared<pipeline::M2Model>(std::move(model));
+}
+
+EntitySpawner::PlayerSkin EntitySpawner::preparePlayerSkin(pipeline::AssetManager& assets,
+        uint8_t raceId, uint8_t genderId, uint32_t appearanceBytes) {
     // The character's textures, through the one reader in
     // pipeline/char_sections.hpp - the same scan the local player, the NPCs and
     // the portrait use. This path used to carry a fourth copy of it, and the
@@ -195,13 +125,12 @@ void EntitySpawner::spawnOnlinePlayer(uint64_t guid,
     const std::string defaultSkin = defaultBodySkinPath(raceId, genderId);
     const std::string pelvisPath = defaultPelvisPath(raceId, genderId);
     const AppearanceBytes look = unpackAppearanceBytes(appearanceBytes);
-    const uint8_t hairStyleId = look.hairStyleId;
 
-    std::string bodySkinPath = defaultSkin;
-    std::string skinExtraPath, hairTexturePath, faceLowerPath, faceUpperPath;
-    std::vector<std::string> underwearPaths;
+    PlayerSkin result;
+    auto& [bodySkinPath, skinExtraPath, hairTexturePath, faceLowerPath, faceUpperPath, underwearPaths, images] = result;
+    bodySkinPath = defaultSkin;
 
-    if (auto charSectionsDbc = assetManager_->loadDBC("CharSections.dbc");
+    if (auto charSectionsDbc = assets.loadDBC("CharSections.dbc");
         charSectionsDbc && charSectionsDbc->isLoaded()) {
         const auto* csL = pipeline::getActiveDBCLayout()
             ? pipeline::getActiveDBCLayout()->getLayout("CharSections") : nullptr;
@@ -222,7 +151,7 @@ void EntitySpawner::spawnOnlinePlayer(uint64_t guid,
             [](const std::string& path, void* ctx) {
                 return static_cast<pipeline::AssetManager*>(ctx)->fileExists(path);
             },
-            assetManager_);
+            &assets);
 
         if (!sections.bodySkin.empty()) bodySkinPath = sections.bodySkin;
         skinExtraPath = sections.skinExtra;
@@ -246,6 +175,133 @@ void EntitySpawner::spawnOnlinePlayer(uint64_t guid,
         }
     }
 
+    for (const auto* path : {&bodySkinPath, &skinExtraPath, &hairTexturePath, &faceLowerPath, &faceUpperPath})
+        decodePlayerImage(assets, images, *path);
+    for (const auto& path : underwearPaths) decodePlayerImage(assets, images, path);
+    if (skinExtraPath.empty() && underwearPaths.empty()) decodePlayerImage(assets, images, pelvisPath);
+    return result;
+}
+
+EntitySpawner::PlayerSpawnResult EntitySpawner::trySpawnOnlinePlayer(const PendingPlayerSpawn& spawn) {
+    const auto& [guid, raceId, genderId, appearanceBytes, facialFeatures, x, y, z, orientation] = spawn;
+    if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_ || !assetManager_->isInitialized()) return PlayerSpawnResult::Skipped;
+    if (playerInstances_.count(guid)) return PlayerSpawnResult::Skipped;
+
+    // Skip local player - already spawned as the main character
+    if (gameHandler_) {
+        uint64_t localGuid = gameHandler_->getPlayerGuid();
+        uint64_t activeGuid = gameHandler_->getActiveCharacterGuid();
+        if ((localGuid != 0 && guid == localGuid) ||
+            (activeGuid != 0 && guid == activeGuid) ||
+            (spawnedPlayerGuid_ != 0 && guid == spawnedPlayerGuid_)) {
+            return PlayerSpawnResult::Skipped;
+        }
+    }
+    auto* charRenderer = renderer_->getCharacterRenderer();
+
+    const auto race = static_cast<game::Race>(raceId);
+    const auto gender = genderId == 1 ? game::Gender::FEMALE : game::Gender::MALE;
+    const uint32_t cacheKey = playerModelKey(race, gender);
+    uint32_t modelId = 0;
+    auto itCache = playerModelCache_.find(cacheKey);
+    if (itCache != playerModelCache_.end()) {
+        modelId = itCache->second;
+        if (!charRenderer->getModelData(modelId)) {
+            LOG_WARNING("spawnOnlinePlayer: cached player model missing after world reload, reloading modelId=",
+                        modelId, " race=", static_cast<int>(raceId),
+                        " gender=", static_cast<int>(genderId));
+            playerTextureSlotsByModelId_.erase(modelId);
+            playerModelCache_.erase(itCache);
+            modelId = 0;
+        }
+    }
+    if (modelId == 0) {
+        std::string m2Path = game::getPlayerModelPath(race, gender);
+        if (m2Path.empty()) {
+            LOG_WARNING("spawnOnlinePlayer: unknown race/gender for guid 0x", std::hex, guid, std::dec,
+                        " race=", static_cast<int>(raceId), " gender=", static_cast<int>(genderId));
+            return PlayerSpawnResult::Skipped;
+        }
+
+        // A busy street often needs the same model for several players. Only
+        // the main thread publishes it to CharacterRenderer and the model cache.
+        PlayerModelLoads::Model model;
+        try {
+            auto decoded = playerModelLoads_.poll(cacheKey, [&] {
+                return std::async(std::launch::async,
+                    [assets = assetManager_, m2Path] { return decodePlayerModel(*assets, m2Path); });
+            });
+            if (!decoded) return PlayerSpawnResult::Waiting;
+            model = std::move(*decoded);
+        } catch (const std::exception& ex) {
+            LOG_WARNING("Player model decode failed for ", m2Path, ": ", ex.what());
+            return PlayerSpawnResult::Skipped;
+        }
+        if (!model) return PlayerSpawnResult::Skipped;
+        modelId = nextPlayerModelId_++;
+        if (!charRenderer->loadModel(std::move(*model), modelId)) {
+            LOG_WARNING("spawnOnlinePlayer: failed to load model to GPU: ", m2Path);
+            return PlayerSpawnResult::Skipped;
+        }
+
+        playerModelCache_[cacheKey] = modelId;
+    }
+
+    // Wait before creating the instance. Only immutable appearance inputs
+    // cross threads, so a despawn can simply remove its pending spawn.
+    PlayerSkin skin;
+    try {
+        auto ready = playerSkinLoads_.poll(playerSkinKey(raceId, genderId, appearanceBytes), [&] {
+            return std::async(std::launch::async, [assets = assetManager_, raceId, genderId, appearanceBytes] {
+                return preparePlayerSkin(*assets, raceId, genderId, appearanceBytes);
+            });
+        });
+        if (!ready) return PlayerSpawnResult::Waiting;
+        skin = std::move(*ready);
+    } catch (const std::exception& ex) {
+        LOG_WARNING("Player skin preparation failed: ", ex.what());
+        return PlayerSpawnResult::Skipped;
+    }
+
+    // Determine texture slots once per model
+    {
+        auto [slotIt, inserted] = playerTextureSlotsByModelId_.try_emplace(modelId);
+        if (inserted) {
+            PlayerTextureSlots slots;
+            if (const auto* md = charRenderer->getModelData(modelId)) {
+                for (size_t ti = 0; ti < md->textures.size(); ti++) {
+                    uint32_t t = md->textures[ti].type;
+                    if (t == 1 && slots.skin < 0) slots.skin = static_cast<int>(ti);
+                    else if (t == 6 && slots.hair < 0) slots.hair = static_cast<int>(ti);
+                    else if (t == 8 && slots.skinExtra < 0) slots.skinExtra = static_cast<int>(ti);
+                }
+            }
+            slotIt->second = slots;
+        }
+    }
+
+    // Create instance at server position
+    glm::vec3 renderPos = core::coords::canonicalToRender(glm::vec3(x, y, z));
+    float renderYaw = orientation + glm::radians(90.0f);
+    uint32_t instanceId = charRenderer->createInstance(modelId, renderPos, glm::vec3(0.0f, 0.0f, renderYaw), 1.0f);
+    if (instanceId == 0) return PlayerSpawnResult::Skipped;
+
+    auto& [bodySkinPath, skinExtraPath, hairTexturePath, faceLowerPath, faceUpperPath, underwearPaths, images] = skin;
+    const auto pelvisPath = defaultPelvisPath(raceId, genderId);
+    const auto hairStyleId = unpackAppearanceBytes(appearanceBytes).hairStyleId;
+    // The first underwear layer can also be a standalone skin-extra texture.
+    // The compositor consumes its input, so retain that one image for reuse.
+    PlayerImages extraImages;
+    if (skinExtraPath.empty() && !underwearPaths.empty() &&
+        playerTextureSlotsByModelId_.at(modelId).skinExtra >= 0) {
+        std::string key = underwearPaths.front();
+        std::replace(key.begin(), key.end(), '/', '\\');
+        std::transform(key.begin(), key.end(), key.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (auto image = images.find(key); image != images.end())
+            extraImages.emplace(key, image->second);
+    }
+    charRenderer->setPredecodedBLPCache(&images);
     // Composite base skin + face + underwear overlays
     rendering::VkTexture* compositeTex = nullptr;
     {
@@ -270,11 +326,15 @@ void EntitySpawner::spawnOnlinePlayer(uint64_t guid,
     // second texture, which the tables the game shipped leave blank - so on a
     // stock model this still falls through to the underwear art it always used.
     rendering::VkTexture* skinExtraTex = nullptr;
-    if (!skinExtraPath.empty()) skinExtraTex = charRenderer->loadTexture(skinExtraPath);
-    else if (!underwearPaths.empty()) skinExtraTex = charRenderer->loadTexture(underwearPaths[0]);
-    else skinExtraTex = charRenderer->loadTexture(pelvisPath);
+    const PlayerTextureSlots& slots = playerTextureSlotsByModelId_.at(modelId);
+    if (slots.skinExtra >= 0) {
+        if (!extraImages.empty()) charRenderer->setPredecodedBLPCache(&extraImages);
+        if (!skinExtraPath.empty()) skinExtraTex = charRenderer->loadTexture(skinExtraPath);
+        else if (!underwearPaths.empty()) skinExtraTex = charRenderer->loadTexture(underwearPaths[0]);
+        else skinExtraTex = charRenderer->loadTexture(pelvisPath);
+    }
+    charRenderer->setPredecodedBLPCache(nullptr);
 
-    const PlayerTextureSlots& slots = playerTextureSlotsByModelId_[modelId];
     if (slots.skin >= 0 && compositeTex) {
         charRenderer->setTextureSlotOverride(instanceId, static_cast<uint16_t>(slots.skin), compositeTex);
     }
@@ -328,11 +388,15 @@ void EntitySpawner::spawnOnlinePlayer(uint64_t guid,
     if (!faceUpperPath.empty()) st.underwearPaths.push_back(faceUpperPath);
     for (const auto& up : underwearPaths) st.underwearPaths.push_back(up);
     onlinePlayerAppearance_[guid] = std::move(st);
+    static const bool profile = envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+    if (profile) LOG_INFO("Remote player skin applied instance=", instanceId);
+    return PlayerSpawnResult::Spawned;
 }
 
-void EntitySpawner::setOnlinePlayerEquipment(uint64_t guid,
-                                          const std::array<uint32_t, 19>& displayInfoIds,
-                                          const std::array<uint8_t, 19>& inventoryTypes) {
+void EntitySpawner::setOnlinePlayerEquipment(const PreparedEquipmentUpdate& result) {
+    const auto guid = result.guid;
+    const auto& displayInfoIds = result.displayInfoIds;
+    const auto& inventoryTypes = result.inventoryTypes;
     if (!renderer_ || !renderer_->getCharacterRenderer() || !assetManager_ || !assetManager_->isInitialized()) return;
 
     // Skip local player - equipment handled by GameScreen::updateCharacterGeosets/Textures
@@ -566,11 +630,6 @@ void EntitySpawner::setOnlinePlayerEquipment(uint64_t guid,
 
     charRenderer->setActiveGeosets(st.instanceId, geosets);
 
-    // --- Helmet and shoulder models ---
-    // HEAD is index 0 and SHOULDERS index 2 in the 19-element equipment array.
-    attachHelmModel(st.instanceId, displayInfoIds[0], st.raceId, st.genderId);
-    attachShoulderModels(st.instanceId, displayInfoIds[2], st.raceId, st.genderId);
-
     // --- Cape texture (group 15 / texture type 2) ---
     // The geoset above enables the cape mesh, but without a texture it renders blank.
     if (hasInvType({16})) {
@@ -643,121 +702,37 @@ void EntitySpawner::setOnlinePlayerEquipment(uint64_t guid,
 
     // --- Textures (skin atlas compositing) ---
 
-    uint32_t texRegionFields[8];
-    pipeline::getItemDisplayInfoTextureFields(*displayInfoDbc, idiL, texRegionFields);
-
-    std::vector<std::pair<int, std::string>> regionLayers;
-    const bool isFemale = (st.genderId == 1);
-
-    for (int s = 0; s < 19; s++) {
-        uint32_t did = displayInfoIds[s];
-        if (did == 0) continue;
-        int32_t recIdx = displayInfoDbc->findRecordById(did);
-        if (recIdx < 0) continue;
-
-        for (int region = 0; region < 8; region++) {
-            std::string texName = displayInfoDbc->getString(
-                static_cast<uint32_t>(recIdx), texRegionFields[region]);
-            if (texName.empty()) continue;
-
-            std::string fullPath = pipeline::resolveItemRegionTexture(
-                *assetManager_, region, texName, isFemale);
-            if (fullPath.empty()) continue;
-
-            regionLayers.emplace_back(region, fullPath);
-        }
-    }
-
     const auto slotsIt = playerTextureSlotsByModelId_.find(st.modelId);
     if (slotsIt == playerTextureSlotsByModelId_.end()) return;
     const PlayerTextureSlots& slots = slotsIt->second;
     if (slots.skin < 0) return;
 
-    rendering::VkTexture* newTex = charRenderer->compositeWithRegions(st.bodySkinPath, st.underwearPaths, regionLayers);
+    rendering::VkTexture* newTex = charRenderer->compositeWithRegions(st.bodySkinPath, st.underwearPaths, result.regionLayers);
     if (newTex) {
         charRenderer->setTextureSlotOverride(st.instanceId, static_cast<uint16_t>(slots.skin), newTex);
     }
 
-    // --- Weapon model attachment ---
-    // Slot indices in the 19-element EquipSlot array:
-    //   15 = MAIN_HAND → attachment 1 (right hand)
-    //   16 = OFF_HAND  → attachment 2 (left hand)
-    struct OnlineWeaponSlot {
-        int slotIndex;
-        uint32_t attachmentId;
-    };
-    // NOLINTBEGIN(modernize-use-designated-initializers) - a table whose
-    // columns are its field names, with the struct in view directly above.
-    static constexpr OnlineWeaponSlot weaponSlots[] = {
-        { 15, 1 },  // MAIN_HAND → right hand
-        { 16, 2 },  // OFF_HAND  → left hand
-    };
-    // NOLINTEND(modernize-use-designated-initializers)
-
-    for (const auto& ws : weaponSlots) {
-        uint32_t weapDisplayId = displayInfoIds[ws.slotIndex];
-        if (weapDisplayId == 0) {
-            charRenderer->detachWeapon(st.instanceId, ws.attachmentId);
-            continue;
-        }
-
-        int32_t recIdx = displayInfoDbc->findRecordById(weapDisplayId);
-        if (recIdx < 0) {
-            charRenderer->detachWeapon(st.instanceId, ws.attachmentId);
-            continue;
-        }
-
-        const auto art = pipeline::readItemDisplayArt(*displayInfoDbc,
-                                                      static_cast<uint32_t>(recIdx));
-        if (art.modelFile.empty()) {
-            charRenderer->detachWeapon(st.instanceId, ws.attachmentId);
-            continue;
-        }
-        const std::string& modelFile = art.modelFile;
-        const std::string& textureName = art.textureName;
-
-        // Try Weapon directory first, then Shield
-        std::string m2Path = "Item\\ObjectComponents\\Weapon\\" + modelFile;
-        pipeline::M2Model weaponModel;
-        if (!loadWeaponM2(m2Path, weaponModel)) {
-            m2Path = "Item\\ObjectComponents\\Shield\\" + modelFile;
-            if (!loadWeaponM2(m2Path, weaponModel)) {
-                charRenderer->detachWeapon(st.instanceId, ws.attachmentId);
-                continue;
-            }
-        }
-
-        // Build texture path
-        std::string texturePath;
-        if (!textureName.empty()) {
-            texturePath = "Item\\ObjectComponents\\Weapon\\" + textureName + ".blp";
-            if (!assetManager_->fileExists(texturePath)) {
-                texturePath = "Item\\ObjectComponents\\Shield\\" + textureName + ".blp";
-                if (!assetManager_->fileExists(texturePath)) texturePath.clear();
-            }
-        }
-
-        uint32_t weaponModelId = nextWeaponModelId_++;
-        charRenderer->attachWeapon(st.instanceId, ws.attachmentId,
-                                   weaponModel, weaponModelId, texturePath);
-    }
+    // The equipment queue applies prepared attachments over subsequent ticks.
 }
 
 void EntitySpawner::despawnPlayer(uint64_t guid) {
+    // A despawn can arrive while the base model or an outfit is decoding.
+    // Keep shared geometry available, but never resurrect the old instance.
+    if (pendingPlayerSpawnGuids_.erase(guid))
+        std::erase_if(pendingPlayerSpawns_, [guid](const auto& s) { return s.guid == guid; });
+    pendingOnlinePlayerEquipment_.erase(guid);
+    cancelPlayerEquipment(guid);
     if (!renderer_ || !renderer_->getCharacterRenderer()) return;
     pendingRemotePlayerMounts_.erase(guid);
     removeRemotePlayerMount(guid);
     auto it = playerInstances_.find(guid);
     if (it == playerInstances_.end()) return;
     auto* charRenderer = renderer_->getCharacterRenderer();
-    // Player composites get a fresh model id per spawn (unlike displayId-keyed
-    // creature models, which stay cached), so free the model with the instance.
-    const uint32_t compositeModelId = charRenderer->getInstanceModelId(it->second);
+    // Appearance belongs to the instance. Its base geometry is shared
+    // with both current and future players until the world is reset.
     charRenderer->removeInstance(it->second);
-    if (compositeModelId != 0) charRenderer->unloadModelIfUnused(compositeModelId);
     playerInstances_.erase(it);
     onlinePlayerAppearance_.erase(guid);
-    pendingOnlinePlayerEquipment_.erase(guid);
     deadCreatureGuids_.erase(guid);
     creatureRenderPosCache_.erase(guid);
     creatureSwimmingState_.erase(guid);
@@ -827,7 +802,9 @@ std::string EntitySpawner::transportModelPath(uint32_t entry, uint32_t displayId
     return "";
 }
 
-void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_t displayId, float x, float y, float z, float orientation, float scale) {
+void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_t displayId,
+                                          float x, float y, float z, float orientation, float scale,
+                                          PreparedGameObjectM2* prepared) {
     if (!renderer_ || !assetManager_) return;
 
     if (!gameObjectLookupsBuilt_) {
@@ -1090,40 +1067,31 @@ void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_
         if (itCache == gameObjectDisplayIdModelCache_.end()) {
             modelId = nextGameObjectModelId_++;
 
-            auto m2Data = assetManager_->readFile(modelPath);
-            if (m2Data.empty()) {
-                LOG_WARNING("Failed to read gameobject M2: ", modelPath);
+            // Only the fallback for a failed WMO can arrive without a worker result.
+            PreparedGameObjectM2 fallback;
+            if (!prepared || (prepared->model && prepared->model->name != modelPath)) {
+                fallback = prepareGameObjectM2(*assetManager_, modelPath);
+                prepared = &fallback;
+            }
+            if (!prepared->model) {
                 gameObjectDisplayIdFailedCache_.insert(displayId);
                 return;
             }
-
-            pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-            // Collision classification needs the asset path. Embedded M2 names
-            // are often generic and caused herb/grass gameobjects to be treated
-            // as solid props.
-            model.name = modelPath;
-            if (model.vertices.empty()) {
-                LOG_WARNING("Failed to parse gameobject M2: ", modelPath);
-                gameObjectDisplayIdFailedCache_.insert(displayId);
-                return;
+            static const bool profile = envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+            rendering::M2Renderer::LoadTimes times;
+            m2Renderer->setPredecodedBLPCache(&prepared->textures);
+            const bool loaded = m2Renderer->loadModel(*prepared->model, modelId, profile ? &times : nullptr);
+            m2Renderer->setPredecodedBLPCache(nullptr);
+            if (profile) {
+                LOG_INFO("GO M2 stages display=", displayId, " readMs=", prepared->readMs,
+                         " parseMs=", prepared->parseMs, " blpMs=", prepared->textureMs,
+                         " setupMs=", times.setup, " collisionMs=", times.collision,
+                         " geometryMs=", times.geometry, " buffersMs=", times.buffers,
+                         " texturesMs=", times.textures, " materialsMs=", times.materials,
+                         " submitMs=", times.submit, " descriptorsMs=", times.descriptors,
+                         " sync=", prepared == &fallback, " path=", modelPath);
             }
-
-            std::string skinPath = pipeline::skinPathForM2(modelPath);
-            auto skinData = assetManager_->readFile(skinPath);
-            if (!skinData.empty() && model.version >= 264) {
-                pipeline::M2Loader::loadSkin(skinData, model);
-            } else if (skinData.empty() && model.version >= 264) {
-                LOG_WARNING("GO skin file MISSING for WotLK M2 (no indices/batches): ", skinPath);
-            }
-
-            LOG_DEBUG("GO model: ", modelPath, " v=", model.version,
-                     " verts=", model.vertices.size(),
-                     " idx=", model.indices.size(),
-                     " batches=", model.batches.size(),
-                     " bones=", model.bones.size(),
-                     " skin=", (skinData.empty() ? "MISSING" : "ok"));
-
-            if (!m2Renderer->loadModel(model, modelId)) {
+            if (!loaded) {
                 LOG_WARNING("Failed to load gameobject model: ", modelPath);
                 gameObjectDisplayIdFailedCache_.insert(displayId);
                 return;
@@ -1229,62 +1197,14 @@ void EntitySpawner::attachShoulderModels(uint32_t instanceId, uint32_t displayId
     charRenderer->detachWeapon(instanceId, 6);
     if (displayId == 0) return;
 
-    auto displayInfoDbc = assetManager_->loadDBC("ItemDisplayInfo.dbc");
-    if (!displayInfoDbc) return;
-    const int32_t shoulderIdx = displayInfoDbc->findRecordById(displayId);
-    if (shoulderIdx < 0) return;
-    const auto* idiL = pipeline::getActiveDBCLayout() ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
-    // The same suffix helmets use, and from the same place: this had its own
-    // copy of the ten race codes.
-    const std::string raceSuffix = raceGenderSuffix(raceId, genderId);
-    const std::string dir = "Item\\ObjectComponents\\Shoulder\\";
-
-    struct Side {
-        uint32_t attachment;
-        const char* modelField;
-        uint32_t modelFallback;
-        const char* textureField;
-        uint32_t textureFallback;
-    };
-    // M2 attachment 5 is the right shoulder and 6 the left. The left model on
-    // 5 wore each pad on the other shoulder, mirrored and splayed out.
-    static constexpr Side kSides[] = {
-        {6, "LeftModel", 1u, "LeftModelTexture", 3u},
-        {5, "RightModel", 2u, "RightModelTexture", 4u},
-    };
-    for (const Side& side : kSides) {
-        const uint32_t modelField = idiL ? (*idiL)[side.modelField] : side.modelFallback;
-        const uint32_t textureField = idiL ? (*idiL)[side.textureField] : side.textureFallback;
-        std::string modelName = displayInfoDbc->getString(static_cast<uint32_t>(shoulderIdx), modelField);
-        if (modelName.empty()) continue;
-        const size_t dotPos = modelName.rfind('.');
-        if (dotPos != std::string::npos) modelName = modelName.substr(0, dotPos);
-
-        std::string path;
+    for (uint32_t point : {6u, 5u}) {
+        const auto piece = resolveShoulderVisual(*assetManager_, displayId, raceId, genderId, point == 6);
+        if (!piece.valid()) continue;
         pipeline::M2Model model;
-        if (!raceSuffix.empty()) {
-            path = dir + modelName + raceSuffix + ".m2";
-            if (!loadWeaponM2(path, model)) model = {};
+        if (piece.racialModelPath.empty() || !loadWeaponM2(piece.racialModelPath, model)) {
+            if (!loadWeaponM2(piece.baseModelPath, model)) continue;
         }
-        if (!model.isValid()) {
-            path = dir + modelName + ".m2";
-            loadWeaponM2(path, model);
-        }
-        if (!model.isValid()) continue;
-
-        const std::string texName = displayInfoDbc->getString(static_cast<uint32_t>(shoulderIdx), textureField);
-        std::string texPath;
-        if (!texName.empty()) {
-            if (!raceSuffix.empty()) {
-                const std::string suffixedTex = dir + texName + raceSuffix + ".blp";
-                if (assetManager_->fileExists(suffixedTex)) texPath = suffixedTex;
-            }
-            if (texPath.empty()) texPath = dir + texName + ".blp";
-        }
-        const uint32_t modelId = nextWeaponModelId_++;
-        if (charRenderer->attachWeapon(instanceId, side.attachment, model, modelId, texPath)) {
-            LOG_DEBUG("Attached shoulder at ", side.attachment, ": ", path, " tex: ", texPath);
-        }
+        charRenderer->attachWeapon(instanceId, point, model, nextWeaponModelId_++, piece.texturePath);
     }
 }
 

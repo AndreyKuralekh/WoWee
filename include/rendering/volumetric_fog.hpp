@@ -62,6 +62,7 @@ public:
 
     /// What one frame's volume is built from.
     struct FrameInputs {
+        const char* injectMark = nullptr; // static profiling label, if requested
         glm::mat4 view{1.0f};
         glm::mat4 projection{1.0f};
         glm::vec3 cameraPos{0.0f};
