@@ -1603,15 +1603,28 @@ void GameHandler::registerRemainingOpcodes() {
         // Classic 1.12: uint32 weatherType + float intensity (8 bytes, no isAbrupt)
         // TBC 2.4.3 / WotLK 3.3.5a: uint32 weatherType + float intensity + uint8 isAbrupt (9 bytes)
         if (packet.hasRemaining(8)) {
-            uint32_t wType = packet.readUInt32();
+            const uint32_t wState = packet.readUInt32();
             float wIntensity = packet.readFloat();
             if (packet.hasRemaining(1))
                 /*uint8_t isAbrupt =*/ packet.readUInt8();
+            // Kept as Classic numbers it (0 clear, 1 rain, 2 snow, 3 storm),
+            // which is what everything reading it compares against. TBC and
+            // WotLK send WeatherState instead - 3-5 rain, 6-8 snow, 86
+            // thunder - so a medium snow, 7, came out clear.
+            uint32_t wType = wState;
+            if (!isActiveExpansion("classic") && !isActiveExpansion("turtle")) {
+                switch (wState) {
+                    case 3: case 4: case 5: case 90: wType = 1; break;    // rain, black rain
+                    case 6: case 7: case 8: case 106: wType = 2; break;   // snow, black snow
+                    case 86: wType = 3; break;                            // thunder
+                    default: wType = 0; break;  // fine, fog, sandstorm: nothing drawn for them
+                }
+            }
             uint32_t prevWeatherType = weatherType_;
             weatherType_ = wType;
             weatherIntensity_ = wIntensity;
             const char* typeName = (wType == 1) ? "Rain" : (wType == 2) ? "Snow" : (wType == 3) ? "Storm" : "Clear";
-            LOG_INFO("Weather changed: type=", wType, " (", typeName, "), intensity=", wIntensity);
+            LOG_INFO("Weather changed: state=", wState, " type=", wType, " (", typeName, "), intensity=", wIntensity);
             // Announce weather changes (including initial zone weather)
             if (wType != prevWeatherType) {
                 const char* weatherMsg = nullptr;
