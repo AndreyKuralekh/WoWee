@@ -3789,7 +3789,10 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                 waterRenderer->setRenderExtent(activeRenderExtent_);
                 waterRenderer->render(cmd, perFrameSet, *camera, globalTime, false, frameIdx);
             }
-            if (weather && camera) weather->render(cmd, perFrameSet);
+            if (weather && camera) {
+                weather->setRenderSize(activeRenderExtent_.width, activeRenderExtent_.height);
+                weather->render(cmd, perFrameSet);
+            }
             if (lightning && camera && lightning->isEnabled()) lightning->render(cmd, perFrameSet);
             if (swimEffects && camera && !swimEffectsDrawWithWater_) {
                 swimEffects->render(cmd, perFrameSet, static_cast<float>(activeRenderExtent_.height));
@@ -4058,7 +4061,10 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             waterRenderer->render(currentCmd, perFrameSet, *camera, globalTime, false, frameIdx);
             if (vkCtx) vkCtx->gpuMark(currentCmd, "water");
         }
-        if (weather && camera) weather->render(currentCmd, perFrameSet);
+        if (weather && camera) {
+            weather->setRenderSize(activeRenderExtent_.width, activeRenderExtent_.height);
+            weather->render(currentCmd, perFrameSet);
+        }
         if (lightning && camera && lightning->isEnabled()) lightning->render(currentCmd, perFrameSet);
         if (swimEffects && camera && !swimEffectsDrawWithWater_) {
             swimEffects->render(currentCmd, perFrameSet, static_cast<float>(activeRenderExtent_.height));

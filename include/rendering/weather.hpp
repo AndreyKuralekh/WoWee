@@ -67,13 +67,24 @@ public:
     /**
      * @brief Set weather type
      */
-    void setWeatherType(Type type) { weatherType = type; }
+    void setWeatherType(Type type) {
+        // A respawn keeps a drop's speed and lifetime, so drops made for the
+        // old weather stayed: rain after snow fell at the snow's 5 a second.
+        if (type != weatherType) particles.clear();
+        weatherType = type;
+    }
     [[nodiscard]] Type getWeatherType() const { return weatherType; }
 
     /**
      * @brief Set weather intensity (0.0 = none, 1.0 = heavy)
      */
     void setIntensity(float intensity);
+
+    /// Size in pixels of the image the next render() draws into. A drop
+    /// is sized in yards and becomes pixels by its distance and this.
+    void setRenderSize(uint32_t width, uint32_t height) {
+        if (width && height) { renderWidth_ = width; renderHeight_ = height; }
+    }
     [[nodiscard]] float getIntensity() const { return intensity; }
 
     /// How much of the weather to draw, as a fraction of what the current
@@ -166,11 +177,31 @@ private:
     Type weatherType = Type::NONE;
     float intensity = 0.5f;
     float densityScale_ = 1.0f;
+    uint32_t renderWidth_ = 1920;
+    uint32_t renderHeight_ = 1080;
+
+    // Rain and storm wind: a steady part and gusts that sweep across in
+    // bands along the wind, the direction drifting slowly. windNow_ is the
+    // wind at the camera plus the mean fall, for the streaks' slant.
+    float windTime_ = 0.0f;
+    glm::vec3 windNow_{0.0f};
+    [[nodiscard]] glm::vec2 windDirection() const;
+    [[nodiscard]] float gustAt(float along) const;
+    [[nodiscard]] float curtainAt(const glm::vec2& ground) const;
 
     // Particle system parameters
-    static constexpr int MAX_PARTICLES = 2000;
-    static constexpr float SPAWN_VOLUME_SIZE = 100.0f;  // Size of spawn area around camera
-    static constexpr float SPAWN_HEIGHT = 80.0f;        // Height above camera to spawn
+    static constexpr int MAX_PARTICLES = 4000;
+    // Snow keeps its 2000; rain uses all, as the sheets leave about half
+    // of the drops undrawn at any moment.
+    [[nodiscard]] int particleBudget() const { return weatherType == Type::SNOW ? MAX_PARTICLES / 2 : MAX_PARTICLES; }
+    // The box the drops live in, half its side over the ground and its
+    // height above the camera. Rain is kept close: spread over 200 by 200
+    // by 100 the 2000 drops left almost none near the player to see.
+    [[nodiscard]] float spawnHalfSize() const { return weatherType == Type::SNOW ? 60.0f : 35.0f; }
+    [[nodiscard]] float spawnHeight() const { return weatherType == Type::SNOW ? kSnowSpawnHeight : 35.0f; }
+public:
+    static constexpr float kSnowSpawnHeight = 50.0f;
+private:
 
     // Zone-based weather
     std::unordered_map<uint32_t, ZoneWeather> zoneWeatherTable_;
