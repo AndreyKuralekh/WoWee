@@ -2254,9 +2254,27 @@ void EntitySpawner::applyCreatureDisplayTextures(uint32_t displayId, uint32_t mo
                                                   static_cast<unsigned char>(got)));
                                           });
                     };
-                    if (!extraCopy.bakeName.empty() &&
-                        (!isHdCharacterModel || bakeIsForHdModel(extraCopy.bakeName))) {
-                        def.bakedSkinPath = "Textures\\BakedNpcTextures\\" + extraCopy.bakeName;
+                    //
+                    // Or the bake is laid out for a later model: twice as wide
+                    // as it is tall, where every bake made for a model this
+                    // game shipped is square. That is the replacement models'
+                    // own art - a Kul Tiran Catherine Leland's dress, 174
+                    // Vrykul - and the item regions, drawn for the square
+                    // layout, land on bare skin there.
+                    auto bakeHasLaterLayout = [am](const std::string& path) {
+                        const auto blp = am->readFileOptional(path);
+                        if (blp.size() < 20 || std::memcmp(blp.data(), "BLP2", 4) != 0) return false;
+                        uint32_t w = 0, h = 0;
+                        std::memcpy(&w, blp.data() + 12, 4);
+                        std::memcpy(&h, blp.data() + 16, 4);
+                        return h != 0 && w == 2 * h;
+                    };
+                    const std::string bakePath = extraCopy.bakeName.empty()
+                        ? std::string() : "Textures\\BakedNpcTextures\\" + extraCopy.bakeName;
+                    if (!bakePath.empty() &&
+                        (!isHdCharacterModel || bakeIsForHdModel(extraCopy.bakeName) ||
+                         bakeHasLaterLayout(bakePath))) {
+                        def.bakedSkinPath = bakePath;
                         def.hasBakedSkin = true;
                         allPaths.push_back(def.bakedSkinPath);
                     }
