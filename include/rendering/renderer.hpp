@@ -680,6 +680,19 @@ private:
     VkCommandBuffer shadowCmds_[NUM_SHADOW_SECONDARIES][MAX_FRAMES] = {};
     VkCommandBuffer beginShadowSecondary(uint32_t index, uint32_t frame);
 
+    // The parts of renderWorld's parallel path.
+    struct WorldRecord;
+    bool updateWorldEnclosure();
+    void recordWorldParticles(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, WorldRecord& rec);
+    double recordWorldParticlesApart(VkDescriptorSet perFrameSet, WorldRecord& rec);
+    double recordWorldM2(VkDescriptorSet perFrameSet, WorldRecord& rec);
+#ifdef WOWEE_VR
+    void traceWorldRecord(const WorldRecord& rec, std::chrono::steady_clock::time_point renderStart,
+                          std::chrono::steady_clock::time_point waitStart);
+#endif
+    void logWorldRecord(const WorldRecord& rec);
+    void executeWorldSecondaries(const WorldRecord& rec, uint32_t frameIdx);
+
     bool parallelRecordingEnabled_ = false;  // set true after pools/buffers created
     // WOWEE_PASS_ABLATION: switches one world pass off at a time and reports
     // what the frame did without it. See pass_ablation.hpp for why the GPU's
