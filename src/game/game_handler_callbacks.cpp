@@ -2792,7 +2792,7 @@ void GameHandler::despawnCreatureLocally(uint64_t guid) {
     auto entity = entityManager.getEntity(guid);
     if (!entity || entity->getType() != ObjectType::UNIT) return;
 
-    if (creatureDespawnCallback_) creatureDespawnCallback_(guid);
+    if (creatureDespawnCallback_) creatureDespawnCallback_(guid, VisibilityExit::Immediate);
     entityManager.removeEntity(guid);
 
     if (combatHandler_ && guid == combatHandler_->getAutoAttackTargetGuid()) stopAutoAttack();
@@ -2809,7 +2809,7 @@ void GameHandler::despawnGameObjectLocally(uint64_t guid) {
     auto entity = entityManager.getEntity(guid);
     if (!entity || entity->getType() != ObjectType::GAMEOBJECT) return;
 
-    if (gameObjectDespawnCallback_) gameObjectDespawnCallback_(guid);
+    if (gameObjectDespawnCallback_) gameObjectDespawnCallback_(guid, VisibilityExit::Immediate);
     entityManager.removeEntity(guid);
 
     clearPendingGameObjectLootOpen(guid);

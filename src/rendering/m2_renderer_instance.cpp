@@ -81,6 +81,19 @@ bool M2Renderer::getInstanceModelBounds(uint32_t instanceId, glm::vec3& outMin, 
     return true;
 }
 
+float M2Renderer::detachSign(uint32_t instanceId) {
+    auto it = instanceIndexById.find(instanceId);
+    if (it == instanceIndexById.end()) return 0.0f;
+    auto& inst = instances[it->second];
+    if (!inst.isGameObject || inst.drawWithHull || inst.departingSign ||
+        !inst.cachedModel || !isSignModel(inst.cachedModel->name)) return 0.0f;
+    std::erase_if(signFades_, [instanceId](const auto& sign) { return sign.id == instanceId; });
+    inst.skipCollision = true;
+    inst.departingSign = true;
+    inst.highlight = 0.0f;
+    return inst.fade;
+}
+
 void M2Renderer::setInstanceFade(uint32_t instanceId, float alpha) {
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end()) return;
@@ -354,6 +367,10 @@ void M2Renderer::removeInstance(uint32_t instanceId) {
     if (idx >= instances.size()) return;
 
     auto& inst = instances[idx];
+    if (inst.departingSign && inst.cachedModel) {
+        LOG_INFO("Sign exit instance=", instanceId, " drawBands=", unsigned(inst.signExitBands),
+                 " lastAlpha=", inst.fade, " model=", inst.cachedModel->name);
+    }
 
     // Remove from spatial grid incrementally (same pattern as the move-update path)
     eraseBounds(spatialGrid, inst.worldBoundsMin, inst.worldBoundsMax, instanceId);
@@ -395,7 +412,7 @@ uint32_t M2Renderer::instanceAlreadyAt(const DedupKey& key) {
                           .qx = static_cast<int32_t>(std::round(inst.position.x * 10.0f)),
                           .qy = static_cast<int32_t>(std::round(inst.position.y * 10.0f)),
                           .qz = static_cast<int32_t>(std::round(inst.position.z * 10.0f))};
-        if (at == key) return it->second;
+        if (!inst.departingSign && at == key) return it->second;
     }
     instanceDedupMap_.erase(it);
     return 0;
@@ -473,7 +490,7 @@ void M2Renderer::updateObjectFixups(const ObjectFixupQuery& query, float now) {
         if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) continue;
         auto& inst = instances[idxIt->second];
         // Where it was put, unless the server has moved it since.
-        if (!inst.isGameObject || !inst.cachedModel || inst.position == inst.fixedTo) continue;
+        if (inst.departingSign || !inst.isGameObject || !inst.cachedModel || inst.position == inst.fixedTo) continue;
         if (now - inst.fixupAskedAt < kAskSeconds) continue;
         inst.fixupAskedAt = now;
         std::string file = inst.cachedModel->name;
@@ -1775,6 +1792,7 @@ float M2Renderer::raycastBoundingBoxes(const glm::vec3& origin, const glm::vec3&
 
     for (size_t idx : tl_m2_candidateScratch) {
         const auto& instance = instances[idx];
+        if (instance.departingSign) continue;
         if (collisionFocus.excludes(instance.worldBoundsMin,
                                     instance.worldBoundsMax)) {
             continue;

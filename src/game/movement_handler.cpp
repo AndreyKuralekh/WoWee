@@ -2284,11 +2284,11 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
     for (const auto& [guid, entity] : owner_.getEntityManager().getEntities()) {
         if (guid == owner_.getPlayerGuid()) continue;
         if (entity->getType() == ObjectType::UNIT && owner_.creatureDespawnCallbackRef()) {
-            owner_.creatureDespawnCallbackRef()(guid);
+            owner_.creatureDespawnCallbackRef()(guid, VisibilityExit::Immediate);
         } else if (entity->getType() == ObjectType::PLAYER && owner_.playerDespawnCallbackRef()) {
             owner_.playerDespawnCallbackRef()(guid);
         } else if (entity->getType() == ObjectType::GAMEOBJECT && owner_.gameObjectDespawnCallbackRef()) {
-            owner_.gameObjectDespawnCallbackRef()(guid);
+            owner_.gameObjectDespawnCallbackRef()(guid, VisibilityExit::Immediate);
         }
     }
     owner_.otherPlayerVisibleItemEntriesRef().clear();

@@ -79,8 +79,8 @@ void EntitySpawnCallbackHandler::setupCallbacks() {
     });
 
     // Creature despawn callback (online mode) - remove creature models
-    gameHandler_.setCreatureDespawnCallback([this](uint64_t guid) {
-        entitySpawner_.despawnCreature(guid);
+    gameHandler_.setCreatureDespawnCallback([this](uint64_t guid, game::VisibilityExit exit) {
+        entitySpawner_.despawnCreature(guid, exit);
     });
 
     gameHandler_.setPlayerDespawnCallback([this](uint64_t guid) {
@@ -93,8 +93,8 @@ void EntitySpawnCallbackHandler::setupCallbacks() {
     });
 
     // GameObject despawn callback (online mode) - remove static models
-    gameHandler_.setGameObjectDespawnCallback([this](uint64_t guid) {
-        entitySpawner_.despawnGameObject(guid);
+    gameHandler_.setGameObjectDespawnCallback([this](uint64_t guid, game::VisibilityExit exit) {
+        entitySpawner_.despawnGameObject(guid, exit);
     });
 
     // GameObject metadata arrival - settles the animation policy for models that

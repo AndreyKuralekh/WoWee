@@ -3,6 +3,7 @@
 #include "game/quest_giver_status.hpp"
 #include "game/calendar_data.hpp"
 #include "game/game_interfaces.hpp"
+#include "game/visibility_exit.hpp"
 #include "game/world_packets.hpp"
 #include "game/character.hpp"
 #include "game/opcode_table.hpp"
@@ -1567,7 +1568,7 @@ public:
     void setCreatureSpawnCallback(CreatureSpawnCallback cb) { creatureSpawnCallback_ = std::move(cb); }
 
     // Creature despawn callback (online mode - triggered when creature leaves view)
-    using CreatureDespawnCallback = std::function<void(uint64_t guid)>;
+    using CreatureDespawnCallback = std::function<void(uint64_t guid, VisibilityExit exit)>;
     void setCreatureDespawnCallback(CreatureDespawnCallback cb) { creatureDespawnCallback_ = std::move(cb); }
 
     // Player spawn callback (online mode - triggered when a player enters view).
@@ -1610,7 +1611,7 @@ public:
     void setGameObjectInfoCallback(GameObjectInfoCallback cb) { gameObjectInfoCallback_ = std::move(cb); }
 
     // GameObject despawn callback (online mode - triggered when gameobject leaves view)
-    using GameObjectDespawnCallback = std::function<void(uint64_t guid)>;
+    using GameObjectDespawnCallback = std::function<void(uint64_t guid, VisibilityExit exit)>;
     void setGameObjectDespawnCallback(GameObjectDespawnCallback cb) { gameObjectDespawnCallback_ = std::move(cb); }
 
     using GameObjectCustomAnimCallback = std::function<void(uint64_t guid, uint32_t animId)>;

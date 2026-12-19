@@ -133,6 +133,7 @@ public:
     void startFadeIn(uint32_t instanceId, float durationSeconds);
     void inheritSpawnFade(uint32_t instanceId, uint32_t parentId);
     void setInstanceOpacity(uint32_t instanceId, float opacity);
+    float freezeSpawnOpacity(uint32_t instanceId);
     [[nodiscard]] const pipeline::M2Model* getModelData(uint32_t modelId) const;
     [[nodiscard]] const pipeline::M2Model* getInstanceModelData(uint32_t instanceId) const;
     void setActiveGeosets(uint32_t instanceId, const std::unordered_set<uint16_t>& geosets);

@@ -250,9 +250,14 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
 
         LOG_DEBUG("Entity went out of range: 0x", std::hex, guid, std::dec);
         traceVisibility("range", *entity, owner_.movementInfoRef());
+        const auto exitReason = [&] {
+            const auto& player = owner_.movementInfoRef();
+            return rangeExit(entity->getX() - player.x, entity->getY() - player.y,
+                             entity->getZ() - player.z);
+        };
         // Trigger despawn callbacks before removing entity
         if (entity->getType() == ObjectType::UNIT && owner_.creatureDespawnCallbackRef()) {
-            owner_.creatureDespawnCallbackRef()(guid);
+            owner_.creatureDespawnCallbackRef()(guid, exitReason());
         } else if (entity->getType() == ObjectType::PLAYER && owner_.playerDespawnCallbackRef()) {
             owner_.playerDespawnCallbackRef()(guid);
             owner_.otherPlayerVisibleItemEntriesRef().erase(guid);
@@ -264,7 +269,7 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
             // comes back into range (entity is recreated as a new object).
             pendingNameQueries.erase(guid);
         } else if (entity->getType() == ObjectType::GAMEOBJECT && owner_.gameObjectDespawnCallbackRef()) {
-            owner_.gameObjectDespawnCallbackRef()(guid);
+            owner_.gameObjectDespawnCallbackRef()(guid, exitReason());
         } else if (entity->getType() == ObjectType::CORPSE && owner_.playerDespawnCallbackRef()) {
             owner_.playerDespawnCallbackRef()(guid);
         } else if (entity->getType() == ObjectType::DYNAMICOBJECT && owner_.getSpellHandler()) {
@@ -2831,7 +2836,7 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
         if (entity) {
             traceVisibility("destroy", *entity, owner_.movementInfoRef());
             if (entity->getType() == ObjectType::UNIT && owner_.creatureDespawnCallbackRef()) {
-                owner_.creatureDespawnCallbackRef()(data.guid);
+                owner_.creatureDespawnCallbackRef()(data.guid, VisibilityExit::Immediate);
             } else if (entity->getType() == ObjectType::PLAYER && owner_.playerDespawnCallbackRef()) {
                 // Player entities also need renderer cleanup on DESTROY_OBJECT, not just out-of-range.
                 owner_.playerDespawnCallbackRef()(data.guid);
@@ -2842,7 +2847,7 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
                 owner_.pendingAutoInspectRef().erase(data.guid);
                 pendingNameQueries.erase(data.guid);
             } else if (entity->getType() == ObjectType::GAMEOBJECT && owner_.gameObjectDespawnCallbackRef()) {
-                owner_.gameObjectDespawnCallbackRef()(data.guid);
+                owner_.gameObjectDespawnCallbackRef()(data.guid, VisibilityExit::Immediate);
             } else if (entity->getType() == ObjectType::CORPSE && owner_.playerDespawnCallbackRef()) {
                 owner_.playerDespawnCallbackRef()(data.guid);
             } else if (entity->getType() == ObjectType::DYNAMICOBJECT && owner_.getSpellHandler()) {

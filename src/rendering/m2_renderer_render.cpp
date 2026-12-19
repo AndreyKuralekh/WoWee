@@ -2539,6 +2539,12 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             pc.instanceDataOffset = static_cast<int32_t>(drawOffset);
             vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(pc), &pc);
             vkCmdDrawIndexed(cmd, batch.indexCount, 1, batch.indexStart, 0, 0);
+            if (instance.departingSign) {
+                // Count only draws that passed visibility, LOD and material checks.
+                // OR the same bit for both eyes and for repeated mesh batches.
+                const auto band = std::min(7u, static_cast<unsigned>(instance.fade * 8.0f));
+                instance.signExitBands |= static_cast<uint8_t>(1u << band);
+            }
             if (skyMode_) ++skyDiagDrawsTransparent_;
             lastDrawCallCount++;
         }
@@ -2825,7 +2831,7 @@ bool M2Renderer::prepareShadowCasters(const glm::mat4& lightSpaceMatrix, float s
     for (uint32_t i = first; i < last; ++i) {
         const auto& instance = instances[i];
         if (!instance.cachedIsValid || instance.cachedIsSmoke ||
-            instance.cachedIsInvisibleTrap || instance.fade <= 0.0f) continue;
+            instance.cachedIsInvisibleTrap || instance.departingSign || instance.fade <= 0.0f) continue;
         if (!instance.cachedModel) continue;
         const M2ModelGPU& model = *instance.cachedModel;
 

@@ -4245,7 +4245,7 @@ void CharacterRenderer::startFadeIn(uint32_t instanceId, float durationSeconds) 
     auto& character = it->second;
     character.spawnFade.start(durationSeconds);
     static const bool trace = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
-    if (trace) LOG_INFO("Spawn fade character start instance=", instanceId, " seconds=", durationSeconds);
+    if (trace && durationSeconds > 0.0f) LOG_INFO("Spawn fade character start instance=", instanceId, " seconds=", durationSeconds);
     for (const auto& attachment : character.weaponAttachments) {
         inheritSpawnFade(attachment.weaponInstanceId, instanceId);
         for (const auto& effect : attachment.effects)
@@ -4258,6 +4258,18 @@ void CharacterRenderer::inheritSpawnFade(uint32_t instanceId, uint32_t parentId)
     auto child = instances.find(instanceId);
     if (parent != instances.end() && child != instances.end())
         child->second.spawnFade = parent->second.spawnFade;
+}
+
+float CharacterRenderer::freezeSpawnOpacity(uint32_t instanceId) {
+    auto it = instances.find(instanceId);
+    if (it == instances.end()) return 0.0f;
+    auto& inst = it->second;
+    const float alpha = inst.spawnFade.alpha(inst.opacity);
+    inst.isMoving = false;
+    // Stop the incoming transition on the owner and all attached equipment.
+    startFadeIn(instanceId, 0.0f);
+    setInstanceOpacity(instanceId, alpha);
+    return alpha;
 }
 
 void CharacterRenderer::setInstanceOpacity(uint32_t instanceId, float opacity) {

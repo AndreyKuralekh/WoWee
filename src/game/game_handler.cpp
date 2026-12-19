@@ -203,11 +203,11 @@ void GameHandler::disconnect() {
     for (const auto& [guid, entity] : entityController_->getEntityManager().getEntities()) {
         if (guid == playerGuid) continue;
         if (entity->getType() == ObjectType::UNIT && creatureDespawnCallback_)
-            creatureDespawnCallback_(guid);
+            creatureDespawnCallback_(guid, VisibilityExit::Immediate);
         else if (entity->getType() == ObjectType::PLAYER && playerDespawnCallback_)
             playerDespawnCallback_(guid);
         else if (entity->getType() == ObjectType::GAMEOBJECT && gameObjectDespawnCallback_)
-            gameObjectDespawnCallback_(guid);
+            gameObjectDespawnCallback_(guid, VisibilityExit::Immediate);
     }
     otherPlayerVisibleItemEntries_.clear();
     otherPlayerVisibleDirty_.clear();

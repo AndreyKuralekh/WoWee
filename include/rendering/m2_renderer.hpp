@@ -442,6 +442,8 @@ struct M2Instance {
     // interactable objects long before the server stopped sending them.
     // Set by the spawner; see M2_GAME_OBJECT_MIN_RENDER_DISTANCE.
     bool isGameObject = false;
+    bool departingSign = false; // draw only, no collision, picking or placement reuse
+    uint8_t signExitBands = 0; // eight opacity intervals seen in recorded blended draws
     // Where updateRoomLights last asked the building round this game object
     // for its room's light, and when (renderer time, seconds).
     glm::vec3 roomCheckedAt{1e9f};
@@ -795,6 +797,7 @@ public:
     void setInstanceHighlight(uint32_t instanceId, float amount);
     /// See M2Instance::fade.
     void setInstanceFade(uint32_t instanceId, float alpha);
+    float detachSign(uint32_t instanceId);
     /// Take the light off whatever has it, whichever instance that was.
     void clearInstanceHighlights();
     /// Set the animation sequence by animation ID (e.g. anim::OPEN, anim::CLOSE).

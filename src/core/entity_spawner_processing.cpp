@@ -1995,7 +1995,53 @@ void EntitySpawner::erasePendingGuidIfUnqueued(uint64_t guid) {
     pendingCreatureSpawnGuids_.erase(guid);
 }
 
-void EntitySpawner::despawnCreature(uint64_t guid) {
+void EntitySpawner::beginDeparture(DepartingVisuals::Item item) {
+    departing_.add(item);
+    static const bool trace = envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+    if (trace) LOG_INFO("Exit fade start kind=",
+                        item.kind == DepartingVisuals::Kind::Sign ? "sign" : "npc",
+                        " guid=", item.guid, " instance=", item.id, " alpha=", item.alpha,
+                        " mount=", item.mount);
+}
+
+void EntitySpawner::removeDeparture(const DepartingVisuals::Item& item, const char* reason) {
+    static const bool trace = envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+    if (trace) LOG_INFO("Exit fade end guid=", item.guid, " instance=", item.id,
+                        " reason=", reason, " ms=", std::chrono::duration<double, std::milli>(
+                            DepartingVisuals::Clock::now() - item.start).count());
+    if (!renderer_) return;
+    if (item.kind == DepartingVisuals::Kind::Sign) {
+        if (auto* m2 = renderer_->getM2Renderer()) m2->removeInstance(item.id);
+    } else if (auto* cr = renderer_->getCharacterRenderer()) {
+        cr->removeInstance(item.id);
+        if (item.mount) cr->removeInstance(item.mount);
+    }
+}
+
+void EntitySpawner::cancelDeparture(uint64_t guid) {
+    departing_.cancel(guid, [this](const auto& item) { removeDeparture(item, "cancel"); });
+}
+
+void EntitySpawner::clearDepartures() {
+    departing_.clear([this](const auto& item) { removeDeparture(item, "clear"); });
+}
+
+void EntitySpawner::updateDepartures() {
+    if (departing_.empty()) return;
+    departing_.update([this](const auto& item, float factor) {
+        if (!renderer_) return;
+        if (item.kind == DepartingVisuals::Kind::Sign) {
+            if (auto* m2 = renderer_->getM2Renderer())
+                m2->setInstanceFade(item.id, item.alpha * factor);
+        } else if (auto* cr = renderer_->getCharacterRenderer()) {
+            cr->setInstanceOpacity(item.id, item.alpha * factor);
+            if (item.mount) cr->setInstanceOpacity(item.mount, item.mountAlpha * factor);
+        }
+    }, [this](const auto& item) { removeDeparture(item, "finished"); });
+}
+
+void EntitySpawner::despawnCreature(uint64_t guid, game::VisibilityExit exit) {
+    cancelDeparture(guid);
     npcEquipment_.cancel(guid);
     // If this guid is a PLAYER, it will be tracked in playerInstances_.
     // Route to the correct despawn path so we don't leak instances.
@@ -2012,13 +2058,27 @@ void EntitySpawner::despawnCreature(uint64_t guid) {
     // comes back into range starts with its full allowance again.
     creatureSpawnRetryWindowsUsed_.erase(guid);
     creaturePermanentFailureGuids_.erase(guid);
-    deadCreatureGuids_.erase(guid);
+    const bool dead = deadCreatureGuids_.erase(guid) != 0;
 
     auto it = creatureInstances_.find(guid);
     if (it == creatureInstances_.end()) return;
 
-    if (renderer_ && renderer_->getCharacterRenderer()) {
-        renderer_->getCharacterRenderer()->removeInstance(it->second);
+    if (auto* cr = renderer_ ? renderer_->getCharacterRenderer() : nullptr) {
+        const auto stealth = creatureWasStealthed_.find(guid);
+        const bool fade = exit == game::VisibilityExit::Distant && !dead &&
+            (stealth == creatureWasStealthed_.end() || !stealth->second);
+        const float alpha = fade ? cr->freezeSpawnOpacity(it->second) : 0.0f;
+        if (alpha > 0.0f) {
+            DepartingVisuals::Item item{guid, DepartingVisuals::Kind::Creature, it->second, alpha};
+            if (auto mount = remotePlayerMounts_.find(guid); mount != remotePlayerMounts_.end()) {
+                item.mount = mount->second.instanceId;
+                if (item.mount) item.mountAlpha = cr->freezeSpawnOpacity(item.mount);
+                remotePlayerMounts_.erase(mount);
+            }
+            beginDeparture(item);
+        } else {
+            cr->removeInstance(it->second);
+        }
     }
 
     creatureInstances_.erase(it);
@@ -2183,7 +2243,8 @@ void EntitySpawner::onGameObjectInfoReceived(uint32_t entry) {
     gameObjectPendingAnimPolicy_.erase(it);
 }
 
-void EntitySpawner::despawnGameObject(uint64_t guid) {
+void EntitySpawner::despawnGameObject(uint64_t guid, game::VisibilityExit exit) {
+    cancelDeparture(guid);
     gameObjectM2Loads_.cancel(guid);
     transportPartLoads_.cancel(guid);
     std::erase_if(pendingGameObjectSpawns_, [guid](const auto& s) { return s.guid == guid; });
@@ -2221,7 +2282,15 @@ void EntitySpawner::despawnGameObject(uint64_t guid) {
             }
         } else {
             if (auto* m2Renderer = renderer_->getM2Renderer()) {
-                m2Renderer->removeInstance(it->second.instanceId);
+                const auto id = it->second.instanceId;
+                const bool fade = exit == game::VisibilityExit::Distant &&
+                    (!gameHandler_ || !gameHandler_->isTransportGuid(guid));
+                const float alpha = fade ? m2Renderer->detachSign(id) : 0.0f;
+                if (alpha > 0.0f) {
+                    beginDeparture({guid, DepartingVisuals::Kind::Sign, id, alpha});
+                } else {
+                    m2Renderer->removeInstance(id);
+                }
             }
         }
     }

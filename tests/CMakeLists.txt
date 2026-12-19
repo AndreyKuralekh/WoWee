@@ -2273,6 +2273,7 @@ wowee_add_test(test_auction_slot_filter
 # Background spell asset reads, map resets and deferred effect lifetimes.
 wowee_add_test(test_spell_model_loads SOURCES test_spell_model_loads.cpp)
 wowee_add_test(test_spawn_fade SOURCES test_spawn_fade.cpp)
+wowee_add_test(test_visibility_exit SOURCES test_visibility_exit.cpp)
 wowee_add_test(test_light_budget SOURCES test_light_budget.cpp)
 
 if(TARGET Vulkan::Vulkan)

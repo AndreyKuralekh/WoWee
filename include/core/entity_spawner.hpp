@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/player_model_loads.hpp"
+#include "core/departing_visuals.hpp"
+#include "game/visibility_exit.hpp"
 #include "core/game_object_loads.hpp"
 #include "core/npc_equipment_queue.hpp"
 #include <map>
@@ -62,10 +64,10 @@ public:
                               const std::array<uint32_t, 19>& displayInfoIds,
                               const std::array<uint8_t, 19>& inventoryTypes);
 
-    // Immediate despawn
-    void despawnCreature(uint64_t guid);
+    // Gameplay state is always removed immediately.
+    void despawnCreature(uint64_t guid, game::VisibilityExit exit = game::VisibilityExit::Immediate);
     void despawnPlayer(uint64_t guid);
-    void despawnGameObject(uint64_t guid);
+    void despawnGameObject(uint64_t guid, game::VisibilityExit exit = game::VisibilityExit::Immediate);
 
     // Re-evaluate the animation policy for spawned game objects of this entry.
     // Called when a GAMEOBJECT_QUERY_RESPONSE finally supplies the type that the
@@ -73,6 +75,13 @@ public:
     void onGameObjectInfoReceived(uint32_t entry);
 
 private:
+    DepartingVisuals departing_;
+    void updateDepartures();
+    void beginDeparture(DepartingVisuals::Item item);
+    void removeDeparture(const DepartingVisuals::Item& item, const char* reason);
+    void cancelDeparture(uint64_t guid);
+    void clearDepartures();
+
     // Freeze or animate a spawned game object based on its type, deferring the
     // decision when the type has not been queried yet.
     void applyGameObjectAnimationPolicy(uint64_t guid, uint32_t entry, uint32_t instanceId);

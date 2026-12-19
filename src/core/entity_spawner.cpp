@@ -115,6 +115,7 @@ void EntitySpawner::initialize() {
 }
 
 void EntitySpawner::update() {
+    updateDepartures();
     static const bool profile = envFlagEnabled("WOWEE_FRAME_PROFILE", false);
     const auto run = [](const char* queue, auto&& fn) {
         if (!profile) { fn(); return; }
@@ -349,6 +350,7 @@ void EntitySpawner::updateTransportRegistration(uint64_t guid, uint32_t displayI
 
 void EntitySpawner::queueCreatureSpawn(uint64_t guid, uint32_t displayId,
                                         float x, float y, float z, float orientation, float scale) {
+    cancelDeparture(guid);
     if (creatureInstances_.count(guid)) return;
     requestedCreatureDisplayIds_[guid] = displayId;
     if (pendingCreatureSpawnGuids_.count(guid)) {
@@ -376,6 +378,7 @@ void EntitySpawner::queuePlayerSpawn(uint64_t guid, uint8_t raceId, uint8_t gend
 
 void EntitySpawner::queueGameObjectSpawn(uint64_t guid, uint32_t entry, uint32_t displayId,
                                           float x, float y, float z, float orientation, float scale) {
+    cancelDeparture(guid);
     // A second CREATE while the model is loading supersedes its old transform.
     gameObjectM2Loads_.cancel(guid);
     std::erase_if(pendingGameObjectSpawns_, [guid](const auto& s) { return s.guid == guid; });
@@ -404,6 +407,7 @@ void EntitySpawner::queuePlayerEquipment(uint64_t guid,
 // --- Immediate despawn wrappers ---
 
 void EntitySpawner::clearAllQueues() {
+    clearDepartures();
     pendingCreatureSpawns_.clear();
     pendingCreatureSpawnGuids_.clear();
     requestedCreatureDisplayIds_.clear();
@@ -444,6 +448,7 @@ void EntitySpawner::clearAllQueues() {
 }
 
 void EntitySpawner::despawnAllCreatures() {
+    clearDepartures();
     std::vector<uint64_t> guids;
     guids.reserve(creatureInstances_.size());
     for (const auto& [g, _] : creatureInstances_) guids.push_back(g);
@@ -458,6 +463,7 @@ void EntitySpawner::despawnAllPlayers() {
 }
 
 void EntitySpawner::despawnAllGameObjects() {
+    clearDepartures();
     std::vector<uint64_t> guids;
     guids.reserve(gameObjectInstances_.size());
     for (const auto& [g, _] : gameObjectInstances_) guids.push_back(g);
