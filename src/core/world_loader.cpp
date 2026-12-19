@@ -725,6 +725,91 @@ void WorldLoader::loadMapGeometry(uint32_t mapId, const std::string& mapName,
     }
 }
 
+void WorldLoader::cleanUpPreviousMap(uint32_t mapId) {
+    LOG_WARNING("Map change: cleaning up old map ", loadedMapId_, " before loading map ", mapId);
+    // How long each step holds the main thread: nothing is sent to the
+    // server meanwhile, and a minute of silence is a disconnect.
+    using CleanupClock = std::chrono::steady_clock;
+    const auto cleanupStart = CleanupClock::now();
+    auto stepStart = cleanupStart;
+    std::string cleanupSteps;
+    auto cleanupStep = [&](const char* name) {
+        const auto now = CleanupClock::now();
+        const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - stepStart).count();
+        cleanupSteps += std::string(cleanupSteps.empty() ? "" : ", ") + name + " " + std::to_string(ms) + " ms";
+        stepStart = now;
+    };
+
+    // Clear pending queues first (these don't touch GPU resources)
+    entitySpawner_->clearAllQueues();
+    cleanupStep("queues");
+
+    // Transport GUIDs are reused across maps (for example, Undercity elevator
+    // GUIDs become Deeprun tram GUIDs). The renderer instances are map-local,
+    // so the logical transport/path state must be map-local too; otherwise a
+    // newly spawned SubwayCar is rebound to the old elevator path.
+    if (gameHandler_) {
+        gameHandler_->clearPlayerTransport();
+        if (auto* tm = gameHandler_->getTransportManager()) {
+            tm->clearTransports();
+        }
+    }
+
+    if (renderer_) {
+        // Clear all world geometry from old map (including textures/models).
+        // WMO clearAll and M2 clear both call vkDeviceWaitIdle internally,
+        // ensuring no GPU command buffers reference old resources.
+        cleanupStep("transports");
+        if (auto* wmo = renderer_->getWMORenderer()) {
+            wmo->clearAll();
+        }
+        cleanupStep("buildings");
+        if (auto* m2 = renderer_->getM2Renderer()) {
+            m2->clear();
+        }
+        cleanupStep("models");
+
+        // Full clear of character renderer: removes all instances, models,
+        // textures, and resets descriptor pools. This prevents stale GPU
+        // resources from accumulating across map changes (old creature
+        // models, bone buffers, texture descriptor sets) which can cause
+        // VK_ERROR_DEVICE_LOST on some drivers.
+        if (auto* cr = renderer_->getCharacterRenderer()) {
+            cr->clear();
+            renderer_->setCharacterFollow(0);
+        }
+        cleanupStep("characters");
+        // Reset equipment dirty tracking so composited textures are rebuilt
+        // after spawnPlayerCharacter() recreates the character instance.
+        if (gameHandler_) {
+            gameHandler_->resetEquipmentDirtyTracking();
+        }
+
+        if (auto* terrain = renderer_->getTerrainManager()) {
+            terrain->softReset();
+            terrain->setStreamingEnabled(true);  // Re-enable in case previous map disabled it
+        }
+        cleanupStep("terrain");
+        if (auto* questMarkers = renderer_->getQuestMarkerRenderer()) {
+            questMarkers->clear();
+        }
+        if (auto* footprints = renderer_->getFootprintRenderer()) {
+            footprints->clear();
+        }
+        if (auto* ac = renderer_->getAnimationController()) ac->clearMount();
+    }
+
+    // Clear application-level instance tracking (after renderer cleanup)
+    entitySpawner_->resetAllState();
+    cleanupStep("rest");
+    LOG_INFO("Map change cleanup: ", cleanupSteps, "; total ",
+             std::chrono::duration_cast<std::chrono::milliseconds>(CleanupClock::now() - cleanupStart).count(),
+             " ms");
+
+    // Force player character re-spawn on new map
+    app_.playerCharacterSpawned = false;
+}
+
 void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float z) {
     if (!renderer_ || !assetManager_ || !assetManager_->isInitialized()) {
         LOG_WARNING("Cannot load online terrain: renderer or assets not ready");
@@ -799,88 +884,7 @@ void WorldLoader::loadOnlineWorldTerrain(uint32_t mapId, float x, float y, float
     LOG_DEBUG("loadOnlineWorldTerrain: mapId=", mapId, " loadedMapId_=", loadedMapId_);
     bool hasRendererData = renderer_ && (renderer_->getWMORenderer() || renderer_->getM2Renderer());
     if (loadedMapId_ != 0xFFFFFFFF || hasRendererData) {
-        LOG_WARNING("Map change: cleaning up old map ", loadedMapId_, " before loading map ", mapId);
-        // How long each step holds the main thread: nothing is sent to the
-        // server meanwhile, and a minute of silence is a disconnect.
-        using CleanupClock = std::chrono::steady_clock;
-        const auto cleanupStart = CleanupClock::now();
-        auto stepStart = cleanupStart;
-        std::string cleanupSteps;
-        auto cleanupStep = [&](const char* name) {
-            const auto now = CleanupClock::now();
-            const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - stepStart).count();
-            cleanupSteps += std::string(cleanupSteps.empty() ? "" : ", ") + name + " " + std::to_string(ms) + " ms";
-            stepStart = now;
-        };
-
-        // Clear pending queues first (these don't touch GPU resources)
-        entitySpawner_->clearAllQueues();
-        cleanupStep("queues");
-
-        // Transport GUIDs are reused across maps (for example, Undercity elevator
-        // GUIDs become Deeprun tram GUIDs). The renderer instances are map-local,
-        // so the logical transport/path state must be map-local too; otherwise a
-        // newly spawned SubwayCar is rebound to the old elevator path.
-        if (gameHandler_) {
-            gameHandler_->clearPlayerTransport();
-            if (auto* tm = gameHandler_->getTransportManager()) {
-                tm->clearTransports();
-            }
-        }
-
-        if (renderer_) {
-            // Clear all world geometry from old map (including textures/models).
-            // WMO clearAll and M2 clear both call vkDeviceWaitIdle internally,
-            // ensuring no GPU command buffers reference old resources.
-            cleanupStep("transports");
-            if (auto* wmo = renderer_->getWMORenderer()) {
-                wmo->clearAll();
-            }
-            cleanupStep("buildings");
-            if (auto* m2 = renderer_->getM2Renderer()) {
-                m2->clear();
-            }
-            cleanupStep("models");
-
-            // Full clear of character renderer: removes all instances, models,
-            // textures, and resets descriptor pools. This prevents stale GPU
-            // resources from accumulating across map changes (old creature
-            // models, bone buffers, texture descriptor sets) which can cause
-            // VK_ERROR_DEVICE_LOST on some drivers.
-            if (auto* cr = renderer_->getCharacterRenderer()) {
-                cr->clear();
-                renderer_->setCharacterFollow(0);
-            }
-            cleanupStep("characters");
-            // Reset equipment dirty tracking so composited textures are rebuilt
-            // after spawnPlayerCharacter() recreates the character instance.
-            if (gameHandler_) {
-                gameHandler_->resetEquipmentDirtyTracking();
-            }
-
-            if (auto* terrain = renderer_->getTerrainManager()) {
-                terrain->softReset();
-                terrain->setStreamingEnabled(true);  // Re-enable in case previous map disabled it
-            }
-            cleanupStep("terrain");
-            if (auto* questMarkers = renderer_->getQuestMarkerRenderer()) {
-                questMarkers->clear();
-            }
-            if (auto* footprints = renderer_->getFootprintRenderer()) {
-                footprints->clear();
-            }
-            if (auto* ac = renderer_->getAnimationController()) ac->clearMount();
-        }
-
-        // Clear application-level instance tracking (after renderer cleanup)
-        entitySpawner_->resetAllState();
-        cleanupStep("rest");
-        LOG_INFO("Map change cleanup: ", cleanupSteps, "; total ",
-                 std::chrono::duration_cast<std::chrono::milliseconds>(CleanupClock::now() - cleanupStart).count(),
-                 " ms");
-
-        // Force player character re-spawn on new map
-        app_.playerCharacterSpawned = false;
+        cleanUpPreviousMap(mapId);
     }
 
     // Resolve map folder name from Map.dbc (authoritative for world/instance maps).

@@ -114,6 +114,10 @@ private:
                          const glm::vec3& spawnCanonical, const glm::vec3& spawnRender,
                          const LoadingUi& ui);
 
+    /// Drop everything the map being left had: its queues, transports, world
+    /// geometry and instance tracking. `mapId` is the map being loaded.
+    void cleanUpPreviousMap(uint32_t mapId);
+
     Application& app_;
     rendering::Renderer* renderer_;
     pipeline::AssetManager* assetManager_;
