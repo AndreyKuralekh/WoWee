@@ -142,7 +142,7 @@ def use_counts(names):
     declaration or out-of-line definition."""
     counts = collections.Counter()
     wanted = set(names)
-    pattern = re.compile(r"\b(" + "|".join(re.escape(n) for n in names) + r")\b")
+    word = re.compile(r"\w+")
     for folder in ("src", "include", "tools", "tests"):
         base = ROOT / folder
         if not base.exists():
@@ -187,11 +187,12 @@ def use_counts(names):
                 # This file's own prose is counted too, so do not name a dead
                 # function here.
                 stripped_line = re.sub(r"//.*|/\*.*?\*/", "", stripped_line)
-                for match in pattern.finditer(stripped_line):
-                    name = match.group(1)
+                for name in word.findall(stripped_line):
+                    if name not in wanted:
+                        continue
                     # A function's own definition is not a use of it; anything
                     # else on the same line still is.
-                    if name == defined_here and name in wanted:
+                    if name == defined_here:
                         continue
                     counts[name] += 1
     return counts

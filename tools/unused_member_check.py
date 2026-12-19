@@ -171,6 +171,11 @@ def main():
                 return access == "private"
         return False
 
+    # The names each file mentions at all, and the ones it reaches through an
+    # object, so a member is looked for only in the files that have it.
+    words_in = {p: set(re.findall(r"\w+", t)) for p, t in corpus.items()}
+    reached_in = {p: set(re.findall(r"(?:\.|->)\s*(\w+)", t)) for p, t in corpus.items()}
+
     def never_referenced(name, path, decl_line, scope):
         """True when the declaration is the only mention of this member.
 
@@ -179,10 +184,9 @@ def main():
         has to cover members that do not follow it.
         """
         word = re.compile(r"\b%s\b" % re.escape(name))
-        qualified = re.compile(r"(?:\.|->)\s*%s\b" % re.escape(name))
         for where in (scope if scope is not None else corpus):
             text = corpus.get(where)
-            if text is None or not word.search(text):
+            if text is None or name not in words_in[where]:
                 continue
             for raw in text.split("\n"):
                 if not word.search(raw):
@@ -193,10 +197,8 @@ def main():
         # A public member can be read through an object from anywhere, so a
         # qualified mention outside the scope still counts.
         if scope is not None:
-            for where, text in corpus.items():
-                if where in scope:
-                    continue
-                if qualified.search(text):
+            for where, reached in reached_in.items():
+                if where not in scope and name in reached:
                     return False
         return True
 

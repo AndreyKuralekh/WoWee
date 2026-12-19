@@ -481,11 +481,14 @@ register_test_target(test_warden_reloc)
 # The fast interface sweeps, run as a test so they stop depending on someone
 # remembering. Each fault they catch raises nothing, logs nothing and fails no
 # other test: a panel drawn twice, a binding answering short, a manifest entry
-# resolving to no file, bootstrap Lua replacing the binding beneath it. Under
-# three seconds for all of them; the slower reports stay manual.
+# resolving to no file, bootstrap Lua replacing the binding beneath it. Well
+# under a minute for all of them; the slower reports stay manual.
 if(Python3_Interpreter_FOUND)
     add_test(NAME sweep_guard
              COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/sweep_guard.py)
+    # Over whatever --timeout the run was given: it reads the whole tree some
+    # ninety times, and a machine busy with the other tests takes longer.
+    set_tests_properties(sweep_guard PROPERTIES TIMEOUT 600)
 endif()
 
 # ── unicorn_stub_compiles ────────────────────────────────────────

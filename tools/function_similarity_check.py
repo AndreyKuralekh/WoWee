@@ -62,6 +62,7 @@ file under a new class name and confirm this names the pair.
 """
 import collections
 import difflib
+import math
 import pathlib
 import re
 import sys
@@ -217,6 +218,39 @@ def bodies(path):
     return out
 
 
+def candidate_pairs(codes):
+    """The pairs (i, j), i < j, that can score THRESHOLD, and few besides.
+
+    The score is twice the lines two bodies share over their lengths together,
+    so a pair at THRESHOLD shares at least THRESHOLD / (2 - THRESHOLD) of the
+    longer one's lines, and of the shorter one's. Take each body's lines rarest
+    first: two that share that many share one among the few that are left over,
+    plus one. Comparing every pair in full took this past seven minutes.
+    """
+    share = THRESHOLD / (2.0 - THRESHOLD)
+    # A line's second occurrence in a body is a line of its own.
+    tokens = []
+    for code in codes:
+        seen = collections.Counter()
+        own = []
+        for line in code:
+            own.append((line, seen[line]))
+            seen[line] += 1
+        tokens.append(own)
+    frequency = collections.Counter(t for own in tokens for t in own)
+
+    holders = collections.defaultdict(list)
+    out = set()
+    for j, own in enumerate(tokens):
+        own.sort(key=lambda t: (frequency[t], t))
+        # The small margin is for rounding: it can only keep a pair, not lose one.
+        needed = math.ceil(share * len(own) - 1e-9)
+        for token in own[:len(own) - needed + 1]:
+            out.update((i, j) for i in holders[token])
+            holders[token].append(j)
+    return sorted(out)
+
+
 def main() -> int:
     src = ROOT / "src"
     if not src.is_dir():
@@ -243,37 +277,29 @@ def main() -> int:
         print("Found no function bodies at all, which cannot be right.")
         return 1
 
-    buckets = collections.defaultdict(list)
-    for rec in found:
-        buckets[len(rec[2]) // 3].append(rec)
-
     settled = settled_pairs()
-    seen, hits = set(), []
-    for key, group in sorted(buckets.items()):
-        # Every bucket within six of this one, not just the next.
+    hits = []
+    # Shorter body first, as the comparison is not quite symmetric.
+    found.sort(key=lambda rec: len(rec[2]) // 3)
+    for i, j in candidate_pairs([code for _, _, code in found]):
+        file_a, name_a, code_a = found[i]
+        file_b, name_b, code_b = found[j]
+        # Every pair within six buckets of three code lines, not just the next.
         #
-        # Buckets are three code lines wide, so comparing only the neighbour
-        # meant two functions whose lengths differed by more than about six
-        # lines were never compared at all - however alike they were. A
-        # ninety-line parser and its ninety-eight-line copy score 0.96 and were
-        # invisible; so, for that matter, would the guild roster's 31-line and
-        # 99-line copies have been. Costs seven seconds over the whole tree.
-        near = []
-        for offset in range(-6, 7):
-            near += buckets.get(key + offset, [])
-        for file_a, name_a, code_a in group:
-            for file_b, name_b, code_b in near:
-                if (file_a, name_a) == (file_b, name_b):
-                    continue
-                pair = tuple(sorted([(file_a, name_a), (file_b, name_b)]))
-                if pair in seen:
-                    continue
-                seen.add(pair)
-                if tuple(sorted((name_a, name_b))) in settled:
-                    continue
-                ratio = difflib.SequenceMatcher(None, code_a, code_b).ratio()
-                if ratio >= THRESHOLD:
-                    hits.append((ratio, len(code_a), file_a, name_a, file_b, name_b))
+        # Comparing only the neighbour meant two functions whose lengths
+        # differed by more than about six lines were never compared at all -
+        # however alike they were. A ninety-line parser and its ninety-eight-line
+        # copy score 0.96 and were invisible; so, for that matter, would the
+        # guild roster's 31-line and 99-line copies have been.
+        if len(code_b) // 3 - len(code_a) // 3 > 6:
+            continue
+        if (file_a, name_a) == (file_b, name_b):
+            continue
+        if tuple(sorted((name_a, name_b))) in settled:
+            continue
+        ratio = difflib.SequenceMatcher(None, code_a, code_b).ratio()
+        if ratio >= THRESHOLD:
+            hits.append((ratio, len(code_a), file_a, name_a, file_b, name_b))
 
     hits.sort(reverse=True)
     print(f"{len(found)} function bodies of {MIN_LINES}..{MAX_LINES} code lines")

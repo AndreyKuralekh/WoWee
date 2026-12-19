@@ -15,7 +15,7 @@ count passes and is meant to be followed by lowering the ceiling here - a
 ratchet, not a snapshot. Where the honest answer is none, the ceiling is zero
 and lowering it is not possible.
 
-These run in about a minute together, which is why they are the ones wired
+These run in well under a minute together, which is why they are the ones wired
 into the build; the slower reports - element readiness, the unbound global
 scan, the ungated-draw walk - stay manual. The line here used to say six of
 them in under three seconds, and had said so for long enough that the count was
@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 TOOLS = pathlib.Path(__file__).resolve().parent
 ROOT = TOOLS.parent
@@ -1979,7 +1980,14 @@ def main():
         absent = missing_input(tool)
         if absent:
             skipped[tool] = absent
-            continue
+    # Side by side, since each only reads the tree. The ones that drive
+    # framexml_run share its config root, so they take turns afterwards.
+    wanted = [tool for tool in outputs if tool not in skipped]
+    in_turn = [tool for tool in wanted if "framexml_run" in (TOOLS / tool).read_text(encoding="utf-8")]
+    together = [tool for tool in wanted if tool not in in_turn]
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        outputs.update(zip(together, pool.map(run, together)))
+    for tool in in_turn:
         outputs[tool] = run(tool)
 
     failures = []
