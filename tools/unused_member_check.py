@@ -102,9 +102,22 @@ def main():
     for path in corpus:
         by_stem.setdefault(path.stem, []).append(path)
 
+    # And which files define members of which class. A class is not always
+    # written in files named after its header: xr::XrSystem is in xr_frame.cpp
+    # and xr_input.cpp, and the Renderer's VR half is in xr_renderer.cpp. By
+    # the name alone everything read only there looked unread.
+    defines = {}
+    for path, text in corpus.items():
+        if path.suffix in (".cpp", ".mm"):
+            for name in set(re.findall(r"^[^\s/#][^;\n]*?\b(\w+)::~?\w+\s*\(", text, re.M)):
+                defines.setdefault(name, set()).add(path)
+    CLASS = re.compile(r"^[ \t]*(?:class|struct)\s+(\w+)[^;{}()]*\{", re.M)
+
     def scope_for(header):
         stem = header.stem
         own = {header}
+        for name in CLASS.findall(corpus[header]):
+            own |= defines.get(name, set())
         for other_stem, paths in by_stem.items():
             if other_stem == stem or other_stem.startswith(stem + "_"):
                 own.update(p for p in paths if p.suffix in (".cpp", ".mm"))
