@@ -26,6 +26,9 @@ For every schema key, finds the field it binds to in settings_panel.cpp's
 binding tables, then asks whether that field is both written by saveSettings and
 read by loadSettings. A field missing from either is reported.
 
+The controller buttons of a VR build are kept in vr_controls.cfg by the VR
+module's own table; controller_keys checks that half.
+
 WHAT IT CANNOT SEE
 
 Whether the value written is the value meant, or whether the key names in the
@@ -103,6 +106,36 @@ def chatAliases():
     return out
 
 
+CONTROLS = ROOT / "src/xr/xr_controls.cpp"
+CONTROLS_USER = ROOT / "src/xr/xr_input.cpp"
+
+
+def controller_keys():
+    """The schema keys kept in vr_controls.cfg instead of settings.cfg.
+
+    What the VR controllers' buttons do is a table the VR module owns and
+    writes to a file of its own: "vrbtn<button>" alone and "vrmod<button>" with
+    the modifier, for each row of kButtons, and "vrlayout", which is not stored
+    but worked out from them. Read from the source, so a key for a button the
+    table does not have is still reported - and so are all of them if either
+    half of the file's reader or writer stops going through the table.
+    """
+    if not CONTROLS.is_file():
+        return set()
+    text = CONTROLS.read_text(encoding="utf-8")
+    user = CONTROLS_USER.read_text(encoding="utf-8")
+    save = body(text, "bool ControlBindings::save")
+    load = body(text, "bool ControlBindings::load")
+    halves = all(s in save for s in ("kButtons[i].id", "plain[i]", "shifted[i]")) and \
+        all(s in load for s in ("kButtons[i].id", "plain", "shifted")) and \
+        all(f"controls_.{verb}(controlsConfigPath())" in user for verb in ("save", "load"))
+    table = re.search(r"kButtons\[kControlButtonCount\] = \{(.*?)\n\};", text, re.S)
+    if not halves or not table:
+        return set()
+    buttons = re.findall(r'\{"[^"]*", "(\w+)"\}', table.group(1))
+    return {"vrlayout"} | {prefix + b for prefix in ("vrbtn", "vrmod") for b in buttons}
+
+
 def mentions(where, member):
     return member in where or chatAliases().get(member, member) in where
 
@@ -124,9 +157,10 @@ def main():
         print("Could not find saveSettings or loadSettings. Do not believe the zero.")
         return 1
 
+    elsewhere = controller_keys()
     unbound, unsaved, unloaded = [], [], []
     for key in keys:
-        if key in EXPECTED:
+        if key in EXPECTED or key in elsewhere:
             continue
         member = binds.get(key)
         if not member:
@@ -137,7 +171,8 @@ def main():
         if not mentions(load, member):
             unloaded.append((key, member))
 
-    print(f"{len(keys)} settings in the schema, {len(EXPECTED)} settled\n")
+    print(f"{len(keys)} settings in the schema, {len(EXPECTED)} settled, "
+          f"{len(elsewhere & set(keys))} in vr_controls.cfg\n")
 
     rows = [("no field behind it", unbound and [(k, "") for k in unbound] or []),
             ("never written to the config file", unsaved),
