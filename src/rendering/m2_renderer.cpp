@@ -894,14 +894,15 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     // Pipeline derivatives - opaque is the base, others derive from it for shared state optimization
     auto buildM2Pipeline = [&](VkPipelineColorBlendAttachmentState blendState, bool depthWrite,
                                VkPipelineCreateFlags flags = 0, VkPipeline basePipeline = VK_NULL_HANDLE,
-                               bool alphaToCoverage = false, bool leaf = false) -> VkPipeline {
-        const VkBool32 enabled = VK_TRUE;
+                               bool alphaToCoverage = false, uint32_t leafMode = 0) -> VkPipeline {
+        const uint32_t enabled = leafMode;
         const VkSpecializationMapEntry entry{0, 0, sizeof(enabled)};
         const VkSpecializationInfo spec{1, &entry, sizeof(enabled), &enabled};
         auto fragment = m2Frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT);
-        if (leaf) fragment.pSpecializationInfo = &spec;
+        auto vertex = m2Vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT);
+        if (leafMode) vertex.pSpecializationInfo = fragment.pSpecializationInfo = &spec;
         auto builder = PipelineBuilder()
-            .setShaders(m2Vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), fragment)
+            .setShaders(vertex, fragment)
             .setVertexInput({m2Binding}, m2Attrs)
             .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
             .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
@@ -944,7 +945,13 @@ bool M2Renderer::buildMainPassPipelines(VkDescriptorSetLayout perFrameLayout) {
     if (!skyMode_ && (core::envFlagEnabled("WOWEE_VR_LEAF_COMPARE", false) ||
                      core::envFlagEnabled("WOWEE_VR_LEAF", true))) {
         leafPipeline_ = buildM2Pipeline(PipelineBuilder::blendDisabled(), true,
-                                        VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_, true, true);
+                                        VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_, true, 1);
+        if (core::envFlagEnabled("WOWEE_VR_VERTEX_TINT", false) ||
+            core::envFlagEnabled("WOWEE_VR_SURFACE_COMPARE", false)) {
+            tintedLeafPipeline_ = buildM2Pipeline(PipelineBuilder::blendDisabled(), true,
+                                                  VK_PIPELINE_CREATE_DERIVATIVE_BIT, opaquePipeline_, true, 2);
+            if (!tintedLeafPipeline_) LOG_WARNING("M2: vertex tint unavailable, keeping fragment tint");
+        }
     }
 #endif
     alphaPipeline_ = buildM2Pipeline(PipelineBuilder::blendAlpha(), false,
@@ -1864,6 +1871,7 @@ void M2Renderer::shutdown() {
     auto destroyPipeline = [&](VkPipeline& p) { if (p) { vkDestroyPipeline(device, p, nullptr); p = VK_NULL_HANDLE; } };
     destroyPipeline(opaquePipeline_);
     destroyPipeline(cutoutPipeline_);
+    destroyPipeline(tintedLeafPipeline_);
     destroyPipeline(leafPipeline_);
     destroyPipeline(alphaTestPipeline_);
     destroyPipeline(alphaPipeline_);

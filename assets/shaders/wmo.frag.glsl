@@ -1,5 +1,8 @@
 #version 450
 
+// No discard instruction for solid walls. Cutouts still test the texture.
+layout(constant_id = 0) const bool solidWall = false;
+
 layout(set = 0, binding = 0) uniform PerFrame {
     mat4 view;
     mat4 projection;
@@ -213,7 +216,7 @@ void main() {
     }
 
     vec4 texColor = hasTexture != 0 ? textureGrad(uTexture, finalUV, uvDx, uvDy) : vec4(1.0);
-    if (alphaTest != 0 && texColor.a < 0.5) discard;
+    if (!solidWall && alphaTest != 0 && texColor.a < 0.5) discard;
 
     // Compute normal (with normal mapping if enabled)
     vec3 norm = vertexNormal;

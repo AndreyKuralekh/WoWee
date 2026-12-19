@@ -356,3 +356,17 @@ TEST_CASE("profile writer preserves order, drains at close and bounds stalled ou
     writer.stop();
     CHECK(rows == std::vector<int>{1, 2, 3, 6});
 }
+
+TEST_CASE("VR surface comparison balances both variants in eight seconds") {
+    using wowee::xr::surfaceVariant;
+    CHECK_FALSE(surfaceVariant(0));
+    CHECK_FALSE(surfaceVariant(1.999));
+    CHECK(surfaceVariant(2));
+    CHECK(surfaceVariant(5.999));
+    CHECK_FALSE(surfaceVariant(6));
+    CHECK_FALSE(surfaceVariant(8));
+    CHECK(surfaceVariant(10));
+    int variantFrames = 0;
+    for (int i = 0; i < 720; ++i) variantFrames += surfaceVariant(i / 90.0);
+    CHECK(variantFrames == 360);
+}

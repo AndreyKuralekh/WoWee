@@ -1089,7 +1089,7 @@ void M2Renderer::verifyEnclosure() {
 
 void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
                         VkCommandBuffer blendCmd, VkCommandBuffer cutoutCmd, VkCommandBuffer foliageCmd,
-                        bool specializeLeaves) {
+                        bool specializeLeaves, bool vertexTint) {
     roomStats_ = {};
     lastDrawCallCount = lastLeafDraws_ = lastSpecializedDraws_ = 0;
     if (instances.empty() || !opaquePipeline_) {
@@ -2159,7 +2159,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                         batch.materialUBOMapped && batch.texture && batch.texture != whiteTexture_.get() &&
                         batch.combine2 < 0 && !batch.colorKeyBlack && !(batch.materialFlags & 1) &&
                         !model.isVolumetricBeam && !batch.volumetricBeam) {
-                        desiredPipeline = leafPipeline_;
+                        desiredPipeline = vertexTint && tintedLeafPipeline_ ? tintedLeafPipeline_ : leafPipeline_;
                     }
                     if (cutoutCmd && foliageCmd && (forceCutout || effectiveBlendMode == 1)) {
                         target = leaf ? foliageCmd : cutoutCmd;
@@ -2210,7 +2210,7 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                     vkCmdDrawIndexed(target, batch.indexCount, groupSize, batch.indexStart, 0, 0);
                     if (leaf) {
                         ++lastLeafDraws_;
-                        if (desiredPipeline == leafPipeline_) ++lastSpecializedDraws_;
+                        if (desiredPipeline == leafPipeline_ || desiredPipeline == tintedLeafPipeline_) ++lastSpecializedDraws_;
                     }
                     if (skyMode_) ++skyDiagDrawsOpaque_;
                     lastDrawCallCount++;

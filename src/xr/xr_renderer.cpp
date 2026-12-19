@@ -10,6 +10,9 @@
 #include "core/logger.hpp"
 #include "core/env_flag.hpp"
 #include "xr/frame_trace.hpp"
+#ifdef _WIN32
+#include "../rendering/vr_sync_trace.hpp"
+#endif
 #include "rendering/animation_controller.hpp"
 #include "rendering/camera.hpp"
 #include "rendering/camera_controller.hpp"
@@ -763,13 +766,42 @@ void Renderer::vrProfileWorld(uint32_t eye, VkCommandBuffer selection) {
     pass.renderPass = vkCtx->getSceneContinueRenderPass();
     pass.framebuffer = vrEyes_->framebuffer[eye];
     pass.renderArea.extent = vrEyes_->extent;
+    // A secondary-only pass cannot record primary queries inside it.
+    // Surround each measured pass outside the render pass boundaries.
+#ifdef _WIN32
+    const auto counter = [&](uint32_t kind) -> int {
+        const int base = int(eye) * 4;
+        switch (kind) {
+            case SEC_WMO: return base;
+            case SEC_M2: return base + 1;
+            case SEC_M2_CUTOUT: return base + 2;
+            case SEC_M2_FOLIAGE: return base + 3;
+            default: return -1;
+        }
+    };
+    const unsigned slot = vkCtx->getCurrentFrame();
+    int query = -1;
+    if (vrFragmentStats_ && vrWorldCmdCount_ && counter(vrWorldKinds_[0]) >= 0) {
+        vkCmdEndRenderPass(currentCmd);
+        query = counter(vrWorldKinds_[0]);
+        vrTrace.beginFragments(currentCmd, slot, query);
+        vkCmdBeginRenderPass(currentCmd, &pass, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+    }
+#endif
     for (uint32_t i = 0; i < vrWorldCmdCount_; ++i) {
         const auto cmd = (i == vrWorldSelectionAt_ && selection) ? selection : vrWorldCmds_[i];
         vkCmdExecuteCommands(currentCmd, 1, &cmd);
         const char* mark = labels[eye][vrWorldKinds_[i]];
         if (!mark) continue;
         vkCmdEndRenderPass(currentCmd);
+#ifdef _WIN32
+        if (query >= 0) vrTrace.endFragments(currentCmd, slot, query);
+#endif
         vkCtx->gpuMark(currentCmd, mark);
+#ifdef _WIN32
+        query = vrFragmentStats_ && i + 1 < vrWorldCmdCount_ ? counter(vrWorldKinds_[i + 1]) : -1;
+        if (query >= 0) vrTrace.beginFragments(currentCmd, slot, query);
+#endif
         vkCmdBeginRenderPass(currentCmd, &pass, VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
     }
 }
@@ -1130,10 +1162,22 @@ void Renderer::vrRenderEyes() {
     static const bool m2Mask = core::envFlagEnabled("WOWEE_VR_M2_MASK", false);
     static const bool compareLeaf = core::envFlagEnabled("WOWEE_VR_LEAF_COMPARE", false);
     static const bool useLeaf = core::envFlagEnabled("WOWEE_VR_LEAF", true);
+    static const bool surfaces = core::envFlagEnabled("WOWEE_VR_SURFACE_COMPARE", false);
+    static const bool overdraw = core::envFlagEnabled("WOWEE_VR_OVERDRAW", false);
+    static const bool walls = core::envFlagEnabled("WOWEE_VR_SOLID_WALLS", true);
+    static const bool tint = core::envFlagEnabled("WOWEE_VR_VERTEX_TINT", false);
+    bool variant = false;
     xr::M2Probe materials{};
     auto mode = xr::GpuMode::Normal;
     if (shared && xr::trace.id && vkCtx->getSceneContinueRenderPass()) {
-        if ((compareM2 || compareLeaf) && vrBodyShown_ && !xr::system().bodyArmsOnly()) {
+        if ((surfaces || overdraw) && vrBodyShown_ && !xr::system().bodyArmsOnly()) {
+            const auto now = std::chrono::steady_clock::now();
+            auto& start = vrEyes_->probeStart;
+            if (start == std::chrono::steady_clock::time_point{}) start = now;
+            variant = xr::surfaceVariant(std::chrono::duration<double>(now - start).count());
+            materials.split = overdraw;
+            mode = xr::GpuMode::Detail;
+        } else if ((compareM2 || compareLeaf) && vrBodyShown_ && !xr::system().bodyArmsOnly()) {
             const auto now = std::chrono::steady_clock::now();
             auto& start = vrEyes_->probeStart;
             if (start == std::chrono::steady_clock::time_point{}) start = now;
@@ -1158,6 +1202,13 @@ void Renderer::vrRenderEyes() {
     // Keep the original material shader for the independent light-mask
     // comparison. Otherwise use the optimized pipeline in ordinary VR.
     vrSpecializeLeaves_ = compareLeaf ? materials.enabled : (useLeaf && !compareM2);
+    vrSolidWalls_ = surfaces ? variant : walls;
+    vrVertexTint_ = vrSpecializeLeaves_ && (surfaces ? variant : tint);
+#ifdef _WIN32
+    vrFragmentStats_ = overdraw && vrGpuDetail_ && vrTrace.countingFragments();
+#endif
+    xr::trace.solidWalls = vrSolidWalls_;
+    xr::trace.vertexTint = vrVertexTint_;
     xr::trace.m2Leaf = vrSpecializeLeaves_;
     xr::trace.m2Split = vrSplitM2_;
     xr::trace.gpuMode = static_cast<unsigned>(mode);
@@ -1337,6 +1388,7 @@ void Renderer::vrRenderEyes() {
 
     vrWorldShared_ = false;
     vrGpuDetail_ = false;
+    vrFragmentStats_ = vrSolidWalls_ = vrVertexTint_ = false;
     vrSplitM2_ = false;
     vrSpecializeLeaves_ = false;
     vrEarlyWmo_ = false;

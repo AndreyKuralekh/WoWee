@@ -3657,9 +3657,10 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
             });
         }
 
-        bool earlyWmo = false, wmoReady = false;
+        bool earlyWmo = false, wmoReady = false, solidWalls = false;
 #ifdef WOWEE_VR
         earlyWmo = vrEyePass_ && vrEarlyWmo_ && skySystem && !skipSky;
+        solidWalls = vrEyePass_ && vrSolidWalls_;
 #endif
         if (wmoRenderer && camera && !skipWMO) {
             wmoFuture = core::ThreadPool::frameWorkers().submit([&]() -> double {
@@ -3671,7 +3672,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                     late = beginSecondary(SEC_WMO_BLEND);
                     setSecondaryViewportScissor(late);
                 }
-                wmoRenderer->render(cmd, perFrameSet, *camera, &characterPosition, late);
+                wmoRenderer->render(cmd, perFrameSet, *camera, &characterPosition, late, solidWalls);
                 if (late) vkEndCommandBuffer(late);
                 vkEndCommandBuffer(cmd);
                 return std::chrono::duration<double, std::milli>(
@@ -3725,10 +3726,11 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                 VkCommandBuffer cmd = beginSecondary(SEC_M2);
                 setSecondaryViewportScissor(cmd);
                 const auto begin = Clock::now();
-                bool specializeLeaves = false;
+                bool specializeLeaves = false, vertexTint = false;
                 VkCommandBuffer blend = VK_NULL_HANDLE, cutout = VK_NULL_HANDLE, foliage = VK_NULL_HANDLE;
 #ifdef WOWEE_VR
                 specializeLeaves = vrSpecializeLeaves_;
+                vertexTint = vrEyePass_ && vrVertexTint_;
                 if (vrSplitM2_) {
                     cutout = beginSecondary(SEC_M2_CUTOUT);
                     setSecondaryViewportScissor(cutout);
@@ -3740,7 +3742,7 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
                     setSecondaryViewportScissor(blend);
                 }
 #endif
-                m2Renderer->render(cmd, perFrameSet, *camera, blend, cutout, foliage, specializeLeaves);
+                m2Renderer->render(cmd, perFrameSet, *camera, blend, cutout, foliage, specializeLeaves, vertexTint);
                 if (foliage) vkEndCommandBuffer(foliage);
                 if (cutout) vkEndCommandBuffer(cutout);
                 const auto models = Clock::now();
@@ -5150,6 +5152,8 @@ VkCommandBuffer Renderer::beginSecondary(uint32_t secondaryIndex) {
     // One recording is executed in both eyes' passes: that takes the flag,
     // and a buffer that names no framebuffer of its own.
     if (vrWorldShared_) {
+        if (vrFragmentStats_)
+            inheritInfo.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
         inheritInfo.framebuffer = VK_NULL_HANDLE;
         beginInfo.flags |= VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
     }

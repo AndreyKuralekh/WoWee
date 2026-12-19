@@ -526,6 +526,7 @@ private:
     bool vrGpuDetail_ = false;
     bool vrSplitM2_ = false;
     bool vrSpecializeLeaves_ = false;
+    bool vrSolidWalls_ = false, vrVertexTint_ = false, vrFragmentStats_ = false;
     void vrPrepareFrameLights();
     bool vrEarlyWmo_ = false;
     uint32_t vrWorldKinds_[NUM_SECONDARIES] = {};

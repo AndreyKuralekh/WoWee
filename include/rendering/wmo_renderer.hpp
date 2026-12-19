@@ -248,7 +248,8 @@ public:
     // A separate late buffer lets the sky depth-test against opaque walls
     // while retaining the sky behind blended windows and glass.
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
-                const glm::vec3* viewerPos = nullptr, VkCommandBuffer late = VK_NULL_HANDLE);
+                const glm::vec3* viewerPos = nullptr, VkCommandBuffer late = VK_NULL_HANDLE,
+                bool solidWalls = false);
 
     /**
      * Initialize shadow pipeline (Phase 7)
@@ -1029,6 +1030,7 @@ private:
 
     // Vulkan pipelines
     VkPipeline opaquePipeline_ = VK_NULL_HANDLE;
+    VkPipeline solidPipeline_ = VK_NULL_HANDLE;
     VkPipeline transparentPipeline_ = VK_NULL_HANDLE;
     VkPipeline glassPipeline_ = VK_NULL_HANDLE;      // alpha blend + depth write (windows)
     VkPipeline wireframePipeline_ = VK_NULL_HANDLE;

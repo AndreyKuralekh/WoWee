@@ -153,13 +153,13 @@ bool VkContext::initialize(SDL_Window* window) {
 void VkContext::shutdown() {
     if (!device && !instance) return;  // Already shut down or never initialized
 
-#if defined(WOWEE_VR) && defined(_WIN32)
-    vrTrace.close(); // Drain timestamp calibration before device teardown.
-#endif
     LOG_DEBUG("VkContext::shutdown - vkDeviceWaitIdle...");
     if (device) {
         vkDeviceWaitIdle(device);
     }
+#if defined(WOWEE_VR) && defined(_WIN32)
+    vrTrace.close(); // No submitted work can still reference its query pool.
+#endif
 
     // Clear deferred cleanup queues WITHOUT executing them.  By this point the
     // sub-renderers (which own the descriptor pools/buffers these lambdas
@@ -861,6 +861,11 @@ bool VkContext::createLogicalDevice() {
 
 #if defined(WOWEE_VR) && defined(_WIN32)
     const bool profileVr = xr::system().available() && core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+    const bool statsWanted = profileVr && core::envFlagEnabled("WOWEE_VR_OVERDRAW", false);
+    VkPhysicalDeviceFeatures statsFeatures{};
+    statsFeatures.pipelineStatisticsQuery = statsFeatures.inheritedQueries = VK_TRUE;
+    const bool statsEnabled = statsWanted && vkbPhysicalDevice_.enable_features_if_present(statsFeatures);
+    if (statsWanted && !statsEnabled) LOG_WARNING("VR: inherited fragment statistics unavailable");
     const bool calibrated = profileVr &&
         vkbPhysicalDevice_.enable_extension_if_present(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
 #endif
@@ -1068,7 +1073,7 @@ bool VkContext::createLogicalDevice() {
     auto vkbDevice = devRet.value();
     device = vkbDevice.device;
 #if defined(WOWEE_VR) && defined(_WIN32)
-    if (profileVr) vrTrace.open(instance, physicalDevice, device, calibrated);
+    if (profileVr) vrTrace.open(instance, physicalDevice, device, calibrated, statsEnabled);
 #endif
 
     // Resolved once here rather than per barrier. The core name, since the
@@ -3043,6 +3048,9 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
         gpuMark(frame.commandBuffer, "frame start");
     }
 
+#if defined(WOWEE_VR) && defined(_WIN32)
+    vrTrace.resetFragments(frame.commandBuffer, currentFrame);
+#endif
     xr::markBegin(xr::BeginPart::Commands);
     // Same-queue batches publish their writes at the end of the upload
     // command buffer. pollUploadBatches retains staging until its own fence

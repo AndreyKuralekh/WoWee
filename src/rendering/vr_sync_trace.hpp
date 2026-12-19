@@ -36,6 +36,9 @@ class VrSyncTrace {
     };
     uint64_t dropped_ = 0;
     bool active_ = false;
+    VkDevice device_ = VK_NULL_HANDLE;
+    VkQueryPool fragments_ = VK_NULL_HANDLE;
+    static constexpr unsigned kCounters = 8;
     xr::TraceWriter<Sample> writer_;
 
     void calibrate(VkDevice device) {
@@ -56,7 +59,22 @@ class VrSyncTrace {
     }
 
 public:
-    void open(VkInstance instance, VkPhysicalDevice physical, VkDevice device, bool extension) {
+    bool countingFragments() const { return fragments_ != VK_NULL_HANDLE; }
+
+    void resetFragments(VkCommandBuffer cmd, unsigned slot) const {
+        if (fragments_) vkCmdResetQueryPool(cmd, fragments_, slot * kCounters, kCounters);
+    }
+
+    void beginFragments(VkCommandBuffer cmd, unsigned slot, unsigned index) const {
+        vkCmdBeginQuery(cmd, fragments_, slot * kCounters + index, 0);
+    }
+
+    void endFragments(VkCommandBuffer cmd, unsigned slot, unsigned index) const {
+        vkCmdEndQuery(cmd, fragments_, slot * kCounters + index);
+        xr::trace.fragmentMask |= 1u << index;
+    }
+
+    void open(VkInstance instance, VkPhysicalDevice physical, VkDevice device, bool extension, bool stats) {
         close();
         const char* log = std::getenv("WOWEE_LOG_FILE");
         if (!log || !*log) return;
@@ -80,6 +98,20 @@ public:
             LOG_WARNING("VR trace: could not open ", path);
             return;
         }
+        if (stats) {
+            VkQueryPoolCreateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+            info.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+            info.queryCount = kCounters * MAX_FRAMES_IN_FLIGHT;
+            info.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+            if (vkCreateQueryPool(device, &info, nullptr, &fragments_) == VK_SUCCESS) {
+                device_ = device;
+                LOG_INFO("VR fragment invocation counters enabled");
+            } else {
+                fragments_ = VK_NULL_HANDLE;
+                LOG_WARNING("VR: fragment counters could not be created");
+            }
+        }
         csv_.imbue(std::locale::classic());
         csv_ << std::fixed << std::setprecision(5)
              << "id,slot,previous,slot_ms,uploads_ms,xr_wait_ms,xr_begin_ms,submit_ms,submit_call_ms,"
@@ -95,6 +127,10 @@ public:
         for (unsigned eye = 0; eye < 2; ++eye)
             for (auto name : xr::gpuEyeStages)
                 csv_ << ",gpu" << eye << '_' << (name == "to headset" ? "copy" : name) << "_ms";
+        csv_ << ",solid_walls,vertex_tint";
+        for (unsigned eye = 0; eye < 2; ++eye)
+            for (auto name : {"wmo", "m2", "cutout", "foliage"})
+                csv_ << ",fs" << eye << '_' << name;
         csv_ << ",upload_submitted,upload_retired,upload_pending,upload_buffers,upload_wait\n";
         LOG_INFO("VR trace: GPU calibration=", calibrate_ != nullptr, " file=", path);
         // Only this worker touches the stream and the calibration pair from
@@ -106,6 +142,9 @@ public:
     void close() {
         active_ = false;
         writer_.stop();
+        if (fragments_) vkDestroyQueryPool(device_, fragments_, nullptr);
+        fragments_ = VK_NULL_HANDLE;
+        device_ = VK_NULL_HANDLE;
         if (csv_.is_open()) {
             csv_.close();
             if (!csv_) LOG_WARNING("VR trace: failed writing the profile");
@@ -135,6 +174,17 @@ public:
                  const char* const* labels = nullptr) {
         auto f = history_.take(slot);
         if (!f.world || !active_) return;
+        // The normal slot fence has signalled. Never wait for missing queries
+        // (a pass may be disabled); leave those CSV cells empty.
+        if (fragments_ && f.fragmentMask) {
+            for (unsigned i = 0; i < kCounters; ++i) {
+                if (!(f.fragmentMask & (1u << i))) continue;
+                if (vkGetQueryPoolResults(device_, fragments_, slot * kCounters + i, 1,
+                        sizeof(uint64_t), &f.fragments[i], sizeof(uint64_t),
+                        VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+                    f.fragmentMask &= ~(1u << i);
+            }
+        }
         const bool hasTail = stamps && n >= 2 && f.tail;
         // Copy the results before Vulkan reuses the slot. In particular, the
         // raw stamps and the label pointers are valid only on this thread.
@@ -183,6 +233,11 @@ private:
                 csv_ << ',';
                 if (ms) csv_ << *ms;
             }
+        }
+        csv_ << ',' << int(f.solidWalls) << ',' << int(f.vertexTint);
+        for (unsigned i = 0; i < kCounters; ++i) {
+            csv_ << ',';
+            if (f.fragmentMask & (1u << i)) csv_ << f.fragments[i];
         }
         csv_ << ',' << f.uploadSubmitted << ',' << f.uploadRetired << ',' << f.uploadPending
              << ',' << f.uploadBuffers << ',' << int(f.uploadWait) << '\n';

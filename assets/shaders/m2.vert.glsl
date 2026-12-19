@@ -1,5 +1,7 @@
 #version 450
 
+layout(constant_id = 0) const uint leafMode = 0u;
+
 layout(set = 0, binding = 0) uniform PerFrame {
     mat4 view;
     mat4 projection;
@@ -336,6 +338,13 @@ void main() {
     TexCoordAlt = vec4(aTexCoord + uvOff2, aTexCoord2 + uvOff2);
 
     InstanceOrigin = model[3].xyz;
+    // Only the dedicated leaf pipeline uses this flat varying for the
+    // instance tint. It has no light beams that need the world origin.
+    if (leafMode == 2u) {
+        float h = fract(sin(dot(model[3].xy, vec2(127.1, 311.7))) * 43758.5453);
+        InstanceOrigin = vec3(1.0 + (h - 0.5) * 0.10, 1.0,
+                              1.0 + (fract(h * 7.13) - 0.5) * 0.10) * (0.93 + h * 0.14);
+    }
     // How far up the plant this vertex is, as a fraction of the plant's own
     // height. The fragment shader shades a canopy with it, and dividing by a
     // constant there could only be right for one size of plant.

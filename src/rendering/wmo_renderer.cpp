@@ -95,26 +95,36 @@ bool WMORenderer::buildMainPassPipelines(VkDevice device,
     // --- Build opaque pipeline (base for derivatives - shared state optimization) ---
     VkRenderPass mainPass = vkCtx_->getImGuiRenderPass();
 
-    opaquePipeline_ = PipelineBuilder()
-        .setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
-                    fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
-        .setVertexInput({ vertexBinding }, vertexAttribs)
-        .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
-        .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-        .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
-        .setColorBlendAttachment(PipelineBuilder::blendDisabled())
-        .setMultisample(vkCtx_->getMsaaSamples())
-        .setLayout(pipelineLayout_)
-        .setRenderPass(mainPass)
-        .setDynamicStates(viewportAndScissorDynamic())
-        .setFlags(VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT)
-        .build(device, vkCtx_->getPipelineCache());
-
+    const auto buildOpaque = [&](bool solid) {
+        const VkBool32 enabled = VK_TRUE;
+        const VkSpecializationMapEntry entry{0, 0, sizeof(enabled)};
+        const VkSpecializationInfo spec{1, &entry, sizeof(enabled), &enabled};
+        auto fragment = fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT);
+        if (solid) fragment.pSpecializationInfo = &spec;
+        return PipelineBuilder()
+            .setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), fragment)
+            .setVertexInput({ vertexBinding }, vertexAttribs)
+            .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+            .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
+            .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
+            .setColorBlendAttachment(PipelineBuilder::blendDisabled())
+            .setMultisample(vkCtx_->getMsaaSamples())
+            .setLayout(pipelineLayout_)
+            .setRenderPass(mainPass)
+            .setDynamicStates(viewportAndScissorDynamic())
+            .setFlags(VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT)
+            .build(device, vkCtx_->getPipelineCache());
+    };
+    opaquePipeline_ = buildOpaque(false);
     if (!opaquePipeline_) {
         core::Logger::getInstance().error("WMORenderer: failed to create opaque pipeline");
         return false;
     }
 
+#ifdef WOWEE_VR
+    solidPipeline_ = buildOpaque(true);
+    if (!solidPipeline_) LOG_WARNING("WMO: solid pipeline unavailable, keeping material alpha test");
+#endif
     // --- Build transparent pipeline (derivative of opaque) ---
     transparentPipeline_ = PipelineBuilder()
         .setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
@@ -383,6 +393,7 @@ void WMORenderer::shutdown() {
     vkCtx_->flushDeferredCleanup();
 
     // Destroy pipelines
+    destroy(device, solidPipeline_);
     destroy(device, opaquePipeline_);
     destroy(device, transparentPipeline_);
     destroy(device, glassPipeline_);
@@ -724,12 +735,12 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
         // Use pointer value as key for batching
         struct BatchKey {
             uintptr_t texPtr;
-            bool alphaTest;
+            WmoCoverage coverage;
             bool unlit;
             bool isWindow;
             uint8_t emissiveLevel;
             bool operator==(const BatchKey& o) const {
-                return texPtr == o.texPtr && alphaTest == o.alphaTest &&
+                return texPtr == o.texPtr && coverage == o.coverage &&
                        unlit == o.unlit && isWindow == o.isWindow &&
                        emissiveLevel == o.emissiveLevel;
             }
@@ -737,7 +748,7 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
         struct BatchKeyHash {
             size_t operator()(const BatchKey& k) const {
                 return std::hash<uintptr_t>()(k.texPtr) ^
-                       (std::hash<bool>()(k.alphaTest) << 1) ^
+                       (static_cast<uintptr_t>(k.coverage) << 1) ^
                        (std::hash<bool>()(k.unlit) << 2) ^
                        (std::hash<bool>()(k.isWindow) << 3) ^
                        (std::hash<uint8_t>()(k.emissiveLevel) << 4);
@@ -766,11 +777,9 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
                             modelData.materialTextureIndices.size(), " - white fallback");
             }
 
-            bool alphaTest = false;
             uint32_t blendMode = 0;
             if (batch.materialId < modelData.materialBlendModes.size()) {
                 blendMode = modelData.materialBlendModes[batch.materialId];
-                alphaTest = (blendMode == 1);
             }
 
             bool unlit = false;
@@ -857,15 +866,15 @@ WMORenderer::ModelLoadResult WMORenderer::loadModelIncremental(
                 }
             }
 
-            BatchKey key{ .texPtr = reinterpret_cast<uintptr_t>(tex), .alphaTest = alphaTest, .unlit = unlit,
+            BatchKey key{ .texPtr = reinterpret_cast<uintptr_t>(tex), .coverage = wmoCoverage(blendMode), .unlit = unlit,
                           .isWindow = isWindow, .emissiveLevel = emissiveLevel };
             auto& mb = batchMap[key];
             if (mb.draws.empty()) {
                 mb.texture = tex;
                 mb.hasTexture = hasTexture;
-                mb.alphaTest = alphaTest;
+                mb.alphaTest = key.coverage == WmoCoverage::Cutout;
                 mb.unlit = unlit;
-                mb.isTransparent = (blendMode >= 2);
+                mb.isTransparent = key.coverage == WmoCoverage::Blended;
                 mb.isWindow = isWindow;
                 mb.isLava = isLava;
                 mb.emissiveLevel = emissiveLevel;
@@ -1813,7 +1822,7 @@ void WMORenderer::prepareRender() {
 }
 
 void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
-                         const glm::vec3* viewerPos, VkCommandBuffer late) {
+                         const glm::vec3* viewerPos, VkCommandBuffer late, bool solidWalls) {
     if (!opaquePipeline_ || instances.empty()) {
         lastDrawCalls = 0;
         return;
@@ -2119,16 +2128,21 @@ void WMORenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const
                     neededPipeline = 1; // transparent (alpha blend, no depth write)
                 }
 
+                const bool solid = solidWalls && solidPipeline_ &&
+                    wmoSolidShader(mb.alphaTest, mb.isTransparent, mb.isWindow, wireframeMode);
+                if (solid) neededPipeline = 3;
+
                 // Classify by the actual pipeline. Alpha-tested cutouts write
                 // depth only where they survive. Glass blends even though it
                 // also writes depth, so it needs the finished sky behind it.
-                Stream& stream = (late && neededPipeline != 0) ? lateStream : mainStream;
+                Stream& stream = (late && (neededPipeline == 1 || neededPipeline == 2)) ? lateStream : mainStream;
                 // Switch pipeline if needed (descriptor sets and push constants
                 // are preserved across compatible pipeline layout switches)
                 if (neededPipeline != stream.pipelineKind) {
                     VkPipeline targetPipeline = activePipeline;
                     if (neededPipeline == 1) targetPipeline = transparentPipeline_;
                     else if (neededPipeline == 2) targetPipeline = glassPipeline_;
+                    if (neededPipeline == 3) targetPipeline = solidPipeline_;
                     if (targetPipeline == VK_NULL_HANDLE) continue;
 
                     vkCmdBindPipeline(stream.buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, targetPipeline);
@@ -5088,6 +5102,7 @@ void WMORenderer::recreatePipelines() {
     VkDevice device = vkCtx_->getDevice();
 
     // Destroy old main-pass pipelines (NOT shadow, NOT pipeline layout)
+    destroy(device, solidPipeline_);
     destroy(device, opaquePipeline_);
     destroy(device, transparentPipeline_);
     destroy(device, glassPipeline_);

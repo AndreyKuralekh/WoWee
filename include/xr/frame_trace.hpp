@@ -69,6 +69,9 @@ struct FrameTrace {
     bool split = false;
     unsigned gpuMode = 0, surfaceLights = 0;
     bool m2Split = false, m2Mask = false, m2Leaf = false;
+    bool solidWalls = false, vertexTint = false;
+    uint32_t fragmentMask = 0;
+    std::array<uint64_t, 8> fragments{}; // WMO, M2, cutouts, foliage per eye
     unsigned leafDraws = 0, specializedDraws = 0;
     uint32_t building = 0;
     unsigned roomCount = 0, roomTests = 0, roomShown = 0, floorTests = 0;
@@ -120,6 +123,13 @@ constexpr AtmosphereMode atmosphereProbe(double seconds) {
     if (seconds < 11 || seconds >= 39) return {};
     const int block = static_cast<int>((seconds - 11) / 4);
     return {block < 2 || block > 4, block == 0 || block == 3 || block == 6, true};
+}
+
+// Interleave the reference and both optimizations during a stationary view.
+// The second half of each 8 s period reverses the order to balance drift.
+constexpr bool surfaceVariant(double seconds) {
+    const auto interval = static_cast<unsigned>(seconds / 2.0) % 4;
+    return interval == 1 || interval == 2;
 }
 
 struct M2Probe {

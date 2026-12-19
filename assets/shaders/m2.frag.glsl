@@ -2,7 +2,8 @@
 
 // Specialized at pipeline creation only for the lit single-texture leaf
 // batches selected by M2Renderer. Both variants share all shading equations.
-layout(constant_id = 0) const bool leafOnly = false;
+layout(constant_id = 0) const uint leafMode = 0u;
+const bool leafOnly = leafMode != 0u;
 
 layout(set = 0, binding = 0) uniform PerFrame {
     mat4 view;
@@ -351,7 +352,9 @@ void main() {
     // in each other reads as a seam down the middle of the crown rather than
     // as two trees. Enough to break the copy, not enough to be seen as a
     // difference in light.
-    if (isFoliage) {
+    if (leafMode == 2u) {
+        texColor.rgb *= InstanceOrigin; // flat instance tint from the leaf vertex shader
+    } else if (isFoliage) {
         float hash = fract(sin(dot(InstanceOrigin.xy, vec2(127.1, 311.7))) * 43758.5453);
         float hueShiftR = 1.0 + (hash - 0.5) * 0.10;       // ±5% red
         float hueShiftB = 1.0 + (fract(hash * 7.13) - 0.5) * 0.10; // ±5% blue

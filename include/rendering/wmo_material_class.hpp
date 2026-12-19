@@ -41,6 +41,18 @@
 
 namespace wowee::rendering {
 
+// Materials sharing a texture may still require different depth and blend
+// behavior. Include this class in the merge key before picking a pipeline.
+enum class WmoCoverage : uint8_t { Solid, Cutout, Blended };
+constexpr WmoCoverage wmoCoverage(uint32_t blendMode) {
+    return blendMode == 0 ? WmoCoverage::Solid :
+           blendMode == 1 ? WmoCoverage::Cutout : WmoCoverage::Blended;
+}
+
+constexpr bool wmoSolidShader(bool cutout, bool blended, bool glass, bool wireframe) {
+    return !cutout && !blended && !glass && !wireframe;
+}
+
 /// MOMT material flags, as far as the glass path cares.
 enum WmoMaterialFlags : uint32_t {
     WMO_MAT_UNLIT    = 0x01,

@@ -115,3 +115,14 @@ TEST_CASE("the name test reads the whole path, in any case",
     CHECK_FALSE(wmoTextureNamedGlass("WIND_BANNER.BLP"));
     CHECK_FALSE(wmoTextureNamedGlass(""));
 }
+
+TEST_CASE("WMO batches sharing a texture keep their depth and blend class", "[wmo-material]") {
+    using namespace wowee::rendering;
+    CHECK(wmoCoverage(0) == WmoCoverage::Solid);
+    CHECK(wmoCoverage(1) == WmoCoverage::Cutout);
+    CHECK(wmoCoverage(2) == WmoCoverage::Blended);
+    CHECK(wmoCoverage(4) == WmoCoverage::Blended);
+    for (unsigned flags = 0; flags < 16; ++flags) {
+        CHECK(wmoSolidShader(flags & 1, flags & 2, flags & 4, flags & 8) == (flags == 0));
+    }
+}

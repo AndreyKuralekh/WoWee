@@ -623,7 +623,7 @@ public:
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera,
                 VkCommandBuffer blendCmd = VK_NULL_HANDLE,
                 VkCommandBuffer cutoutCmd = VK_NULL_HANDLE, VkCommandBuffer foliageCmd = VK_NULL_HANDLE,
-                bool specializeLeaves = false);
+                bool specializeLeaves = false, bool vertexTint = false);
 
     /** Gather the nearest authored glow cards as inexpensive scene point lights. */
     uint32_t gatherLocalLights(const glm::vec3& cameraPos,
@@ -1082,6 +1082,7 @@ private:
     /// shader's sharpened alpha into per-sample coverage.
     VkPipeline cutoutPipeline_ = VK_NULL_HANDLE;
     VkPipeline leafPipeline_ = VK_NULL_HANDLE;
+    VkPipeline tintedLeafPipeline_ = VK_NULL_HANDLE;
     /// The ablation's clutter phase; see setSkipGroundDetail.
     bool skipGroundDetail_ = false;
     /// The ablation's far-doodad phase; see setDoodadDistanceCap.
