@@ -1209,7 +1209,7 @@ DATA_INPUTS = {
 def missing_input(tool):
     """The input this sweep needs and this checkout does not have."""
     try:
-        source = (TOOLS / tool).read_text()
+        source = (TOOLS / tool).read_text(encoding="utf-8")
     except OSError:
         return None
     for path, directory in DATA_INPUTS.items():
@@ -1244,12 +1244,17 @@ SELF_CANARYING = {"bounded_log_check.py", "copy_paste_axis_check.py"}
 # alternative is a check whose result depends on which other check ran first.
 os.environ.setdefault("WOWEE_CONFIG_ROOT", str(ROOT / "logs/sweep_guard_config"))
 
+# The sources are UTF-8 and most sweeps read them without saying so. Windows
+# would hand them its own code page, and three of them died on the first byte
+# it has no character for.
+os.environ.setdefault("PYTHONUTF8", "1")
+
 STDOUT = {}
 
 
 def run(tool):
     out = subprocess.run([sys.executable, str(TOOLS / tool)],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True, encoding="utf-8")
     STDOUT[tool] = out.stdout
     return out.stdout + out.stderr
 
