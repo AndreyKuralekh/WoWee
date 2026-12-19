@@ -77,6 +77,7 @@ layout(location = 2) in vec2 TexCoord;
 layout(location = 3) flat in vec3 InstanceOrigin;
 layout(location = 4) in float ModelHeight;
 layout(location = 5) in float vFadeAlpha;
+layout(location = 17) flat in int vSpawnBlend;
 layout(location = 6) flat in int vSkyMode;
 layout(location = 7) flat in float vHighlight;
 layout(location = 8) flat in uvec2 vLightMask;
@@ -317,7 +318,7 @@ void main() {
     if (blendMode == 1 && texColor.a < 0.004) discard;
     // Keep derivatives above divergent discards. Fully visible instances
     // never fail the 4x4 threshold, whose maximum is 15/16.
-    bool ditherFade = leafOnly || (testAlpha && blendMode <= 1);
+    bool ditherFade = leafOnly || (testAlpha && blendMode <= 1 && vSpawnBlend == 0);
     if (ditherFade && vFadeAlpha <= 15.0 / 16.0 &&
         vFadeAlpha <= bayerDither4x4(ivec2(gl_FragCoord.xy))) discard;
 
@@ -512,7 +513,9 @@ void main() {
         result = applyFog(result, FragPos, dist);
     }
 
-    float outAlpha = texColor.a * vFadeAlpha;
+    // Opaque sign textures may carry unused alpha (including zero).
+    float outAlpha = (vSpawnBlend != 0 && blendMode == 0 && !testAlpha)
+        ? vFadeAlpha : texColor.a * vFadeAlpha;
     // Cutout materials output the sharpened coverage alpha computed above -
     // alpha-to-coverage turns it into per-sample coverage for smooth edges.
     // Color-key-only materials have no meaningful texture alpha; keep them

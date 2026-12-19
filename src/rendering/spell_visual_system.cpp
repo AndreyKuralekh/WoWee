@@ -10,6 +10,11 @@
 #include "pipeline/m2_loader.hpp"
 #include "core/application.hpp"
 #include "core/logger.hpp"
+#include "core/thread_pool.hpp"
+#include "rendering/spell_model_loads.hpp"
+#include <chrono>
+#include <optional>
+#include <cctype>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -20,38 +25,149 @@
 namespace wowee {
 namespace rendering {
 
-void SpellVisualSystem::initialize(M2Renderer* m2Renderer, Renderer* renderer) {
+namespace {
+using SpellClock = std::chrono::steady_clock;
+
+struct PreparedSpell {
+    std::unique_ptr<pipeline::M2Model> model;
+    std::unordered_map<std::string, pipeline::BLPImage> textures;
+    double readMs = 0, parseMs = 0, blpMs = 0;
+};
+
+std::string spellKey(const std::string& path) {
+    auto key = path.substr(0, path.find('\0'));
+    std::replace(key.begin(), key.end(), '/', '\\');
+    std::transform(key.begin(), key.end(), key.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return key;
+}
+
+PreparedSpell prepareSpell(pipeline::AssetManager& assets, const std::string& path) {
+    PreparedSpell out;
+    auto last = SpellClock::now();
+    auto elapsed = [&] {
+        const auto now = SpellClock::now();
+        double ms = std::chrono::duration<double, std::milli>(now - last).count();
+        last = now;
+        return ms;
+    };
+    auto bytes = assets.readFile(path);
+    out.readMs = elapsed();
+    if (bytes.empty()) return out;
+    auto model = std::make_unique<pipeline::M2Model>(pipeline::M2Loader::load(bytes));
+    if (model->name.empty()) model->name = path;
+    if (model->vertices.empty() && model->particleEmitters.empty() && model->ribbonEmitters.empty())
+        return out;
+    out.parseMs = elapsed();
+    if (model->version >= 264) {
+        auto skin = assets.readFile(pipeline::skinPathForM2(path));
+        out.readMs += elapsed();
+        if (!skin.empty()) pipeline::M2Loader::loadSkin(skin, *model);
+        out.parseMs += elapsed();
+    }
+    for (const auto& texture : model->textures) {
+        auto key = spellKey(texture.filename);
+        if (key.empty() || out.textures.contains(key)) continue;
+        out.textures.emplace(key, assets.loadTexture(key, true));
+    }
+    out.blpMs = elapsed();
+    out.model = std::move(model);
+    return out;
+}
+
+auto submitSpell(pipeline::AssetManager* assets) {
+    return [assets](const std::string& path) {
+        return core::ThreadPool::ioWorkers().submit([assets, path] { return prepareSpell(*assets, path); });
+    };
+}
+} // namespace
+
+struct SpellVisualSystem::VisualTables {
+    static std::optional<pipeline::DBCFieldMap> snapshot(const char* name) {
+        if (const auto* layout = pipeline::getActiveDBCLayout())
+            if (const auto* fields = layout->getLayout(name)) return *fields;
+        return std::nullopt;
+    }
+    std::optional<pipeline::DBCFieldMap> svLayout = snapshot("SpellVisual");
+    std::optional<pipeline::DBCFieldMap> kitLayout = snapshot("SpellVisualKit");
+    std::optional<pipeline::DBCFieldMap> fxLayout = snapshot("SpellVisualEffectName");
+    void build(pipeline::AssetManager& assets);
+
+    std::unordered_map<uint32_t, std::string> missilePath; // visualId → missile M2 path
+    std::unordered_map<uint32_t, std::string> areaPath;    // visualId → persistent area M2 path
+    // TargetImpactKit: on the units hit, and only there - unlike the impact
+    // path above it is never a stand-in for a cast effect at the caster.
+    std::unordered_map<uint32_t, std::string> targetImpactPath;
+    std::unordered_map<uint32_t, std::string> precastPath; // visualId → precast M2 path
+    std::unordered_map<uint32_t, std::string> castPath;   // visualId → cast M2 path
+    std::unordered_map<uint32_t, std::string> impactPath; // visualId → impact M2 path
+    std::unordered_map<uint32_t, std::vector<StateEffectDef>> state; // visualId → state kit
+    std::unordered_map<uint32_t, std::vector<StateEffectDef>> precastKit; // visualId → precast kit, by slot
+    std::unordered_map<uint32_t, std::vector<StateEffectDef>> castKit;    // visualId → cast kit, by slot
+};
+
+struct SpellVisualSystem::Loads {
+    std::future<std::unique_ptr<VisualTables>> tables;
+    ~Loads() {
+        if (tables.valid()) tables.wait(); // AssetManager outlives renderer shutdown.
+    }
+    SpellModelLoads<PreparedSpell> models;
+    DeferredSpellEffects deferred;
+    float replayTime = 0;
+    unsigned replayIndex = 0;
+};
+
+SpellVisualSystem::SpellVisualSystem() : loads_(std::make_unique<Loads>()) {}
+SpellVisualSystem::~SpellVisualSystem() = default;
+
+void SpellVisualSystem::initialize(M2Renderer* m2Renderer, Renderer* renderer, pipeline::AssetManager* assets) {
     m2Renderer_ = m2Renderer;
     renderer_ = renderer;
+    if (!assets || !assets->isInitialized()) return;
+    cachedAssetManager_ = assets;
+    // The active expansion layout belongs to Application. Copy only the
+    // relevant field maps here. The worker never touches live renderer state.
+    loads_->tables = core::ThreadPool::ioWorkers().submit(
+        [assets, tables = std::make_unique<VisualTables>()]() mutable {
+            const auto start = SpellClock::now();
+            tables->build(*assets);
+            LOG_INFO("SpellVisual: DBC prepared in background ms=",
+                     std::chrono::duration<double, std::milli>(SpellClock::now() - start).count());
+            return std::move(tables);
+        });
 }
 
 void SpellVisualSystem::shutdown() {
     reset();
+    loads_ = std::make_unique<Loads>(); // Join remaining asset reads before shutdown.
+    tables_.reset();
     m2Renderer_ = nullptr;
     renderer_ = nullptr;
     cachedAssetManager_ = nullptr;
 }
 
-// Load SpellVisual DBC chain: SpellVisualEffectName → SpellVisualKit → SpellVisual
-// to build cast/impact M2 path lookup maps.
 void SpellVisualSystem::loadSpellVisualDbc() {
-    if (spellVisualDbcLoaded_) return;
-
-    if (!cachedAssetManager_) {
-        cachedAssetManager_ = core::Application::getInstance().getAssetManager();
+    if (tables_ || !cachedAssetManager_ || !cachedAssetManager_->isInitialized()) return;
+    const auto start = SpellClock::now();
+    if (loads_->tables.valid()) {
+        // A first cast during world initialization still needs the correct
+        // tables. Normal updates only call this once the job is ready.
+        try {
+            tables_ = loads_->tables.get();
+        } catch (const std::exception& e) {
+            LOG_WARNING("SpellVisual: DBC preload failed: ", e.what());
+        }
     }
-    // Not an attempt. "Set early to prevent re-entry on failure" was the
-    // intent, but there is no failure yet - only assets that have not
-    // arrived. Latching here left spell visuals off for the session
-    // whenever this was reached first.
-    if (!cachedAssetManager_) return;
-    spellVisualDbcLoaded_ = true;  // a real attempt follows; do not repeat it
+    if (!tables_) {
+        tables_ = std::make_unique<VisualTables>();
+        tables_->build(*cachedAssetManager_);
+    }
+    LOG_INFO("SpellVisual: DBC published mainMs=",
+             std::chrono::duration<double, std::milli>(SpellClock::now() - start).count());
+}
 
-    auto* layout = pipeline::getActiveDBCLayout();
-    const pipeline::DBCFieldMap* svLayout  = layout ? layout->getLayout("SpellVisual")           : nullptr;
-    const pipeline::DBCFieldMap* kitLayout = layout ? layout->getLayout("SpellVisualKit")        : nullptr;
-    const pipeline::DBCFieldMap* fxLayout  = layout ? layout->getLayout("SpellVisualEffectName") : nullptr;
-
+// SpellVisualEffectName -> SpellVisualKit -> SpellVisual.
+void SpellVisualSystem::VisualTables::build(pipeline::AssetManager& assets) {
     uint32_t svCastKitField   = svLayout  ? (*svLayout)["CastKit"]       : 2;
     uint32_t svPrecastKitField = svLayout  ? (*svLayout)["PrecastKit"]    : 1;
     uint32_t svImpactKitField = svLayout  ? (*svLayout)["ImpactKit"]     : 3;
@@ -74,7 +190,7 @@ void SpellVisualSystem::loadSpellVisualDbc() {
         kitFields[k] = kitLayout ? kitLayout->field(kitFieldDefs[k].name) : kitFieldDefs[k].fallback;
 
     // Load SpellVisualEffectName.dbc - ID → M2 path
-    auto fxDbc = cachedAssetManager_->loadDBC("SpellVisualEffectName.dbc");
+    auto fxDbc = assets.loadDBC("SpellVisualEffectName.dbc");
     if (!fxDbc || !fxDbc->isLoaded() || fxDbc->getFieldCount() <= fxFilePathField) {
         LOG_DEBUG("SpellVisual: SpellVisualEffectName.dbc unavailable (fc=",
                   fxDbc ? fxDbc->getFieldCount() : 0, ")");
@@ -94,7 +210,7 @@ void SpellVisualSystem::loadSpellVisualDbc() {
 
     // Load SpellVisualKit.dbc - kitId → best SpellVisualEffectName ID
     // Probes all effect slots in priority order and keeps the first valid hit.
-    auto kitDbc = cachedAssetManager_->loadDBC("SpellVisualKit.dbc");
+    auto kitDbc = assets.loadDBC("SpellVisualKit.dbc");
     std::unordered_map<uint32_t, uint32_t> kitToEffectName; // kitId → effectNameId
     // A kit's WorldEffect (field 14, WotLK): the model an area kit puts on the
     // ground. The persistent area kits carry nothing else - Blizzard's is
@@ -133,7 +249,7 @@ void SpellVisualSystem::loadSpellVisualDbc() {
         auto fxIt = effectPaths.find(kitIt->second);
         return (fxIt != effectPaths.end()) ? fxIt->second : std::string{};
     };
-    auto missilePath = [&](uint32_t effId) -> std::string {
+    auto pathForEffect = [&](uint32_t effId) -> std::string {
         if (!effId) return {};
         auto fxIt = effectPaths.find(effId);
         return (fxIt != effectPaths.end()) ? fxIt->second : std::string{};
@@ -151,7 +267,7 @@ void SpellVisualSystem::loadSpellVisualDbc() {
         auto slots = kitSlots.find(kitId);
         if (!kitId || slots == kitSlots.end()) return defs;
         for (const auto& [slot, effect] : slots->second) {
-            std::string path = missilePath(effect);
+            std::string path = pathForEffect(effect);
             if (path.empty()) continue;
             defs.push_back({.path = std::move(path), .attachments = kSlotAttachments[slot],
                             .atFeet = slot == 1, .aroundBody = slot == 0 || slot == 1 || slot == 4});
@@ -160,7 +276,7 @@ void SpellVisualSystem::loadSpellVisualDbc() {
     };
 
     // Load SpellVisual.dbc - visualId → cast/impact M2 paths via kit chain
-    auto svDbc = cachedAssetManager_->loadDBC("SpellVisual.dbc");
+    auto svDbc = assets.loadDBC("SpellVisual.dbc");
     if (!svDbc || !svDbc->isLoaded()) {
         LOG_DEBUG("SpellVisual: SpellVisual.dbc unavailable");
         return;
@@ -176,34 +292,34 @@ void SpellVisualSystem::loadSpellVisualDbc() {
             std::string path;
             if (svPrecastKitField < svFc)
                 path = kitPath(svDbc->getUInt32(i, svPrecastKitField));
-            if (!path.empty()) { spellVisualPrecastPath_[vid] = path; ++loadedPrecast; }
+            if (!path.empty()) { precastPath[vid] = path; ++loadedPrecast; }
             if (svPrecastKitField < svFc) {
                 auto defs = slotDefs(svDbc->getUInt32(i, svPrecastKitField));
-                if (!defs.empty()) spellVisualPrecastKit_[vid] = std::move(defs);
+                if (!defs.empty()) precastKit[vid] = std::move(defs);
             }
             if (svCastKitField < svFc) {
                 auto defs = slotDefs(svDbc->getUInt32(i, svCastKitField));
-                if (!defs.empty()) spellVisualCastKit_[vid] = std::move(defs);
+                if (!defs.empty()) castKit[vid] = std::move(defs);
             }
         }
         // Persistent area: SpellVisual field 25 in WotLK's 32-field layout.
         if (svFc == 32) {
             const uint32_t areaKit = svDbc->getUInt32(i, 25);
             std::string path;
-            if (auto w = kitToWorldEffect.find(areaKit); w != kitToWorldEffect.end()) path = missilePath(w->second);
+            if (auto w = kitToWorldEffect.find(areaKit); w != kitToWorldEffect.end()) path = pathForEffect(w->second);
             if (path.empty()) path = kitPath(areaKit);
-            if (!path.empty()) spellVisualAreaPath_[vid] = std::move(path);
+            if (!path.empty()) areaPath[vid] = std::move(path);
         }
         // State: what stays on a unit while the aura lasts. StateKit is field
         // 4 of WotLK's 32; the layouts do not name it.
         if (svFc == 32) {
             auto defs = slotDefs(svDbc->getUInt32(i, 4));
-            if (!defs.empty()) spellVisualState_[vid] = std::move(defs);
+            if (!defs.empty()) state[vid] = std::move(defs);
         }
         // Missile: the model that travels from caster to target
         if (svMissileField < svFc) {
-            std::string path = missilePath(svDbc->getUInt32(i, svMissileField));
-            if (!path.empty()) spellVisualMissilePath_[vid] = std::move(path);
+            std::string path = pathForEffect(svDbc->getUInt32(i, svMissileField));
+            if (!path.empty()) missilePath[vid] = std::move(path);
         }
         // Cast path: CastKit → SpecialEffect0/BaseEffect, fallback to MissileModel
         {
@@ -211,8 +327,8 @@ void SpellVisualSystem::loadSpellVisualDbc() {
             if (svCastKitField < svFc)
                 path = kitPath(svDbc->getUInt32(i, svCastKitField));
             if (path.empty() && svMissileField < svFc)
-                path = missilePath(svDbc->getUInt32(i, svMissileField));
-            if (!path.empty()) { spellVisualCastPath_[vid] = path; ++loadedCast; }
+                path = pathForEffect(svDbc->getUInt32(i, svMissileField));
+            if (!path.empty()) { castPath[vid] = path; ++loadedCast; }
         }
         // Impact path: ImpactKit → SpecialEffect0/BaseEffect, fallback to MissileModel
         {
@@ -224,13 +340,13 @@ void SpellVisualSystem::loadSpellVisualDbc() {
             // shard of Blizzard falling on a target is one.
             if (svFc == 32) {
                 std::string onTarget = kitPath(svDbc->getUInt32(i, 15));
-                if (!onTarget.empty()) spellVisualTargetImpactPath_[vid] = std::move(onTarget);
+                if (!onTarget.empty()) targetImpactPath[vid] = std::move(onTarget);
             }            if (path.empty() && svMissileField < svFc)
-                path = missilePath(svDbc->getUInt32(i, svMissileField));
-            if (!path.empty()) { spellVisualImpactPath_[vid] = path; ++loadedImpact; }
+                path = pathForEffect(svDbc->getUInt32(i, svMissileField));
+            if (!path.empty()) { impactPath[vid] = path; ++loadedImpact; }
         }
     }
-    LOG_INFO("SpellVisual: ", spellVisualState_.size(), " visuals with a state kit");
+    LOG_INFO("SpellVisual: ", state.size(), " visuals with a state kit");
     LOG_INFO("SpellVisual: loaded precast=", loadedPrecast, " cast=", loadedCast, " impact=", loadedImpact,
              " visual\u2192M2 mappings (of ", svDbc->getRecordCount(), " records)");
 }
@@ -279,104 +395,106 @@ glm::vec3 SpellVisualSystem::applyEffectHeightOffset(const glm::vec3& basePos, c
 }
 
 void SpellVisualSystem::playSpellVisualPrecast(uint32_t visualId, const glm::vec3& worldPosition,
-                                                uint32_t castTimeMs, uint32_t attachInstanceId) {
-    LOG_INFO("SpellVisual: playSpellVisualPrecast visualId=", visualId,
-             " pos=(", worldPosition.x, ",", worldPosition.y, ",", worldPosition.z,
-             ") castTimeMs=", castTimeMs);
-    if (!m2Renderer_ || visualId == 0) {
-        LOG_WARNING("SpellVisual: playSpellVisualPrecast early-out: m2Renderer_=", (m2Renderer_ ? "yes" : "null"),
-                    " visualId=", visualId);
+                                              uint32_t castTimeMs, uint32_t attachInstanceId) {
+    playTransient(visualId, worldPosition, false, attachInstanceId, true, castTimeMs);
+}
+
+void SpellVisualSystem::playSpellVisual(uint32_t visualId, const glm::vec3& worldPosition,
+                                       bool useImpactKit, uint32_t attachInstanceId) {
+    playTransient(visualId, worldPosition, useImpactKit, attachInstanceId, false, 0);
+}
+
+void SpellVisualSystem::playTransient(uint32_t visualId, glm::vec3 position, bool impact,
+                                      uint32_t caster, bool precast, uint32_t castMs, float age) {
+    if (!m2Renderer_ || !visualId) return;
+    if (!cachedAssetManager_) cachedAssetManager_ = core::Application::getInstance().getAssetManager();
+    if (!cachedAssetManager_) return;
+    if (!tables_) loadSpellVisualDbc();
+    if (!tables_) return;
+
+    const float castDuration = precast && castMs >= 500
+        ? std::clamp(castMs / 1000.0f, 0.5f, 30.0f) : 0.0f;
+    // Don't play an obsolete burst after a long load. The shortest
+    // one-shot lifetime below is half a second.
+    if (age >= (castDuration > 0 ? castDuration : 0.5f)) {
+        LOG_DEBUG("SpellVisual: expired visual=", visualId, " ageMs=", age * 1000.0f);
         return;
     }
+    auto* characters = renderer_ ? renderer_->getCharacterRenderer() : nullptr;
+    if (age > 0 && caster && (!characters || !characters->getInstancePosition(caster, position)))
+        return; // The original instance has gone away.
 
-    if (!cachedAssetManager_)
-        cachedAssetManager_ = core::Application::getInstance().getAssetManager();
-    if (!cachedAssetManager_) { LOG_WARNING("SpellVisual: no AssetManager"); return; }
-
-    if (!spellVisualDbcLoaded_) loadSpellVisualDbc();
-
-    // Each model of the kit on the hand, chest or head its slot names - a
-    // fireball's flames in both hands. The model's name said nothing
-    // reliable: Spells\cfx_mage_pyroblast_precasthands has no "_hand".
-    if (attachInstanceId != 0) {
-        if (auto kit = spellVisualPrecastKit_.find(visualId); kit != spellVisualPrecastKit_.end()) {
-            const float duration = castTimeMs >= 500
-                ? std::clamp(static_cast<float>(castTimeMs) / 1000.0f, 0.5f, 30.0f) : 0.0f;
-            if (playKitOnCaster(kit->second, worldPosition, attachInstanceId, duration, true)) return;
+    const auto first = activeSpellVisuals_.size();
+    auto adjustLife = [&] {
+        if (age > 0 && first < activeSpellVisuals_.size()) {
+            LOG_INFO("SpellVisual: deferred visual=", visualId, " ageMs=", age * 1000.0f,
+                     " count=", activeSpellVisuals_.size() - first, " precast=", precast, " impact=", impact);
         }
-    }
-
-    // Try precast path first, fall back to cast path
-    auto pathIt = spellVisualPrecastPath_.find(visualId);
-    if (pathIt == spellVisualPrecastPath_.end()) {
-        // No precast kit - fall back to playing cast kit
-        playSpellVisual(visualId, worldPosition, false, attachInstanceId);
-        return;
-    }
-
-    const std::string& modelPath = pathIt->second;
-    LOG_INFO("SpellVisual: precast path resolved to: ", modelPath);
-
-    // Get or assign a model ID for this path
-    auto midIt = spellVisualModelIds_.find(modelPath);
-    uint32_t modelId = 0;
-    if (midIt != spellVisualModelIds_.end()) {
-        modelId = midIt->second;
-    } else {
-        if (nextSpellVisualModelId_ >= 999800) {
-            LOG_WARNING("SpellVisual: model ID pool exhausted");
-            return;
+        for (size_t i = first; i < activeSpellVisuals_.size(); ++i) {
+            auto& instance = activeSpellVisuals_[i];
+            instance.elapsed = age;
+            if (precast) instance.isPrecast = true;
         }
-        modelId = nextSpellVisualModelId_++;
-        spellVisualModelIds_[modelPath] = modelId;
-    }
-
-    if (spellVisualFailedModels_.count(modelId)) {
-        LOG_WARNING("SpellVisual: precast model in failed-cache, skipping: ", modelPath);
-        return;
-    }
-
-    if (!m2Renderer_->hasModel(modelId)) {
-        auto m2Data = cachedAssetManager_->readFile(modelPath);
-        if (m2Data.empty()) {
-            LOG_WARNING("SpellVisual: could not read precast model: ", modelPath);
-            spellVisualFailedModels_.insert(modelId);
-            // Fall back to cast kit
-            playSpellVisual(visualId, worldPosition, false, attachInstanceId);
-            return;
+    };
+    auto defer = [&](uint32_t id) {
+        loads_->deferred.add(id, precast, age,
+            [this, visualId, position, impact, caster, precast, castMs](float elapsed) {
+                playTransient(visualId, position, impact, caster, precast, castMs, elapsed);
+            });
+    };
+    // Resolve the whole kit before creating any instance. Two hand slots can
+    // share one M2, and a second model can finish before the first one.
+    auto kit = [&](const auto& kits, bool preparing) {
+        if (!caster || !characters || impact) return false;
+        const auto it = kits.find(visualId);
+        if (it == kits.end()) return false;
+        uint32_t waiting = 0;
+        for (const auto& def : it->second) {
+            const uint32_t id = requestEffectModel(def.path);
+            if (loads_->models.pending(id)) waiting = id;
         }
-        LOG_INFO("SpellVisual: precast M2 data read OK, size=", m2Data.size(), " bytes");
-        pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-        if (model.name.empty()) model.name = modelPath;
-        LOG_INFO("SpellVisual: precast M2 parsed: verts=", model.vertices.size(),
-                 " bones=", model.bones.size(), " particles=", model.particleEmitters.size(),
-                 " ribbons=", model.ribbonEmitters.size(),
-                 " globalSeqs=", model.globalSequenceDurations.size(),
-                 " sequences=", model.sequences.size());
-        if (model.vertices.empty() && model.particleEmitters.empty()) {
-            LOG_WARNING("SpellVisual: empty precast model: ", modelPath);
-            spellVisualFailedModels_.insert(modelId);
-            playSpellVisual(visualId, worldPosition, false, attachInstanceId);
-            return;
+        if (waiting) {
+            defer(waiting);
+            return true;
         }
-        if (model.version >= 264) {
-            std::string skinPath = pipeline::skinPathForM2(modelPath);
-            auto skinData = cachedAssetManager_->readFile(skinPath);
-            if (!skinData.empty()) {
-                pipeline::M2Loader::loadSkin(skinData, model);
-                LOG_INFO("SpellVisual: loaded skin, indices=", model.indices.size());
+        if (!playKitOnCaster(it->second, position, caster, preparing ? castDuration : 0.0f, preparing))
+            return false;
+        adjustLife();
+        return true;
+    };
+    auto pathIn = [visualId](const auto& paths) -> const std::string* {
+        const auto it = paths.find(visualId);
+        return it == paths.end() ? nullptr : &it->second;
+    };
+    if (precast) {
+        if (kit(tables_->precastKit, true)) return;
+        if (auto path = pathIn(tables_->precastPath)) {
+            const auto id = requestEffectModel(*path);
+            if (loads_->models.pending(id)) return defer(id);
+            if (id) {
+                spawnPrecast(visualId, position, castMs, caster, *path, id);
+                adjustLife();
+                return;
             }
         }
-        if (!m2Renderer_->loadModel(model, modelId)) {
-            LOG_WARNING("SpellVisual: failed to load precast model to GPU: ", modelPath);
-            spellVisualFailedModels_.insert(modelId);
-            playSpellVisual(visualId, worldPosition, false, attachInstanceId);
-            return;
-        }
-        m2Renderer_->markModelAsSpellEffect(modelId, true);
-        LOG_INFO("SpellVisual: loaded precast model id=", modelId, " path=", modelPath);
+        // A missing precast can borrow a cast kit. Keep it cancellable.
     }
+    if (kit(tables_->castKit, false)) return;
+    const auto* path = pathIn(impact ? tables_->impactPath : tables_->castPath);
+    if (!path && impact) path = pathIn(tables_->targetImpactPath);
+    if (!path) path = pathIn(impact ? tables_->castPath : tables_->impactPath);
+    if (!path) return;
+    const uint32_t id = requestEffectModel(*path);
+    if (loads_->models.pending(id)) return defer(id);
+    if (id) {
+        spawnCast(visualId, position, impact, caster, *path, id);
+        adjustLife();
+    }
+}
 
+void SpellVisualSystem::spawnPrecast(uint32_t visualId, const glm::vec3& worldPosition,
+                                     uint32_t castTimeMs, uint32_t attachInstanceId,
+                                     const std::string& modelPath, uint32_t modelId) {
     // Determine attachment point for bone tracking (hand/chest/head → follow
     // the CASTER's bones; attachInstanceId=0 means a non-tracked caster, so
     // the effect stays static at their world position).
@@ -447,97 +565,9 @@ void SpellVisualSystem::playSpellVisualPrecast(uint32_t visualId, const glm::vec
     }
 }
 
-void SpellVisualSystem::playSpellVisual(uint32_t visualId, const glm::vec3& worldPosition,
-                                         bool useImpactKit, uint32_t attachInstanceId) {
-    LOG_INFO("SpellVisual: playSpellVisual visualId=", visualId, " impact=", useImpactKit,
-             " pos=(", worldPosition.x, ",", worldPosition.y, ",", worldPosition.z, ")");
-    if (!m2Renderer_ || visualId == 0) return;
-
-    if (!cachedAssetManager_)
-        cachedAssetManager_ = core::Application::getInstance().getAssetManager();
-    if (!cachedAssetManager_) return;
-
-    if (!spellVisualDbcLoaded_) loadSpellVisualDbc();
-
-    // A cast kit on the caster goes where its slots say; see the precast.
-    if (!useImpactKit && attachInstanceId != 0) {
-        if (auto kit = spellVisualCastKit_.find(visualId); kit != spellVisualCastKit_.end()) {
-            if (playKitOnCaster(kit->second, worldPosition, attachInstanceId, 0.0f, false)) return;
-        }
-    }
-
-    // Select cast or impact path map; fall back to the other if missing - but
-    // a target impact only ever stands in for an impact, on the unit hit.
-    auto& primaryMap = useImpactKit ? spellVisualImpactPath_ : spellVisualCastPath_;
-    auto& fallbackMap = useImpactKit ? spellVisualCastPath_ : spellVisualImpactPath_;
-    const std::string* found = nullptr;
-    if (auto it = primaryMap.find(visualId); it != primaryMap.end()) found = &it->second;
-    if (!found && useImpactKit) {
-        if (auto it = spellVisualTargetImpactPath_.find(visualId); it != spellVisualTargetImpactPath_.end())
-            found = &it->second;
-    }
-    if (!found) {
-        if (auto it = fallbackMap.find(visualId); it != fallbackMap.end()) found = &it->second;
-    }
-    if (!found) return;
-
-    const std::string& modelPath = *found;
-    LOG_INFO("SpellVisual: ", (useImpactKit ? "impact" : "cast"), " path resolved to: ", modelPath);
-
-    // Get or assign a model ID for this path
-    auto midIt = spellVisualModelIds_.find(modelPath);
-    uint32_t modelId = 0;
-    if (midIt != spellVisualModelIds_.end()) {
-        modelId = midIt->second;
-    } else {
-        if (nextSpellVisualModelId_ >= 999800) {
-            LOG_WARNING("SpellVisual: model ID pool exhausted");
-            return;
-        }
-        modelId = nextSpellVisualModelId_++;
-        spellVisualModelIds_[modelPath] = modelId;
-    }
-
-    // Skip models that have previously failed to load (avoid repeated I/O)
-    if (spellVisualFailedModels_.count(modelId)) {
-        LOG_WARNING("SpellVisual: model in failed-cache, skipping: ", modelPath);
-        return;
-    }
-
-    // Load the M2 model if not already loaded
-    if (!m2Renderer_->hasModel(modelId)) {
-        auto m2Data = cachedAssetManager_->readFile(modelPath);
-        if (m2Data.empty()) {
-            LOG_WARNING("SpellVisual: could not read model: ", modelPath);
-            spellVisualFailedModels_.insert(modelId);
-            return;
-        }
-        LOG_INFO("SpellVisual: cast/impact M2 data read OK, size=", m2Data.size(), " bytes");
-        pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-        if (model.name.empty()) model.name = modelPath;
-        LOG_INFO("SpellVisual: M2 parsed: verts=", model.vertices.size(),
-                 " bones=", model.bones.size(), " particles=", model.particleEmitters.size(),
-                 " ribbons=", model.ribbonEmitters.size());
-        if (model.vertices.empty() && model.particleEmitters.empty()) {
-            LOG_WARNING("SpellVisual: empty model: ", modelPath);
-            spellVisualFailedModels_.insert(modelId);
-            return;
-        }
-        // Load skin file for WotLK-format M2s
-        if (model.version >= 264) {
-            std::string skinPath = pipeline::skinPathForM2(modelPath);
-            auto skinData = cachedAssetManager_->readFile(skinPath);
-            if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
-        }
-        if (!m2Renderer_->loadModel(model, modelId)) {
-            LOG_WARNING("SpellVisual: failed to load model to GPU: ", modelPath);
-            spellVisualFailedModels_.insert(modelId);
-            return;
-        }
-        m2Renderer_->markModelAsSpellEffect(modelId, true);
-        LOG_INFO("SpellVisual: loaded model id=", modelId, " path=", modelPath);
-    }
-
+void SpellVisualSystem::spawnCast(uint32_t visualId, const glm::vec3& worldPosition,
+                                  bool useImpactKit, uint32_t attachInstanceId,
+                                  const std::string& modelPath, uint32_t modelId) {
     // Determine attachment point for bone tracking on cast effects. Only the
     // caster identified by attachInstanceId may be tracked - never default to
     // the local player (that glued every nearby unit's cast kit to the
@@ -609,7 +639,7 @@ bool SpellVisualSystem::playKitOnCaster(const std::vector<StateEffectDef>& defs,
     if (!charRenderer || !m2Renderer_) return false;
     bool placed = false;
     for (const auto& def : defs) {
-        const uint32_t modelId = spellEffectModel(def.path);
+        const uint32_t modelId = requestEffectModel(def.path);
         if (modelId == 0) continue;
         uint32_t attachId = 0;
         glm::vec3 position = worldPosition;
@@ -700,60 +730,82 @@ glm::vec3 SpellVisualSystem::kitPosition(uint32_t attachInstanceId, uint32_t att
     return point;
 }
 
-uint32_t SpellVisualSystem::spellEffectModel(const std::string& modelPath) {
-    uint32_t modelId = 0;
-    if (auto it = spellVisualModelIds_.find(modelPath); it != spellVisualModelIds_.end()) {
-        modelId = it->second;
-    } else {
+uint32_t SpellVisualSystem::requestEffectModel(const std::string& path) {
+    const auto key = spellKey(path);
+    if (key.empty()) return 0;
+    auto it = spellVisualModelIds_.find(key);
+    if (it == spellVisualModelIds_.end()) {
         if (nextSpellVisualModelId_ >= 999800) {
             LOG_WARNING("SpellVisual: model ID pool exhausted");
             return 0;
         }
-        modelId = nextSpellVisualModelId_++;
-        spellVisualModelIds_[modelPath] = modelId;
+        it = spellVisualModelIds_.emplace(key, nextSpellVisualModelId_++).first;
     }
-    if (spellVisualFailedModels_.count(modelId)) return 0;
-    if (m2Renderer_->hasModel(modelId)) return modelId;
+    const uint32_t id = it->second;
+    if (spellVisualFailedModels_.contains(id)) return 0;
+    if (!m2Renderer_->hasModel(id))
+        loads_->models.request(id, path, submitSpell(cachedAssetManager_));
+    return id;
+}
 
-    auto m2Data = cachedAssetManager_->readFile(modelPath);
-    if (m2Data.empty()) {
-        LOG_WARNING("SpellVisual: could not read model: ", modelPath);
-        spellVisualFailedModels_.insert(modelId);
-        return 0;
-    }
-    pipeline::M2Model model = pipeline::M2Loader::load(m2Data);
-    if (model.name.empty()) model.name = modelPath;
-    if (model.vertices.empty() && model.particleEmitters.empty() && model.ribbonEmitters.empty()) {
-        LOG_WARNING("SpellVisual: empty model: ", modelPath);
-        spellVisualFailedModels_.insert(modelId);
-        return 0;
-    }
-    if (model.version >= 264) {
-        auto skinData = cachedAssetManager_->readFile(pipeline::skinPathForM2(modelPath));
-        if (!skinData.empty()) pipeline::M2Loader::loadSkin(skinData, model);
-    }
-    if (!m2Renderer_->loadModel(model, modelId)) {
-        LOG_WARNING("SpellVisual: failed to load model to GPU: ", modelPath);
-        spellVisualFailedModels_.insert(modelId);
-        return 0;
-    }
-    m2Renderer_->markModelAsSpellEffect(modelId, true);
-    // Emitters whose particles are models: the disease's skulls are
-    // Skull180, drawn for each particle where the emitter's texture - a
-    // star - would be the sprite.
-    for (size_t e = 0; e < model.particleEmitters.size(); ++e) {
-        std::string particlePath = model.particleEmitters[e].geometryModelPath;
-        if (particlePath.empty() || particlePath == modelPath) continue;
-        const size_t dot = particlePath.find_last_of('.');
-        if (dot != std::string::npos) particlePath = particlePath.substr(0, dot) + ".m2";
-        if (const uint32_t particleModel = spellEffectModel(particlePath)) {
-            m2Renderer_->setEmitterParticleModel(modelId, e, particleModel);
+void SpellVisualSystem::publishSpellModels(float deltaTime) {
+    if (!cachedAssetManager_ || !m2Renderer_) return;
+    loads_->models.publishOne(submitSpell(cachedAssetManager_),
+        [&](uint32_t id, const std::string& path, std::future<PreparedSpell>& future) {
+        PreparedSpell ready;
+        try {
+            ready = future.get();
+        } catch (const std::exception& error) {
+            LOG_WARNING("SpellVisual: worker failed for ", path, ": ", error.what());
         }
-    }
-    LOG_INFO("SpellVisual: loaded model id=", modelId, " path=", modelPath,
-             " verts=", model.vertices.size(), " particles=", model.particleEmitters.size(),
-             " ribbons=", model.ribbonEmitters.size());
-    return modelId;
+        if (!ready.model) {
+            spellVisualFailedModels_.insert(id);
+            LOG_WARNING("SpellVisual: cannot prepare ", path);
+            return;
+        }
+        auto& model = *ready.model;
+        const auto start = SpellClock::now();
+        M2Renderer::LoadTimes times{};
+        const size_t textures = ready.textures.size();
+        bool uploaded;
+        {
+            struct ClearCache {
+                M2Renderer* renderer;
+                ~ClearCache() { renderer->setPredecodedBLPCache(nullptr); }
+            } guard{m2Renderer_};
+            m2Renderer_->setPredecodedBLPCache(&ready.textures);
+            uploaded = m2Renderer_->loadModel(model, id, &times);
+        }
+        if (!uploaded) {
+            spellVisualFailedModels_.insert(id);
+            LOG_WARNING("SpellVisual: GPU upload failed for ", path);
+            return;
+        }
+        m2Renderer_->markModelAsSpellEffect(id, true);
+        // Geometry emitters may refer to a different M2, even cyclically.
+        // The parent is already resident, and children use the same queue.
+        for (size_t e = 0; e < model.particleEmitters.size(); ++e) {
+            auto child = model.particleEmitters[e].geometryModelPath;
+            if (child.empty()) continue;
+            if (auto dot = child.find_last_of('.'); dot != std::string::npos)
+                child = child.substr(0, dot) + ".m2";
+            const uint32_t particle = requestEffectModel(child);
+            if (!particle || particle == id) continue;
+            auto bind = [this, id, e, particle](float) {
+                if (m2Renderer_->hasModel(id) && m2Renderer_->hasModel(particle))
+                    m2Renderer_->setEmitterParticleModel(id, e, particle);
+            };
+            if (loads_->models.pending(particle))
+                loads_->deferred.add(particle, false, 0, bind);
+            else bind(0);
+        }
+        const auto ms = std::chrono::duration<double, std::milli>(SpellClock::now() - start).count();
+        LOG_INFO("SpellVisual: published id=", id, " readMs=", ready.readMs,
+                 " parseMs=", ready.parseMs, " blpMs=", ready.blpMs, " textures=", textures,
+                 " textureUploadMs=", times.textures, " submitMs=", times.submit,
+                 " mainMs=", ms, " path=", path);
+    });
+    loads_->deferred.update(deltaTime, [this](uint32_t id) { return loads_->models.pending(id); });
 }
 
 // Missile models are authored flying along +X; turn that onto the heading.
@@ -772,28 +824,32 @@ bool SpellVisualSystem::playSpellMissile(uint32_t visualId, const glm::vec3& sta
     if (!cachedAssetManager_)
         cachedAssetManager_ = core::Application::getInstance().getAssetManager();
     if (!cachedAssetManager_) return false;
-    if (!spellVisualDbcLoaded_) loadSpellVisualDbc();
+    if (!tables_) loadSpellVisualDbc();
+    if (!tables_) return false;
 
-    auto pathIt = spellVisualMissilePath_.find(visualId);
-    if (pathIt == spellVisualMissilePath_.end()) return false;
+    auto pathIt = tables_->missilePath.find(visualId);
+    if (pathIt == tables_->missilePath.end()) return false;
     glm::vec3 end;
     if (!target(end)) return false;
-    const uint32_t modelId = spellEffectModel(pathIt->second);
-    if (modelId == 0) return false;
+    const uint32_t modelId = requestEffectModel(pathIt->second);
+    if (!modelId) return false;
 
-    // Two missiles of one volley leave the same hand in the same frame, so
-    // the instance must not be folded into one already standing there.
-    const uint32_t instanceId = m2Renderer_->createInstance(modelId, start, glm::vec3(0.0f), 1.0f,
-                                                            /*allowPositionDedup=*/false);
-    if (instanceId == 0) return false;
+    // Flight starts immediately even on a cold cache. A late mesh joins the
+    // existing flight, never delaying the hit/sound or replaying the launch.
+    const bool pending = loads_->models.pending(modelId);
+    const uint32_t instanceId = pending ? 0 : m2Renderer_->createInstance(
+        modelId, start, glm::vec3(0.0f), 1.0f, /*allowPositionDedup=*/false);
+    if (!pending && !instanceId) return false;
     const glm::vec3 toEnd = end - start;
-    if (glm::dot(toEnd, toEnd) > 1e-6f)
-        m2Renderer_->setInstanceTransform(instanceId, missileTransform(start, glm::normalize(toEnd)));
-    m2Renderer_->restartInstanceAnimation(instanceId);
+    if (instanceId) {
+        if (glm::dot(toEnd, toEnd) > 1e-6f)
+            m2Renderer_->setInstanceTransform(instanceId, missileTransform(start, glm::normalize(toEnd)));
+        m2Renderer_->restartInstanceAnimation(instanceId);
+    }
 
     LOG_INFO("SpellVisual: missile visualId=", visualId, " model=", pathIt->second,
              " speed=", speed, " distance=", glm::length(toEnd));
-    spellMissiles_.push_back({.instanceId = instanceId, .position = start, .end = end,
+    spellMissiles_.push_back({.waitingModel = pending ? modelId : 0u, .instanceId = instanceId, .position = start, .end = end,
                               .remaining = glm::length(toEnd) / speed,
                               .target = std::move(target), .onArrive = std::move(onArrive)});
     return true;
@@ -804,28 +860,43 @@ uint32_t SpellVisualSystem::playAreaVisual(uint32_t visualId, const glm::vec3& w
     if (!cachedAssetManager_)
         cachedAssetManager_ = core::Application::getInstance().getAssetManager();
     if (!cachedAssetManager_) return 0;
-    if (!spellVisualDbcLoaded_) loadSpellVisualDbc();
-    auto pathIt = spellVisualAreaPath_.find(visualId);
-    if (pathIt == spellVisualAreaPath_.end()) {
+    if (!tables_) loadSpellVisualDbc();
+    if (!tables_) return 0;
+    auto pathIt = tables_->areaPath.find(visualId);
+    if (pathIt == tables_->areaPath.end()) {
         LOG_INFO("SpellVisual: area visualId=", visualId, " has no persistent area model");
         return 0;
     }
-    const uint32_t modelId = spellEffectModel(pathIt->second);
-    if (modelId == 0) return 0;
-    const uint32_t instanceId = m2Renderer_->createInstance(modelId, worldPosition, glm::vec3(0.0f), 1.0f,
-                                                            /*allowPositionDedup=*/false);
-    if (instanceId == 0) return 0;
-    m2Renderer_->restartInstanceAnimation(instanceId);
+    const uint32_t modelId = requestEffectModel(pathIt->second);
+    if (!modelId) return 0;
     const uint32_t handle = nextAreaVisualHandle_++;
-    areaVisualInstances_[handle] = instanceId;
+    areaVisualInstances_[handle] = 0;
+    if (loads_->models.pending(modelId)) {
+        loads_->deferred.add(modelId, false, 0, [this, handle, modelId, worldPosition](float) {
+            startArea(handle, modelId, worldPosition);
+        });
+    } else {
+        startArea(handle, modelId, worldPosition);
+        if (!areaVisualInstances_.contains(handle)) return 0;
+    }
     LOG_INFO("SpellVisual: area visualId=", visualId, " model=", pathIt->second, " radius=", radius);
     return handle;
+}
+
+void SpellVisualSystem::startArea(uint32_t handle, uint32_t modelId, const glm::vec3& position) {
+    auto it = areaVisualInstances_.find(handle);
+    if (it == areaVisualInstances_.end()) return; // Already stopped while loading.
+    auto& id = it->second;
+    if (m2Renderer_->hasModel(modelId))
+        id = m2Renderer_->createInstance(modelId, position, glm::vec3(0.0f), 1.0f, false);
+    if (id) m2Renderer_->restartInstanceAnimation(id);
+    else areaVisualInstances_.erase(it);
 }
 
 void SpellVisualSystem::stopAreaVisual(uint32_t handle) {
     auto it = areaVisualInstances_.find(handle);
     if (it == areaVisualInstances_.end()) return;
-    if (m2Renderer_) m2Renderer_->removeInstance(it->second);
+    if (m2Renderer_ && it->second) m2Renderer_->removeInstance(it->second);
     areaVisualInstances_.erase(it);
 }
 
@@ -883,6 +954,36 @@ void SpellVisualSystem::playPhysicalProjectile(const std::string& modelPath,
 }
 
 void SpellVisualSystem::update(float deltaTime) {
+    if (!tables_ && loads_->tables.valid() &&
+        loads_->tables.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        loadSpellVisualDbc();
+    publishSpellModels(deltaTime);
+    // Local visual replay only. SpellVisual IDs from the three slow world
+    // events. No spell casts or packets. Repeat once with the resident models.
+    static const bool replay = [] {
+        const char* flag = std::getenv("WOWEE_SPELL_LOAD_DIAG");
+        return flag && std::strcmp(flag, "1") == 0;
+    }();
+    if (replay && renderer_ && renderer_->getCamera() && renderer_->getCharacterInstanceId() &&
+        loads_->replayIndex < 6) {
+        loads_->replayTime += deltaTime;
+        if (loads_->replayTime >= 6.0f + 4.0f * loads_->replayIndex) {
+            constexpr uint32_t visuals[] = {7986, 278, 9179};
+            const auto id = visuals[loads_->replayIndex % 3];
+            const auto caster = renderer_->getCharacterInstanceId();
+            const auto feet = renderer_->getCharacterPosition();
+            auto forward = renderer_->getCamera()->getForward();
+            forward.z = 0.0f;
+            if (glm::dot(forward, forward) > 1e-6f) forward = glm::normalize(forward);
+            const auto begin = SpellClock::now();
+            playSpellVisualPrecast(id, feet, 0, caster);
+            playSpellVisual(id, feet, false, caster);
+            playSpellVisual(id, feet + forward * 4.0f, true);
+            const auto ms = std::chrono::duration<double, std::milli>(SpellClock::now() - begin).count();
+            ++loads_->replayIndex;
+            LOG_INFO("SpellVisual: replay n=", loads_->replayIndex, " visual=", id, " requestMs=", ms);
+        }
+    }
     // WOWEE_SPELL_MISSILE_DIAG=<SpellVisual id>[:<speed>]: every three seconds, fly that
     // (or, for a visual with no missile, play its impact six yards ahead)
     // visual's missile across the view in front of the character and play its
@@ -906,7 +1007,7 @@ void SpellVisualSystem::update(float deltaTime) {
             const glm::vec3 centre = renderer_->getCharacterPosition() + glm::vec3(0.0f, 0.0f, 1.5f);
             const glm::vec3 end = centre + right * 10.0f;
             // A visual with no missile has its impact played in front instead.
-            if (spellVisualDbcLoaded_ && !spellVisualMissilePath_.count(diagVisual)) {
+            if (tables_ && !tables_->missilePath.count(diagVisual)) {
                 const glm::vec3 feet = renderer_->getCharacterPosition();
                 const glm::vec3 fwd = glm::normalize(glm::vec3(renderer_->getCamera()->getForward().x, renderer_->getCamera()->getForward().y, 0.0f));
                 playSpellVisual(diagVisual, feet + fwd * 6.0f, /*useImpactKit=*/true);
@@ -967,7 +1068,7 @@ void SpellVisualSystem::update(float deltaTime) {
     for (auto it = spellMissiles_.begin(); it != spellMissiles_.end(); ) {
         if (glm::vec3 aim; it->target && it->target(aim)) it->end = aim;
         if (it->remaining <= deltaTime) {
-            m2Renderer_->removeInstance(it->instanceId);
+            if (it->instanceId) m2Renderer_->removeInstance(it->instanceId);
             if (it->onArrive) arrivals.push_back(std::move(it->onArrive));
             it = spellMissiles_.erase(it);
         } else {
@@ -978,7 +1079,15 @@ void SpellVisualSystem::update(float deltaTime) {
             const glm::vec3 toEnd = it->end - it->position;
             it->position += toEnd * (deltaTime / it->remaining);
             it->remaining -= deltaTime;
-            if (glm::dot(toEnd, toEnd) > 1e-6f) {
+            if (it->waitingModel && !loads_->models.pending(it->waitingModel)) {
+                if (m2Renderer_->hasModel(it->waitingModel)) {
+                    it->instanceId = m2Renderer_->createInstance(it->waitingModel, it->position,
+                                                               glm::vec3(0.0f), 1.0f, false);
+                    if (it->instanceId) m2Renderer_->restartInstanceAnimation(it->instanceId);
+                }
+                it->waitingModel = 0;
+            }
+            if (it->instanceId && glm::dot(toEnd, toEnd) > 1e-6f) {
                 m2Renderer_->setInstanceTransform(it->instanceId,
                                                   missileTransform(it->position, glm::normalize(toEnd)));
             }
@@ -1042,6 +1151,7 @@ void SpellVisualSystem::update(float deltaTime) {
 }
 
 void SpellVisualSystem::cancelAllPrecastVisuals() {
+    loads_->deferred.cancelPrecasts();
     if (!m2Renderer_) return;
     for (auto it = activeSpellVisuals_.begin(); it != activeSpellVisuals_.end(); ) {
         if (it->isPrecast) {
@@ -1123,7 +1233,8 @@ void SpellVisualSystem::setUnitStateVisuals(uint64_t unitGuid, uint32_t charInst
     if (!m2Renderer_) return;
     if (!cachedAssetManager_) cachedAssetManager_ = core::Application::getInstance().getAssetManager();
     if (!cachedAssetManager_) return;
-    if (!spellVisualDbcLoaded_) loadSpellVisualDbc();
+    if (!tables_) loadSpellVisualDbc();
+    if (!tables_) return;
 
     UnitStateVisuals& unit = unitStateVisuals_[unitGuid];
     unit.given = true;
@@ -1139,12 +1250,14 @@ void SpellVisualSystem::setUnitStateVisuals(uint64_t unitGuid, uint32_t charInst
         return true;
     });
     for (uint32_t visualId : visualIds) {
-        if (std::any_of(unit.effects.begin(), unit.effects.end(),
-                        [&](const UnitStateEffect& e) { return e.visualId == visualId; })) continue;
-        auto defs = spellVisualState_.find(visualId);
-        if (defs == spellVisualState_.end()) continue;
+        auto defs = tables_->state.find(visualId);
+        if (defs == tables_->state.end()) continue;
         for (const auto& def : defs->second) {
-            const uint32_t modelId = spellEffectModel(def.path);
+            if (std::any_of(unit.effects.begin(), unit.effects.end(), [&](const UnitStateEffect& e) {
+                    return e.visualId == visualId && e.def == &def;
+                })) continue;
+            const uint32_t modelId = requestEffectModel(def.path);
+            if (loads_->models.pending(modelId)) continue;
             if (modelId == 0) continue;
             const uint32_t instance = m2Renderer_->createInstance(modelId, glm::vec3(0.0f), glm::vec3(0.0f), 1.0f);
             if (instance == 0) continue;
@@ -1165,14 +1278,15 @@ void SpellVisualSystem::setUnitStateVisuals(uint64_t unitGuid, uint32_t charInst
 bool SpellVisualSystem::hasPrecastEffect(uint32_t visualId) {
     if (!cachedAssetManager_) cachedAssetManager_ = core::Application::getInstance().getAssetManager();
     if (!cachedAssetManager_) return true;  // unknown: assume it has, and add nothing
-    if (!spellVisualDbcLoaded_) loadSpellVisualDbc();
+    if (!tables_) loadSpellVisualDbc();
+    if (!tables_) return true;
     const auto onHand = [](uint32_t point) { return point == 1 || point == 2 || point == 21 || point == 22; };
-    if (auto kit = spellVisualPrecastKit_.find(visualId); kit != spellVisualPrecastKit_.end()) {
+    if (auto kit = tables_->precastKit.find(visualId); kit != tables_->precastKit.end()) {
         for (const auto& def : kit->second) {
             if (std::any_of(def.attachments.begin(), def.attachments.end(), onHand)) return true;
         }
     }
-    if (auto path = spellVisualPrecastPath_.find(visualId); path != spellVisualPrecastPath_.end()) {
+    if (auto path = tables_->precastPath.find(visualId); path != tables_->precastPath.end()) {
         return onHand(classifyAttachmentId(path->second));
     }
     return false;
@@ -1197,6 +1311,10 @@ void SpellVisualSystem::endUnitStateVisuals() {
 }
 
 void SpellVisualSystem::reset() {
+    loads_->replayTime = 0;
+    loads_->replayIndex = 0;
+    loads_->deferred.clear();
+    loads_->models.reset();
     // Clear lingering spell visual instances from the previous map/combat session.
     // Without this, old effects could remain visible after teleport or map change.
     for (auto& [guid, unit] : unitStateVisuals_) removeUnitStateEffects(unit);
@@ -1212,11 +1330,11 @@ void SpellVisualSystem::reset() {
     physicalProjectiles_.clear();
     // Dropped without arriving: what they were flying at is gone with the map.
     for (const auto& missile : spellMissiles_) {
-        if (m2Renderer_) m2Renderer_->removeInstance(missile.instanceId);
+        if (m2Renderer_ && missile.instanceId) m2Renderer_->removeInstance(missile.instanceId);
     }
     spellMissiles_.clear();
     for (const auto& [handle, instanceId] : areaVisualInstances_) {
-        if (m2Renderer_) m2Renderer_->removeInstance(instanceId);
+        if (m2Renderer_ && instanceId) m2Renderer_->removeInstance(instanceId);
     }
     areaVisualInstances_.clear();
     // Reset the negative cache so models that failed during asset loading can retry.

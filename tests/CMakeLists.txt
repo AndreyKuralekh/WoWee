@@ -2270,6 +2270,15 @@ wowee_add_test(test_auction_slot_filter
     SOURCES test_auction_slot_filter.cpp
             ${TEST_COMMON_SOURCES})
 
+# Background spell asset reads, map resets and deferred effect lifetimes.
+wowee_add_test(test_spell_model_loads SOURCES test_spell_model_loads.cpp)
+wowee_add_test(test_spawn_fade SOURCES test_spawn_fade.cpp)
+
+if(TARGET Vulkan::Vulkan)
+    wowee_add_test(test_upload_dependency SOURCES test_upload_dependency.cpp)
+    target_link_libraries(test_upload_dependency PRIVATE Vulkan::Vulkan)
+endif()
+
 # ── test_player_model_path ───────────────────────────────────
 # Which body a character wears. Gender alone does not answer it: a nonbinary
 # character picks one, and the preview, the world spawn and the skin textures

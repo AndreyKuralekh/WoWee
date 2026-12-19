@@ -451,8 +451,17 @@ void M2Renderer::rebuildAuxIndices() {
 void M2Renderer::setInstanceIsGameObject(uint32_t instanceId, bool isGameObject) {
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return;
-    instances[idxIt->second].isGameObject = isGameObject;
-    if (isGameObject) gameObjectIds_.push_back(instanceId);
+    auto& inst = instances[idxIt->second];
+    if (inst.isGameObject == isGameObject) return;
+    inst.isGameObject = isGameObject;
+    if (!isGameObject) return;
+    gameObjectIds_.push_back(instanceId);
+    if (inst.cachedModel && isSignModel(inst.cachedModel->name)) {
+        auto& sign = signFades_.emplace_back();
+        sign.id = instanceId;
+        sign.clock.start(0.35f);
+        inst.fade = 0.0f;
+    }
 }
 
 void M2Renderer::updateObjectFixups(const ObjectFixupQuery& query, float now) {
@@ -712,6 +721,7 @@ void M2Renderer::clear() {
     models.clear();
     pinnedModelIds_.clear();
     instances.clear();
+    signFades_.clear();
     spatialGrid.clear();
     instanceIndexById.clear();
     modelParticleOwner_.clear();
@@ -744,6 +754,7 @@ void M2Renderer::clearInstances() {
     if (vkCtx_) vkDeviceWaitIdle(vkCtx_->getDevice());
     for (auto& inst : instances) destroyInstanceBones(inst);
     instances.clear();
+    signFades_.clear();
     spatialGrid.clear();
     instanceIndexById.clear();
     modelParticleOwner_.clear();
@@ -1023,14 +1034,18 @@ VkTexture* M2Renderer::loadTexture(const std::string& path, uint32_t texFlags) {
 
     // Check pre-decoded BLP cache first (populated by background worker threads)
     pipeline::BLPImage blp;
+    bool prepared = false;
     if (predecodedBLPCache_) {
         auto pit = predecodedBLPCache_->find(key);
         if (pit != predecodedBLPCache_->end()) {
+            // An invalid entry records a failed worker read. Repeating it
+            // here would stall the main thread before the normal retry cache.
+            prepared = true;
             blp = std::move(pit->second);
             predecodedBLPCache_->erase(pit);
         }
     }
-    if (!blp.isValid()) {
+    if (!prepared) {
         // M2 skins are sampled and their transparency is read from the
         // blocks, so they need no decode.
         blp = assetManager->loadTexture(key, true);

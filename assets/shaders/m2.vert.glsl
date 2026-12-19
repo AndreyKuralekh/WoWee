@@ -72,6 +72,7 @@ layout(location = 2) out vec2 TexCoord;
 layout(location = 3) flat out vec3 InstanceOrigin;
 layout(location = 4) out float ModelHeight;
 layout(location = 5) out float vFadeAlpha;
+layout(location = 17) flat out int vSpawnBlend;
 layout(location = 6) flat out int vSkyMode;
 layout(location = 7) flat out float vHighlight;
 layout(location = 8) flat out uvec2 vLightMask;
@@ -340,6 +341,7 @@ void main() {
     // constant there could only be right for one size of plant.
     ModelHeight = push.plantHeight > 0.0 ? clamp(pos.z / push.plantHeight, 0.0, 1.0) : 1.0;
     vFadeAlpha = fade;
+    vSpawnBlend = instanceData[instIdx].flags & 2;
     vSkyMode = push.isFoliage < 0 ? 1 : 0;
     vHighlight = instanceData[instIdx].highlight;
 

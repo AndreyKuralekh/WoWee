@@ -2202,13 +2202,11 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos) {
     for (auto& pair : instances) {
         auto& inst = pair.second;
 
-        // Update fade-in opacity
-        if (inst.fadeInDuration > 0.0f && inst.opacity < 1.0f) {
-            inst.fadeInTime += deltaTime;
-            inst.opacity = std::min(1.0f, inst.fadeInTime / inst.fadeInDuration);
-            if (inst.opacity >= 1.0f) {
-                inst.fadeInDuration = 0.0f;
-            }
+        if (inst.spawnFade.active()) {
+            inst.spawnFade.advance(deltaTime);
+            static const bool trace = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+            if (trace && !inst.spawnFade.active() && !inst.hasOverrideModelMatrix)
+                LOG_INFO("Spawn fade character complete instance=", pair.first, " opacity=", inst.opacity);
         }
 
         // Interpolate creature movement
@@ -2428,7 +2426,7 @@ void CharacterRenderer::update(float deltaTime, const glm::vec3& cameraPos) {
             // thread, and touching its instances from here corrupted them.
             if (wa.glowModelId != 0 && itemGlowRenderer_) {
                 pendingItemGlows_.push_back({pair.first, wa.attachmentId,
-                                             instance.visible && weapIt->second.visible && instance.opacity > 0.05f,
+                                             instance.visible && weapIt->second.visible && instance.spawnFade.alpha(instance.opacity) > 0.05f,
                                              weaponMat});
             }
 
@@ -3114,8 +3112,9 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
         // Skip models without GPU buffers
         if (!gpuModel.vertexBuffer) continue;
 
+        const float visibleOpacity = instance.spawnFade.alpha(instance.opacity);
         // Skip fully transparent instances
-        if (instance.opacity <= 0.0f) continue;
+        if (visibleOpacity <= 0.0f) continue;
 
         // Set model matrix (use override for weapon instances)
         glm::mat4 modelMat = instance.hasOverrideModelMatrix
@@ -3457,7 +3456,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
                     // frame the pulse was not at full, and the cards showed as
                     // black roughly half the time.
                     desiredPipeline = additivePipeline_;
-                } else if (instance.opacity * batchColorAlpha < 0.999f) {
+                } else if (visibleOpacity * batchColorAlpha < 0.999f) {
                     // Whole-instance fade (ghost form, spawn fade-in): the opaque and
                     // alpha-test pipelines have blending disabled, so the shader's
                     // texColor.a * opacity output is discarded and only hair (via
@@ -3536,7 +3535,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
 
                 // Create per-batch material UBO
                 CharMaterialUBO matData{};
-                matData.opacity = instance.opacity * batchColorAlpha;
+                matData.opacity = visibleOpacity * batchColorAlpha;
                 matData.alphaTest = blendNeedsCutout ? 1 : 0;
                 matData.colorKeyBlack = colorKeyBlack ? 1 : 0;
                 matData.unlit = unlit ? 1 : 0;
@@ -3652,7 +3651,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
 
             // Whole-model fallback inherits whatever pipeline was bound last;
             // pick it explicitly so instance fades blend here too.
-            VkPipeline fallbackPipeline = (instance.opacity < 0.999f)
+            VkPipeline fallbackPipeline = (visibleOpacity < 0.999f)
                 ? translucentPipeline_ : opaquePipeline_;
             if (fallbackPipeline != currentPipeline) {
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, fallbackPipeline);
@@ -3660,7 +3659,7 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             }
 
             CharMaterialUBO matData{};
-            matData.opacity = instance.opacity;
+            matData.opacity = visibleOpacity;
             matData.alphaTest = 0;
             matData.colorKeyBlack = 0;
             matData.unlit = 0;
@@ -4243,9 +4242,22 @@ const pipeline::M2Model* CharacterRenderer::getInstanceModelData(uint32_t instan
 void CharacterRenderer::startFadeIn(uint32_t instanceId, float durationSeconds) {
     auto it = instances.find(instanceId);
     if (it == instances.end()) return;
-    it->second.opacity = 0.0f;
-    it->second.fadeInTime = 0.0f;
-    it->second.fadeInDuration = durationSeconds;
+    auto& character = it->second;
+    character.spawnFade.start(durationSeconds);
+    static const bool trace = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+    if (trace) LOG_INFO("Spawn fade character start instance=", instanceId, " seconds=", durationSeconds);
+    for (const auto& attachment : character.weaponAttachments) {
+        inheritSpawnFade(attachment.weaponInstanceId, instanceId);
+        for (const auto& effect : attachment.effects)
+            inheritSpawnFade(effect.effectInstanceId, instanceId);
+    }
+}
+
+void CharacterRenderer::inheritSpawnFade(uint32_t instanceId, uint32_t parentId) {
+    auto parent = instances.find(parentId);
+    auto child = instances.find(instanceId);
+    if (parent != instances.end() && child != instances.end())
+        child->second.spawnFade = parent->second.spawnFade;
 }
 
 void CharacterRenderer::setInstanceOpacity(uint32_t instanceId, float opacity) {
@@ -4253,8 +4265,6 @@ void CharacterRenderer::setInstanceOpacity(uint32_t instanceId, float opacity) {
     if (it != instances.end()) {
         const float clampedOpacity = std::clamp(opacity, 0.0f, 1.0f);
         it->second.opacity = clampedOpacity;
-        // Cancel any fade-in in progress to avoid overwriting the new opacity
-        it->second.fadeInDuration = 0.0f;
 
         // Equipment is rendered as independent character instances. Keep the
         // whole visual together instead of leaving opaque weapons floating on
@@ -4263,13 +4273,11 @@ void CharacterRenderer::setInstanceOpacity(uint32_t instanceId, float opacity) {
             auto weaponIt = instances.find(attachment.weaponInstanceId);
             if (weaponIt != instances.end()) {
                 weaponIt->second.opacity = clampedOpacity;
-                weaponIt->second.fadeInDuration = 0.0f;
             }
             for (const auto& effect : attachment.effects) {
                 auto effectIt = instances.find(effect.effectInstanceId);
                 if (effectIt != instances.end()) {
                     effectIt->second.opacity = clampedOpacity;
-                    effectIt->second.fadeInDuration = 0.0f;
                 }
             }
         }
@@ -4704,6 +4712,7 @@ bool CharacterRenderer::attachWeapon(uint32_t charInstanceId, uint32_t attachmen
     if (weapIt != instances.end()) {
         weapIt->second.hasOverrideModelMatrix = true;
         weapIt->second.opacity = charInstance.opacity;
+        weapIt->second.spawnFade = charInstance.spawnFade;
         // Most items name tracks with no keys in them, and those stay unanimated.
         const auto keyed = [](const pipeline::M2AnimationTrack& t) {
             return std::any_of(t.sequences.begin(), t.sequences.end(),
@@ -4994,6 +5003,8 @@ bool CharacterRenderer::attachWeaponEffect(uint32_t charInstanceId, uint32_t att
         offset = glm::vec3(0.0f);
     }
 
+    // createInstance may rehash the instance table, invalidating charIt.
+    const auto& parent = charIt->second;
     uint32_t effectInstanceId = createInstance(effectModelId, glm::vec3(0.0f));
     if (effectInstanceId == 0) return false;
 
@@ -5002,7 +5013,8 @@ bool CharacterRenderer::attachWeaponEffect(uint32_t charInstanceId, uint32_t att
     fxIt->second.hasOverrideModelMatrix = true;
     fxIt->second.isEffectModel = true;
     fxIt->second.animationLoop = true;
-    fxIt->second.opacity = charIt->second.opacity;
+    fxIt->second.opacity = parent.opacity;
+    fxIt->second.spawnFade = parent.spawnFade;
 
     WeaponEffectAttachment fx;
     fx.effectModelId = effectModelId;

@@ -19,6 +19,7 @@
  *
  * Reference: https://wowdev.wiki/M2
  */
+#include <atomic>
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/m2_color_track.hpp"
 #include "core/logger.hpp"
@@ -1918,8 +1919,9 @@ M2Model M2Loader::load(const std::vector<uint8_t>& m2Data) {
             model.indices.size(), " indices, ", model.batches.size(), " batches");
     }
 
-    static int m2LoadLogBudget = 200;
-    if (m2LoadLogBudget-- > 0) {
+    static std::atomic<int> m2LoadLogBudget{200};
+    if (m2LoadLogBudget.load(std::memory_order_relaxed) > 0 &&
+        m2LoadLogBudget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         core::Logger::getInstance().debug("M2 model loaded: ", model.name);
     }
     return model;

@@ -12,11 +12,54 @@ namespace wowee::xr {
 
 // All CPU times are milliseconds on the same monotonic clock as the host
 // timestamp returned by VK_EXT_calibrated_timestamps on Windows.
+enum class BeginPart : unsigned {
+    Resources, Slot, Cleanup, Readback, Acquire, Commands, Uploads,
+    Events, Wait, XrBegin, Locate, Hands, Images, Panel, Views,
+    ShadowMatrix, Uniforms, ModelCull, Grass, Clutter, GraphBuild, GraphExecute, Eyes, Window, Count
+};
+
+inline constexpr std::string_view beginNames[] = {
+    "resources", "slot", "cleanup", "readback", "acquire", "commands", "uploads",
+    "events", "wait", "xrbegin", "locate", "hands", "images", "panel", "views",
+    "shadow_matrix", "uniforms", "model_cull", "grass", "clutter", "graph_build", "graph_execute", "eyes", "window"
+};
+static_assert(std::size(beginNames) == static_cast<unsigned>(BeginPart::Count));
+
+// The renderer enters beginFrame before the Vulkan slot is known. Keep
+// the segments separate from FrameTrace until the slot has been acquired.
+struct BeginTimeline {
+    std::array<double, std::size(beginNames)> ms{};
+    double last = 0, peak = 0;
+    uint64_t lastCycles = 0, peakCycles = 0;
+
+    void start(double now, uint64_t cycles) {
+        *this = {};
+        last = now;
+        lastCycles = cycles;
+    }
+    void mark(BeginPart part, double now, uint64_t cycles) {
+        const double duration = now - last;
+        ms[static_cast<unsigned>(part)] = duration;
+        if (duration > peak) {
+            peak = duration;
+            peakCycles = lastCycles && cycles >= lastCycles ? cycles - lastCycles : 0;
+        }
+        last = now;
+        lastCycles = cycles;
+    }
+};
+
 struct FrameTrace {
+    BeginTimeline beginParts;
+    uint64_t endCycles = 0;
+    unsigned layers = 0;
     uint64_t id = 0, previous = 0;
     double slotReady = 0, acquireMs = 0, imagesMs = 0;
     unsigned terrainChunks = 0, wmoDraws = 0, m2Draws = 0;
     double slotMs = 0, uploadMs = 0, waitMs = 0, beginMs = 0, releaseMs = 0;
+    uint64_t uploadSubmitted = 0, uploadRetired = 0;
+    uint32_t uploadPending = 0, uploadBuffers = 0;
+    bool uploadWait = false;
     double submit = 0, submitted = 0, end = 0, returned = 0, presentMs = 0;
     double predicted = 0, periodMs = 0;
     double eyeMs = 0, recordMs = 0, workerWaitMs = 0;
@@ -121,6 +164,7 @@ inline EyeDurations eyeDurations(const uint64_t* stamps, const char* const* labe
 
 #ifdef _WIN32
 double traceNowMs();
+uint64_t traceThreadCycles();
 double counterMs(int64_t ticks);
 double predictedDisplayMs(int64_t displayTime);
 #endif

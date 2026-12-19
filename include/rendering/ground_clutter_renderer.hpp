@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <future>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -51,8 +52,10 @@ public:
 
     [[nodiscard]] bool isReady() const { return pipeline_ != VK_NULL_HANDLE && cullPipeline_ != VK_NULL_HANDLE; }
 
-    /// The model for a ground-effect doodad, loaded on first use; -1 when it
-    /// will not load. Loading reads the M2, its skin and its textures.
+    /// A chunk is only committed when every model is resident or failed (-1).
+    /// Keep drawing the previous window while its replacement is incomplete.
+    static constexpr int kPending = -2;
+    bool publishModels();
     int modelFor(uint32_t doodadId, const std::string& m2Path);
 
     struct Instance {
@@ -106,7 +109,11 @@ private:
     bool createCullPipeline();
     bool createDrawResources(VkDescriptorSetLayout perFrameLayout);
     bool buildDrawPipeline();
-    VkDescriptorSet textureSetFor(const std::string& path);
+    struct PreparedModel;
+    static std::shared_ptr<PreparedModel> prepareModel(pipeline::AssetManager& assets, const std::string& path);
+    int installModel(const PreparedModel& model);
+    VkDescriptorSet textureSetFor(const std::string& path, const PreparedModel& model);
+    std::unordered_map<uint32_t, std::future<std::shared_ptr<PreparedModel>>> pendingModels_;
     void uploadModelTable();
     bool queueUpload(const void* data, VkDeviceSize size, VkBuffer dst);
     void recordUploads(VkCommandBuffer cmd, uint32_t frameIndex);

@@ -5,7 +5,7 @@
 
 #include "core/logger.hpp"
 #include "xr/frame_waits.hpp"
-#include "xr/frame_trace.hpp"
+#include "xr/begin_trace.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_utils.hpp"
 
@@ -838,6 +838,7 @@ void XrSystem::beginFrame() {
     // refuses the next one.
     if (f.begun) endFrame(false);
 
+    xr::markBegin(xr::BeginPart::Events);
     XrFrameState frameState{};
     frameState.type = XR_TYPE_FRAME_STATE;
     const auto waitStart = std::chrono::steady_clock::now();
@@ -852,6 +853,7 @@ void XrSystem::beginFrame() {
         LOG_WARNING("VR: xrWaitFrame failed: ", resultName(result));
         return;
     }
+    xr::markBegin(xr::BeginPart::Wait);
     const auto beginStart = std::chrono::steady_clock::now();
     result = xrBeginFrame(session_, nullptr);
     const double beginMs = millisecondsSince(beginStart);
@@ -861,6 +863,7 @@ void XrSystem::beginFrame() {
         LOG_WARNING("VR: xrBeginFrame failed: ", resultName(result));
         return;
     }
+    xr::markBegin(xr::BeginPart::XrBegin);
     f.begun = true;
     f.panelCopied = false;
     f.eyesCopied = 0;
@@ -905,7 +908,9 @@ void XrSystem::beginFrame() {
         f.shouldRender = false;
         return;
     }
+    xr::markBegin(xr::BeginPart::Locate);
     locateHands(f.displayTime);
+    xr::markBegin(xr::BeginPart::Hands);
 
     // The pointer is the system's, and the system's is not in the picture;
     // drawPointer draws one that is.
@@ -975,8 +980,10 @@ void XrSystem::beginFrame() {
     if (f.shouldRender && f.beam.handle != XR_NULL_HANDLE && !f.beamFilled) acquireImage(f.beam);
     if (f.shouldRender && f.vignette.handle != XR_NULL_HANDLE && !f.vignetteFilled) acquireImage(f.vignette);
     addTiming(Timing::XrImages, millisecondsSince(imagesStart));
+    xr::markBegin(xr::BeginPart::Images);
 
     placePanel();
+    xr::markBegin(xr::BeginPart::Panel);
 }
 
 // Stands the panel in front of the player and leaves it there: something to
@@ -1773,12 +1780,16 @@ void XrSystem::endFrame(bool submitted) {
     endInfo.layers = layerCount > 0 ? layers : nullptr;
     const auto submitStart = std::chrono::steady_clock::now();
 #ifdef _WIN32
+    const uint64_t endStartCycles = trace.id ? traceThreadCycles() : 0;
     if (trace.id) trace.end = traceNowMs();
 #endif
     const XrResult result = xrEndFrame(session_, &endInfo);
 #ifdef _WIN32
     if (trace.id) {
         trace.returned = traceNowMs();
+        const uint64_t cycles = traceThreadCycles();
+        trace.endCycles = endStartCycles && cycles >= endStartCycles ? cycles - endStartCycles : 0;
+        trace.layers = layerCount;
         trace.world = submitted && showWorld && XR_SUCCEEDED(result);
     }
 #endif

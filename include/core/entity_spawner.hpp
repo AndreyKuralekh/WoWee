@@ -698,7 +698,7 @@ private:
         double readMs = 0, parseMs = 0, textureMs = 0;
     };
     static PreparedGameObjectM2 prepareGameObjectM2(pipeline::AssetManager& assets,
-                                                    const std::string& path);
+                                                    const std::string& path, bool transportPart = false);
     GameObjectLoads<PendingGameObjectSpawn, PreparedGameObjectM2> gameObjectM2Loads_;
     std::deque<PendingGameObjectSpawn> pendingGameObjectSpawns_;
     void processGameObjectSpawnQueue();
@@ -738,15 +738,7 @@ private:
     void finishWmoSpawn(const PreparedGameObjectWMO& result, uint32_t modelId);
     std::vector<AsyncGameObjectLoad> asyncGameObjectLoads_;
     void processAsyncGameObjectResults();
-    struct PendingTransportDoodadBatch {
-        uint64_t guid = 0;
-        uint32_t modelId = 0;
-        uint32_t instanceId = 0;
-        size_t nextIndex = 0;
-        size_t doodadBudget = 0;
-        size_t spawnedDoodads = 0;
-        float x = 0.0f, y = 0.0f, z = 0.0f, orientation = 0.0f;
-    };
+    GameObjectLoads<TransportPartRequest, PreparedGameObjectM2> transportPartLoads_;
     std::vector<PendingTransportDoodadBatch> pendingTransportDoodadBatches_;
     static constexpr size_t MAX_TRANSPORT_DOODADS_PER_FRAME = 4;
     void processPendingTransportRegistrations();

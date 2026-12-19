@@ -319,6 +319,22 @@ static bool skyBatchAllowed(bool skyMode, std::size_t index) {
 
 void M2Renderer::update(float deltaTime, const glm::vec3& cameraPos, const glm::mat4& viewProjection) {
     ZoneScopedN("M2Renderer::update");
+    // Advance once per simulation tick, never separately for the two eyes.
+    // A removed sign can leave this short list before its clock completes.
+    if (!signFades_.empty()) {
+        static const bool trace = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+        size_t active = 0;
+        for (auto& sign : signFades_) {
+            const auto it = instanceIndexById.find(sign.id);
+            if (it == instanceIndexById.end()) continue;
+            auto& inst = instances[it->second];
+            sign.clock.advance(deltaTime);
+            inst.fade = sign.clock.alpha();
+            if (sign.clock.active()) signFades_[active++] = sign;
+            else if (trace) LOG_INFO("Spawn fade sign complete instance=", sign.id);
+        }
+        signFades_.resize(active);
+    }
     if (spatialIndexDirty_) {
         rebuildSpatialIndex();
     }
@@ -965,6 +981,7 @@ void M2Renderer::dispatchCullCompute(VkCommandBuffer cmd, uint32_t frameIndex, c
     // on static instance state (scale, bound radius, animation/ground flags).
     if (cullInputMapped_[frameIndex]) {
         auto* input = static_cast<CullInstanceGPU*>(cullInputMapped_[frameIndex]);
+        static const bool traceCull = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
         for (uint32_t i = 0; i < numInstances; i++) {
             const auto& inst = instances[i];
             float effectiveMaxDistSq = rendering::m2InstanceMaxDistSq(
@@ -980,7 +997,7 @@ void M2Renderer::dispatchCullCompute(VkCommandBuffer cmd, uint32_t frameIndex, c
                 effectiveMaxDistSq = std::min(effectiveMaxDistSq, kBirdMaxDistSq);
             }
 
-            uint32_t flags = 0;
+            uint32_t flags = traceCull ? 16u : 0u;
             if (inst.cachedIsValid)          flags |= 1u;
             if (inst.cachedIsSmoke)           flags |= 2u;
             if (inst.cachedIsInvisibleTrap)   flags |= 4u;
@@ -1189,11 +1206,27 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         hullDoodadDistSq()});
 
     const uint32_t totalInstances = static_cast<uint32_t>(instances.size());
-    struct VisibleChunk {
-        RoomStats rooms;
-        std::vector<VisibleEntry> opaque;
-        std::vector<VisibleEntry> transparent;
-        size_t records = 0;
+    static const bool traceProps = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+    // Only transitions of lamps and server props. A negative GPU verdict
+    // can include frustum and occlusion tests as well as distance.
+    auto traceProp = [&](M2Instance& inst, const char* reason) {
+        const bool visible = reason == nullptr;
+        if (inst.traceWasVisible == visible || !inst.cachedModel ||
+            !(inst.isGameObject || inst.cachedModel->isLanternLike)) return;
+        inst.traceWasVisible = visible;
+        if (!visible) inst.tracedHalo = 0;
+        const float distance = glm::distance(inst.position, camPos);
+        if (distance > 200.0f) return;
+        const float limitSq = inst.drawWithHull ? hullDoodadMaxDistSq(inst, camPos)
+            : m2InstanceMaxDistSq(maxRenderDistanceSq, inst.cachedEffectiveMaxDistSqFactor,
+                  inst.isGameObject, M2_GAME_OBJECT_MIN_RENDER_DISTANCE, cappedViewDistance(),
+                  inst.cachedIsGroundDetail, groundDetailMaxDistance_);
+        LOG_INFO("Visibility client event=", visible ? "visible" : reason,
+                 " instance=", inst.id, " go=", int(inst.isGameObject),
+                 " lamp=", int(inst.cachedModel->isLanternLike),
+                 " distance=", distance, " limit=", std::sqrt(limitSq),
+                 " particles=", inst.particles.size(), " glowCard=", int(inst.cachedModel->hasLanternGlowCard),
+                 " emitters=", inst.cachedModel->particleEmitters.size(), " model=", inst.cachedModel->name);
     };
 
     // Visibility classification is independent per instance and was the
@@ -1201,11 +1234,15 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     // workers; the caller handles the final chunk so nested use from the M2
     // render worker cannot deadlock the shared pool.
     const uint32_t chunkCount = totalInstances >= 2048
-        ? std::min<uint32_t>(4, (totalInstances + 1023) / 1024)
+        ? std::min<uint32_t>(maxVisibilityChunks, (totalInstances + 1023) / 1024)
         : 1;
-    std::vector<VisibleChunk> chunks(chunkCount);
     auto classifyRange = [&](uint32_t chunk, uint32_t begin, uint32_t end) {
-        auto& out = chunks[chunk];
+        auto& out = visibilityChunks_[chunk];
+        out.rooms = {};
+        out.records = 0;
+        out.furthestSq = 0;
+        out.opaque.clear();
+        out.transparent.clear();
         out.opaque.reserve((end - begin) / 3);
         out.transparent.reserve((end - begin) / 12);
         for (uint32_t i = begin; i < end; ++i) {
@@ -1215,46 +1252,52 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             // Each worker owns a disjoint range. Preserve HiZ hysteresis on
             // stable entries and exempt newcomers from stale depth.
             if (hasVerdict) {
-                instance.hizPrevCulledFrames = visibility[i] ? 0 :
+                instance.hizPrevCulledFrames = visibility[i] == 1u ? 0 :
                     std::min<uint8_t>(instance.hizPrevCulledFrames + 1, 3);
             } else {
                 instance.hizPrevCulledFrames = 2;
             }
-            float distSq;
-            float effectiveMaxDistSq;
-
-            // Server game objects keep a distance floor instead of following the
-            // ambient doodad distance down; it also feeds the fade curve below,
-            // so a mailbox doesn't fade out at the doodad boundary either.
-            const float instanceMaxDistSq = instance.drawWithHull
+            // Update HiZ history even for a rejection, but skip the distance
+            // math for entries the GPU has already ruled out.
+            if (instance.fade <= 0.0f) {
+                if (traceProps) traceProp(instance, "hidden");
+                continue;
+            }
+            if (!forceNoCull_ && hasVerdict && visibility[i] != 1u) {
+                if (traceProps) {
+                    const char* reason = "gpu"; // legacy shader
+                    switch (visibility[i]) {
+                        case 2: reason = "gpuFlags"; break;
+                        case 3: reason = "gpuDistance"; break;
+                        case 4: reason = "gpuFrustum"; break;
+                        case 5: reason = "gpuHiZ"; break;
+                    }
+                    traceProp(instance, reason);
+                }
+                continue;
+            }
+            const bool cpuCull = !forceNoCull_ && !hasVerdict;
+            if ((forceNoCull_ || cpuCull) && !instance.cachedIsValid) continue;
+            if (cpuCull && (instance.cachedIsSmoke || instance.cachedIsInvisibleTrap)) continue;
+            const glm::vec3 toCam = instance.position - camPos;
+            const float distSq = glm::dot(toCam, toCam);
+            float effectiveMaxDistSq = instance.drawWithHull
                 ? hullDoodadMaxDistSq(instance, camPos)
                 : rendering::m2InstanceMaxDistSq(
                       maxRenderDistanceSq, instance.cachedEffectiveMaxDistSqFactor,
                       instance.isGameObject, rendering::M2_GAME_OBJECT_MIN_RENDER_DISTANCE,
                       cappedViewDistance(),
                       instance.cachedIsGroundDetail, groundDetailMaxDistance_);
-
-            // Hidden outright: a spare model particle, or a sky faded out.
-            if (instance.fade <= 0.0f) continue;
-            if (forceNoCull_) {
-                if (!instance.cachedIsValid) continue;
-                glm::vec3 toCam = instance.position - camPos;
-                distSq = glm::dot(toCam, toCam);
-                effectiveMaxDistSq = instanceMaxDistSq;
-            } else if (hasVerdict) {
-                if (!visibility[i]) continue;
-                glm::vec3 toCam = instance.position - camPos;
-                distSq = glm::dot(toCam, toCam);
-                effectiveMaxDistSq = instanceMaxDistSq;
-            } else {
-                if (!instance.cachedIsValid || instance.cachedIsSmoke || instance.cachedIsInvisibleTrap) continue;
-                glm::vec3 toCam = instance.position - camPos;
-                distSq = glm::dot(toCam, toCam);
-                if (distSq > maxPossibleDistSq) continue;
-                effectiveMaxDistSq = instanceMaxDistSq;
-                if (distSq > effectiveMaxDistSq) continue;
-                float paddedRadius = instance.cachedPaddedRadius;
-                if (paddedRadius > 0.0f && !frustum.intersectsSphere(instance.cachedCullCenter, paddedRadius)) continue;
+            if (cpuCull) {
+                if (distSq > maxPossibleDistSq || distSq > effectiveMaxDistSq) {
+                    if (traceProps) traceProp(instance, "distance");
+                    continue;
+                }
+                const float radius = instance.cachedPaddedRadius;
+                if (radius > 0.0f && !frustum.intersectsSphere(instance.cachedCullCenter, radius)) {
+                    if (traceProps) traceProp(instance, "frustum");
+                    continue;
+                }
             }
 
             if (instance.cachedIsSkyBird && instance.cachedHasAnimation && !instance.cachedDisableAnimation) {
@@ -1269,10 +1312,15 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             // walk is shared between eyes. Each worker owns its counters.
             if (enclosure_ && !instance.isGameObject) {
                 ++out.rooms.tested;
-                if (!enclosure_->enclosureShowsModel(instance.position, out.rooms.floors)) continue;
+                if (!enclosure_->enclosureShowsModel(instance.position, out.rooms.floors)) {
+                    if (traceProps) traceProp(instance, "room");
+                    continue;
+                }
                 ++out.rooms.shown;
             }
 
+            if (traceProps) traceProp(instance, nullptr);
+            out.furthestSq = std::max(out.furthestSq, distSq);
             const VisibleEntry visible{.index = i, .modelId = instance.modelId, .distSq = distSq,
                                        .effectiveMaxDistSq = effectiveMaxDistSq,
                                        .lightMask = localLightMask(instance)};
@@ -1292,21 +1340,23 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         }
     };
 
-    std::vector<std::future<void>> visibilityFutures;
-    visibilityFutures.reserve(chunkCount > 0 ? chunkCount - 1 : 0);
+    std::array<std::future<void>, maxVisibilityChunks - 1> visibilityFutures;
     const uint32_t chunkSize = (totalInstances + chunkCount - 1) / chunkCount;
     for (uint32_t chunk = 0; chunk + 1 < chunkCount; ++chunk) {
         const uint32_t begin = chunk * chunkSize;
         const uint32_t end = std::min(totalInstances, begin + chunkSize);
-        visibilityFutures.push_back(core::ThreadPool::frameWorkers().submit(
-            [&, chunk, begin, end]() { classifyRange(chunk, begin, end); }));
+        visibilityFutures[chunk] = core::ThreadPool::frameWorkers().submit(
+            [&, chunk, begin, end]() { classifyRange(chunk, begin, end); });
     }
     const uint32_t lastChunk = chunkCount - 1;
     classifyRange(lastChunk, lastChunk * chunkSize, totalInstances);
-    for (auto& future : visibilityFutures) future.get();
+    for (uint32_t i = 0; i < lastChunk; ++i) visibilityFutures[i].get();
 
     size_t recordBound = 0;
-    for (auto& chunk : chunks) {
+    furthestDrawnSq_ = 0.0f;
+    for (uint32_t i = 0; i < chunkCount; ++i) {
+        auto& chunk = visibilityChunks_[i];
+        furthestDrawnSq_ = std::max(furthestDrawnSq_, chunk.furthestSq);
         roomStats_.tested += chunk.rooms.tested;
         roomStats_.shown += chunk.rooms.shown;
         roomStats_.floors += chunk.rooms.floors;
@@ -1318,14 +1368,6 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                                    std::make_move_iterator(chunk.transparent.begin()),
                                    std::make_move_iterator(chunk.transparent.end()));
     }
-
-    // The furthest doodad actually drawn, for the diagnostic that sets it
-    // against the furthest terrain chunk. See Renderer::logViewDistanceDiag.
-    furthestDrawnSq_ = 0.0f;
-    for (const auto& e : sortedVisible_)
-        if (e.distSq > furthestDrawnSq_) furthestDrawnSq_ = e.distSq;
-    for (const auto& e : transparentVisible_)
-        if (e.distSq > furthestDrawnSq_) furthestDrawnSq_ = e.distSq;
 
     // Whether the sky model survived culling this frame, when this is the
     // renderer that draws one.
@@ -1450,9 +1492,22 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
     // depth, and the sprite is one point at one depth, so it stands just in
     // front of the glass towards the camera.
     std::vector<glm::vec3> lanternHaloFlames;
-    auto appendLanternHalo = [&](const M2ModelGPU& mdl, const M2Instance& instance, float distSq) {
-        constexpr float kFar = 90.0f;
-        if (distSq >= kFar * kFar) return;
+    auto traceHalo = [](M2Instance& inst, uint8_t state, const char* event, float distSq, float alpha) {
+        if (state == inst.tracedHalo) return;
+        inst.tracedHalo = state;
+        if (distSq > 200.0f * 200.0f) return;
+        LOG_INFO("Lamp halo event=", event, " instance=", inst.id, " distance=", std::sqrt(distSq),
+                 " alpha=", alpha, " particles=", inst.particles.size(), " model=", inst.cachedModel->name);
+    };
+    auto appendLanternHalo = [&](const M2ModelGPU& mdl, M2Instance& instance, float distSq) {
+        // The wagon's lantern remains emissive beyond the range of its
+        // pool of light. Keep the shorter reach of small candle halos.
+        const bool fixture = mdl.fireLight.lamp && mdl.fireLight.atLight;
+        const float haloRange = fixture ? 150.0f : 90.0f;
+        if (distSq >= haloRange * haloRange) {
+            if (traceProps) traceHalo(instance, 1, "far", distSq, 0);
+            return;
+        }
         glm::vec3 flame(0.0f);
         std::vector<glm::vec3>& flames = lanternHaloFlames;
         flames.clear();
@@ -1468,18 +1523,23 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
         constexpr float kOneFlameReach = 0.3f;
         const float reach = kOneFlameReach * instance.scale;
         for (const glm::vec3& p : flames) {
-            if (glm::dot(p - flame, p - flame) > reach * reach) return;
+            if (glm::dot(p - flame, p - flame) > reach * reach) {
+                if (traceProps) traceHalo(instance, 4, "multiple", distSq, 0);
+                return;
+            }
         }
         const glm::vec3 towardCamera = camPos - flame;
         const float lenSq = glm::dot(towardCamera, towardCamera);
         if (lenSq > 0.0001f) flame += towardCamera * glm::inversesqrt(lenSq) * (0.55f * instance.scale);
 
         const float flicker = lampFlicker(instance.position, lampFlickerClockSeconds(), 0.82f, 0.12f, 0.06f);
-        const float fade = std::clamp((kFar - std::sqrt(distSq)) / 20.0f, 0.0f, 1.0f);
+        const float fade = std::clamp((haloRange - std::sqrt(distSq)) / (fixture ? 40.0f : 20.0f), 0.0f, 1.0f);
         GlowSprite halo;
         halo.worldPos = flame;
         halo.color = glm::vec4(1.0f, 0.74f, 0.38f, 1.3f * flicker * fade * (0.35f + 0.65f * nightGlow_));
         if (instance.roomAmbient.w <= 0.5f) halo.color.a *= headsetNightLamp();
+        if (traceProps) traceHalo(instance, fade < 1.0f ? 2 : 3, fade < 1.0f ? "fade" : "full",
+                                  distSq, halo.color.a);
         halo.size = 0.25f * instance.scale * (0.97f + 0.03f * flicker);
         halo.trueSize = true;
         glowSprites_.push_back(halo);
@@ -1918,6 +1978,10 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                             if (hearthFire) {
                                 constexpr float kMaxFireHaloRadius = 0.85f;
                                 halo.size = std::min(halo.size, kMaxFireHaloRadius * inst.scale);
+                            }
+                            if (traceProps && model.isLanternLike && model.hasLanternGlowCard) {
+                                const glm::vec3 offset = inst.position - camPos;
+                                traceHalo(inst, 5, "card", glm::dot(offset, offset), halo.color.a);
                             }
                             glowSprites_.push_back(halo);
                         }
@@ -2373,7 +2437,10 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             e.boneBase = needsBones ? static_cast<int32_t>(instance.megaBoneOffset) : 0;
             e.boneCount = static_cast<int32_t>(instance.boneMatrices.size());
             e.highlight = instance.highlight;
-            e.flags = instance.afloat > 0 ? 1 : 0;
+            // The sign is already alpha blended. Avoid an additional
+            // screen-space dither which would differ between eyes.
+            e.flags = (instance.afloat > 0 ? 1 : 0) |
+                      (instance.isGameObject && instanceFaded ? 2 : 0);
             const auto& lightMask = entry.lightMask;
             e.lightMask[0] = lightMask[0];
             e.lightMask[1] = lightMask[1];
@@ -2505,6 +2572,12 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
 
         // Write glow vertex data directly to mapped buffer (no temp vector)
         size_t uploadCount = std::min(glowSprites_.size(), MAX_GLOW_SPRITES);
+        if (traceProps && uploadCount < glowSprites_.size()) {
+            static bool warned = false;
+            if (!warned) LOG_WARNING("Lamp halo capacity exceeded, sprites=", glowSprites_.size(),
+                                     " capacity=", uploadCount);
+            warned = true;
+        }
         float* dst = static_cast<float*>(glowVBMapped_[glowFrame]);
         for (size_t gi = 0; gi < uploadCount; gi++) {
             const auto& gs = glowSprites_[gi];

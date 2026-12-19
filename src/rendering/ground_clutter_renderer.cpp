@@ -8,6 +8,8 @@
 #include <glm/gtc/packing.hpp>
 
 #include "core/logger.hpp"
+#include "core/thread_pool.hpp"
+#include "core/env_flag.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "pipeline/m2_loader.hpp"
 #include "rendering/camera.hpp"
@@ -290,17 +292,30 @@ bool GroundClutterRenderer::buildDrawPipeline() {
     return pipeline_ != VK_NULL_HANDLE;
 }
 
-VkDescriptorSet GroundClutterRenderer::textureSetFor(const std::string& rawPath) {
+struct GroundClutterRenderer::PreparedModel {
+    std::string path;
+    pipeline::M2Model model;
+    std::unordered_map<std::string, pipeline::BLPImage> textures;
+    double prepareMs = 0;
+};
+
+static std::string clutterTexturePath(const pipeline::M2Model& model, size_t index) {
+    if (index >= model.textureLookup.size()) return {};
+    const auto t = model.textureLookup[index];
+    return t < model.textures.size() ? normalizedPath(model.textures[t].filename) : std::string{};
+}
+
+VkDescriptorSet GroundClutterRenderer::textureSetFor(const std::string& rawPath, const PreparedModel& prepared) {
     const std::string path = normalizedPath(rawPath);
     if (auto it = textureSets_.find(path); it != textureSets_.end()) return it->second;
     if (textureSets_.size() >= kMaxTextures - 1) return VK_NULL_HANDLE;
 
     VkTexture* tex = whiteTexture_.get();
     if (!path.empty()) {
-        pipeline::BLPImage image = assets_->loadTexture(path);
-        if (image.isValid()) {
+        const auto image = prepared.textures.find(path);
+        if (image != prepared.textures.end() && image->second.isValid()) {
             auto owned = std::make_unique<VkTexture>();
-            if (owned->uploadBLP(*vkCtx_, image)) {
+            if (owned->uploadBLP(*vkCtx_, image->second)) {
                 owned->createSampler(vkCtx_->getDevice());
                 tex = owned.get();
                 textures_.push_back(std::move(owned));
@@ -327,24 +342,64 @@ VkDescriptorSet GroundClutterRenderer::textureSetFor(const std::string& rawPath)
 
 int GroundClutterRenderer::modelFor(uint32_t doodadId, const std::string& m2Path) {
     if (auto it = modelByDoodad_.find(doodadId); it != modelByDoodad_.end()) return it->second;
-    int result = -1;
-    // Remembered either way: a model that will not load is not tried again
-    // on every rebuild.
-    struct Remember {
-        GroundClutterRenderer* self; uint32_t id; int* r;
-        ~Remember() { self->modelByDoodad_[id] = *r; }
-    } remember{this, doodadId, &result};
-    if (!isReady() || m2Path.empty()) return result;
+    if (!isReady() || m2Path.empty()) return -1;
+    if (pendingModels_.size() < 4 && !pendingModels_.contains(doodadId)) {
+        pendingModels_.emplace(doodadId, core::ThreadPool::ioWorkers().submit(
+            [assets = assets_, path = m2Path] { return prepareModel(*assets, path); }));
+    }
+    return kPending;
+}
 
-    std::vector<uint8_t> data = assets_->readFile(m2Path);
-    if (data.empty()) return result;
-    pipeline::M2Model m2 = pipeline::M2Loader::load(data);
+std::shared_ptr<GroundClutterRenderer::PreparedModel> GroundClutterRenderer::prepareModel(
+        pipeline::AssetManager& assets, const std::string& path) {
+    const auto start = std::chrono::steady_clock::now();
+    const auto data = assets.readFile(path);
+    if (data.empty()) return {};
+    auto prepared = std::make_shared<PreparedModel>();
+    prepared->path = path;
+    auto& m2 = prepared->model;
+    m2 = pipeline::M2Loader::load(data);
     if (m2.version >= 264) {
-        std::vector<uint8_t> skin = assets_->readFileOptional(pipeline::skinPathForM2(m2Path));
+        const auto skin = assets.readFileOptional(pipeline::skinPathForM2(path));
         if (!skin.empty()) pipeline::M2Loader::loadSkin(skin, m2);
     }
-    if (m2.vertices.empty() || m2.indices.empty() || m2.batches.empty()) return result;
+    if (m2.vertices.empty() || m2.indices.empty() || m2.batches.empty()) return {};
+    for (const auto& batch : m2.batches) {
+        if (batch.submeshLevel != 0 || batch.indexCount == 0) continue;
+        const auto key = clutterTexturePath(m2, batch.textureIndex);
+        if (!key.empty() && !prepared->textures.contains(key))
+            prepared->textures.emplace(key, assets.loadTexture(key));
+    }
+    prepared->prepareMs = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    return prepared;
+}
 
+bool GroundClutterRenderer::publishModels() {
+    // Upload one ready model per frame. No waiting on outstanding file reads.
+    for (auto it = pendingModels_.begin(); it != pendingModels_.end(); ++it) {
+        if (it->second.wait_for(std::chrono::seconds(0)) != std::future_status::ready) continue;
+        const auto start = std::chrono::steady_clock::now();
+        auto prepared = it->second.get();
+        const int model = prepared ? installModel(*prepared) : -1;
+        modelByDoodad_[it->first] = model;
+        static const bool profile = core::envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+        if (profile) {
+            const auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            LOG_INFO("Clutter M2 id=", it->first, " model=", model,
+                     " prepareMs=", prepared ? prepared->prepareMs : 0.0, " uploadMs=", ms);
+        }
+        pendingModels_.erase(it);
+        break;
+    }
+    return pendingModels_.empty();
+}
+
+int GroundClutterRenderer::installModel(const PreparedModel& prepared) {
+    const auto& m2 = prepared.model;
+    const auto& m2Path = prepared.path;
+    int result = -1;
     const size_t vertexCount = vertexData_.size() / sizeof(ClutterVertex);
     if (vertexCount + m2.vertices.size() > kMaxVertices ||
         indexData_.size() + m2.indices.size() > kMaxIndices ||
@@ -370,15 +425,11 @@ int GroundClutterRenderer::modelFor(uint32_t doodadId, const std::string& m2Path
 
     for (const auto& batch : m2.batches) {
         if (batch.submeshLevel != 0 || batch.indexCount == 0) continue;
-        std::string texPath;
-        if (batch.textureIndex < m2.textureLookup.size()) {
-            const uint16_t t = m2.textureLookup[batch.textureIndex];
-            if (t < m2.textures.size()) texPath = m2.textures[t].filename;
-        }
+        const auto texPath = clutterTexturePath(m2, batch.textureIndex);
         Part part;
         part.firstIndex = indexBase + batch.indexStart;
         part.indexCount = batch.indexCount;
-        part.textureSet = textureSetFor(texPath);
+        part.textureSet = textureSetFor(texPath, prepared);
         if (part.textureSet == VK_NULL_HANDLE) continue;
         parts_.push_back(part);
         model.partCount++;
@@ -589,6 +640,10 @@ void GroundClutterRenderer::recreatePipelines() {
 }
 
 void GroundClutterRenderer::shutdown() {
+    // ioWorkers futures do not join on destruction. Release the asset manager
+    // only after these jobs have stopped reading from it.
+    for (auto& job : pendingModels_) job.second.wait();
+    pendingModels_.clear();
     if (!vkCtx_) return;
     VkDevice device = vkCtx_->getDevice();
     VmaAllocator allocator = vkCtx_->getAllocator();

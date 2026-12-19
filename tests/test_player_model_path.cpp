@@ -13,6 +13,7 @@
 #include <catch_amalgamated.hpp>
 
 #include <string>
+#include <vector>
 
 #include "game/character.hpp"
 #include "core/player_model_loads.hpp"
@@ -240,4 +241,71 @@ TEST_CASE("player skin decodes keep race and gender above all appearance bits", 
     loads.discardFinished();
     first.set_value(1);
     CHECK(loads.poll(a, [&] { return first.get_future(); }) == 1);
+}
+
+TEST_CASE("two ships share a cold transport part but keep separate template cursors", "[transport-part]") {
+    using namespace wowee::core;
+    GameObjectLoads<TransportPartRequest, int> loads;
+    std::promise<int> part;
+    unsigned reads = 0, uploads = 0;
+    const auto submit = [&](const auto&) { ++reads; return part.get_future(); };
+    std::vector<PendingTransportDoodadBatch> batches{
+        {1, 55, 71, 207, 208}, {2, 55, 72, 207, 208}};
+    for (auto& b : batches)
+        b.waiting = loads.enqueue({b.guid, b.instanceId, 17, b.nextIndex, "sail.m2"}, "sail.m2", submit);
+    REQUIRE(reads == 1);
+    auto publish = [&](const auto& targets, int result) {
+        publishTransportPart(batches, targets, [&](const auto& target) {
+            ++uploads;
+            CHECK(target.displayId == 17);
+            return result == 42;
+        });
+    };
+    loads.publishOne(publish);
+    CHECK(uploads == 0);
+    CHECK(batches[0].waiting);
+    part.set_value(42);
+    loads.publishOne(publish);
+    CHECK(uploads == 1);
+    for (const auto& b : batches) {
+        CHECK_FALSE(b.waiting);
+        CHECK(b.nextIndex == 207);
+    }
+}
+
+TEST_CASE("a late transport read cannot advance a replacement ship or a later template", "[transport-part]") {
+    using namespace wowee::core;
+    std::vector<PendingTransportDoodadBatch> batches{
+        {1, 55, 81, 3, 9, 2, true}, {2, 55, 72, 4, 9, 3, true}};
+    std::vector<TransportPartRequest> requests{
+        {1, 71, 17, 3, "wheel.m2"}, {2, 72, 17, 3, "wheel.m2"}};
+    unsigned uploads = 0;
+    const auto fail = [&](const auto&) { ++uploads; return false; };
+    publishTransportPart(batches, requests, fail);
+    CHECK(uploads == 0);
+    CHECK(batches[0].waiting);
+    CHECK(batches[1].waiting);
+    requests[1].index = 4;
+    publishTransportPart(batches, requests, fail);
+    CHECK(uploads == 1);
+    CHECK(batches[0].nextIndex == 3);
+    CHECK(batches[1].nextIndex == 5);
+    CHECK_FALSE(batches[1].waiting);
+    CHECK(batches[1].spawnedDoodads == 3);
+}
+
+TEST_CASE("despawning a ship during a shared read only cancels its own part", "[transport-part]") {
+    using namespace wowee::core;
+    GameObjectLoads<TransportPartRequest, int> loads;
+    std::promise<int> part;
+    const auto submit = [&](const auto&) { return part.get_future(); };
+    REQUIRE(loads.enqueue({1, 71, 17, 0, "lamp.m2"}, "lamp.m2", submit));
+    REQUIRE(loads.enqueue({2, 72, 17, 1, "lamp.m2"}, "lamp.m2", submit));
+    loads.cancel(1);
+    part.set_value(42);
+    loads.publishOne([](const auto& targets, int) {
+        REQUIRE(targets.size() == 1);
+        CHECK(targets.front().instanceId == 72);
+    });
+    CHECK(loads.empty());
 }

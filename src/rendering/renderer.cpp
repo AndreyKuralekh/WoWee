@@ -60,6 +60,7 @@
 #include "pipeline/adt_loader.hpp"
 #include "pipeline/terrain_mesh.hpp"
 #include "core/application.hpp"
+#include "xr/begin_trace.hpp"
 #include "core/window.hpp"
 #include "core/logger.hpp"
 #ifdef WOWEE_VR
@@ -1450,6 +1451,7 @@ void Renderer::beginFrame() {
     if (vkCtx->isDeviceLost()) return;
     static ProfileMarks beginMarks("beginFrame");
     beginMarks.begin();
+    xr::startBeginTrace();
 
     // The ablation's clock. Top of one frame to the top of the next is the
     // frame's whole wall time, which is the number a pass has to move to be
@@ -1556,6 +1558,7 @@ void Renderer::beginFrame() {
     rtRecordedThisFrame_ = false;
 
     // Acquire swapchain image and begin command buffer
+    xr::markBegin(xr::BeginPart::Resources);
     currentCmd = vkCtx->beginFrame(currentImageIndex);
     if (currentCmd == VK_NULL_HANDLE) {
         // Swapchain out of date, will retry next frame
@@ -1574,6 +1577,7 @@ void Renderer::beginFrame() {
     // A headset frame: from here the camera is the head, until the eyes are drawn.
     vrBeginViews();
 #endif
+    xr::markBegin(xr::BeginPart::Views);
     beginMarks.mark(1, "headset views");
 
     // FSR2 jitter pattern (§4.3 - delegates to PostProcessPipeline)
@@ -1583,8 +1587,10 @@ void Renderer::beginFrame() {
     lightSpaceMatrix = computeLightSpaceMatrix();
 
     // Update per-frame UBO with current camera/lighting state
+    xr::markBegin(xr::BeginPart::ShadowMatrix);
     updatePerFrameUBO();
 
+    xr::markBegin(xr::BeginPart::Uniforms);
     beginMarks.mark(2, "per-frame data");
 
     // ── Early compute: M2 frustum culling ──
@@ -1600,6 +1606,7 @@ void Renderer::beginFrame() {
         m2Renderer->dispatchCullCompute(currentCmd, frame, *camera);
     }
 
+    xr::markBegin(xr::BeginPart::ModelCull);
     beginMarks.mark(3, "model cull");
 
     // Grass culls here too, for the same reason: a dispatch has to be recorded
@@ -1611,6 +1618,7 @@ void Renderer::beginFrame() {
         grassRenderer_->dispatchCull(currentCmd, vkCtx->getCurrentFrame(), *camera,
                                      characterPosition);
     }
+    xr::markBegin(xr::BeginPart::Grass);
     if (groundClutter_ && camera && vkCtx) {
         updateGroundClutter();
         groundClutter_->dispatchCull(currentCmd, vkCtx->getCurrentFrame(), *camera, characterPosition);
@@ -1619,16 +1627,20 @@ void Renderer::beginFrame() {
     // --- Off-screen pre-passes ---
     // Build frame graph: registers pre-passes as graph nodes with dependencies.
     // compile() topologically sorts; execute() runs them with auto barriers.
+    xr::markBegin(xr::BeginPart::Clutter);
     beginMarks.mark(4, "grass");
     buildFrameGraph(nullptr);
+    xr::markBegin(xr::BeginPart::GraphBuild);
     if (renderGraph_) {
         renderGraph_->execute(currentCmd);
     }
 
+    xr::markBegin(xr::BeginPart::GraphExecute);
     beginMarks.mark(5, "shadows and the frame graph");
 #ifdef WOWEE_VR
     vrRenderEyes();
 #endif
+    xr::markBegin(xr::BeginPart::Eyes);
     beginMarks.mark(6, "eyes");
 
     // --- Begin render pass ---
@@ -1701,8 +1713,10 @@ void Renderer::beginFrame() {
         scissor.extent = renderExtent;
         vkCmdSetScissor(currentCmd, 0, 1, &scissor);
     }
+    xr::markBegin(xr::BeginPart::Window);
     beginMarks.mark(7, "window pass");
     beginMarks.end();
+    xr::saveBeginTrace();
 }
 
 void Renderer::endFrame() {
@@ -2984,6 +2998,7 @@ void Renderer::initGroundClutter() {
 
 void Renderer::updateGroundClutter() {
     if (!groundClutter_ || !groundClutter_->isReady() || !terrainManager) return;
+    if (!groundClutter_->publishModels()) return;
     const glm::vec3 center = characterPosition;
     if (glm::dot(center, center) <= 0.0f) return;
 
@@ -3060,20 +3075,27 @@ void Renderer::updateGroundClutter() {
             ClutterChunk placed;
             placed.wanted = true;
             placed.models.reserve(samples.size());
+            bool pending = false;
+            size_t underwater = 0;
             for (const auto& s : samples) {
                 // Not on a river bed or a lake floor: the original grows clutter
                 // under water only along the shore, where it is shallow.
                 if (waterRenderer) {
-                    if (const auto level = waterRenderer->getWaterHeightAt(s.x, s.y); level && *level - s.z > 0.3f) { ++clutterUnderwater_; continue; }
+                    if (const auto level = waterRenderer->getWaterHeightAt(s.x, s.y); level && *level - s.z > 0.3f) { ++underwater; continue; }
                 }
                 const std::string* path = terrainManager->getGroundDoodadModelPath(s.doodadId);
                 const int model = path ? groundClutter_->modelFor(s.doodadId, *path) : -1;
+                if (model == GroundClutterRenderer::kPending) pending = true;
                 if (model < 0) continue;
                 placed.models.push_back(model);
                 placed.placements.emplace_back(s.x, s.y, s.z, s.yaw);
                 placed.scales.push_back(s.scale);
                 placed.ground.emplace_back(s.normalX, s.normalY, s.normalZ, s.shade);
             }
+            // Placement is deterministic. Revisit the incomplete chunk next
+            // tick without caching a hole or replacing the live GPU buffers.
+            if (pending) return;
+            clutterUnderwater_ += underwater;
             clutterChunks_.emplace(key, std::move(placed));
         }
     }
@@ -4490,7 +4512,7 @@ bool Renderer::initializeRenderers(pipeline::AssetManager* assetManager, const s
         // Initialize SpellVisualSystem once M2Renderer is available (§4.4)
         if (!spellVisualSystem_) {
             spellVisualSystem_ = std::make_unique<SpellVisualSystem>();
-            spellVisualSystem_->initialize(m2Renderer.get(), this);
+            spellVisualSystem_->initialize(m2Renderer.get(), this, assetManager);
         }
     }
 

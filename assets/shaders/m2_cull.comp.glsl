@@ -41,8 +41,11 @@ void main() {
 
     // Flag check: must be valid, not smoke, not invisible trap
     uint f = inst.flags;
+    // Only diagnostic dispatches request a reason. 1 remains visible.
+    // Codes mirror the reader in M2Renderer::render.
+    bool trace = (f & 16u) != 0u;
     if ((f & 1u) == 0u || (f & 6u) != 0u) {
-        visibility[id] = 0u;
+        visibility[id] = trace ? 2u : 0u;
         return;
     }
 
@@ -50,13 +53,13 @@ void main() {
     vec3 toCam = inst.sphere.xyz - cameraPos.xyz;
     float distSq = dot(toCam, toCam);
     if (distSq > cameraPos.w) {
-        visibility[id] = 0u;
+        visibility[id] = trace ? 3u : 0u;
         return;
     }
 
     // Accurate per-instance distance cull
     if (distSq > inst.effectiveMaxDistSq) {
-        visibility[id] = 0u;
+        visibility[id] = trace ? 3u : 0u;
         return;
     }
 
@@ -66,7 +69,7 @@ void main() {
         for (int i = 0; i < 6; i++) {
             float d = dot(frustumPlanes[i].xyz, inst.sphere.xyz) + frustumPlanes[i].w;
             if (d < -radius) {
-                visibility[id] = 0u;
+                visibility[id] = trace ? 4u : 0u;
                 return;
             }
         }

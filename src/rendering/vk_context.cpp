@@ -4,6 +4,9 @@
 #include <mutex>
 #include "rendering/vk_context.hpp"
 #include "scene_pass_dependency.hpp"
+#include "upload_dependency.hpp"
+#include <cstdlib>
+#include "xr/begin_trace.hpp"
 
 #include <fstream>
 #include "rendering/vk_utils.hpp"
@@ -150,14 +153,14 @@ bool VkContext::initialize(SDL_Window* window) {
 void VkContext::shutdown() {
     if (!device && !instance) return;  // Already shut down or never initialized
 
+#if defined(WOWEE_VR) && defined(_WIN32)
+    vrTrace.close(); // Drain timestamp calibration before device teardown.
+#endif
     LOG_DEBUG("VkContext::shutdown - vkDeviceWaitIdle...");
     if (device) {
         vkDeviceWaitIdle(device);
     }
 
-#if defined(WOWEE_VR) && defined(_WIN32)
-    vrTrace.close();
-#endif
     // Clear deferred cleanup queues WITHOUT executing them.  By this point the
     // sub-renderers (which own the descriptor pools/buffers these lambdas
     // reference) have already been destroyed, so running them would call
@@ -224,6 +227,7 @@ void VkContext::shutdown() {
                  " pooled in the batch still being built");
     }
     waitAllUploads();
+    LOG_INFO("Upload shutdown: submitted=", batchesSubmitted_, " retired=", batchesRetired_);
 
     // The batch still being accumulated has never been submitted, so
     // waitAllUploads does not see it. Its staging belongs to this context
@@ -1623,7 +1627,7 @@ void VkContext::readGpuTimings(uint32_t slot) {
     const uint32_t n = gpuMarkCount_[slot];
     if (!gpuTimingSupported_ || !gpuMarksPending_[slot] || n < 2) {
 #if defined(WOWEE_VR) && defined(_WIN32)
-        vrTrace.resolve(slot, device, timestampPeriodNs_, nullptr, 0);
+        vrTrace.resolve(slot, timestampPeriodNs_, nullptr, 0);
 #endif
         return;
     }
@@ -1637,7 +1641,7 @@ void VkContext::readGpuTimings(uint32_t slot) {
         device, gpuQueryPools_[slot], 0, n, sizeof(stamps), stamps,
         sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
 #if defined(WOWEE_VR) && defined(_WIN32)
-    vrTrace.resolve(slot, device, timestampPeriodNs_, r == VK_SUCCESS ? stamps : nullptr, n, gpuMarkLabels_[slot]);
+    vrTrace.resolve(slot, timestampPeriodNs_, r == VK_SUCCESS ? stamps : nullptr, n, gpuMarkLabels_[slot]);
 #endif
     if (r != VK_SUCCESS) return;   // VK_NOT_READY on a frame that never ran
 
@@ -2920,6 +2924,27 @@ void VkContext::resetFrameSyncState() {
                 "command buffers reset, back to slot 0");
 }
 
+static UploadOrder asyncUploadOrder(bool hasSecondQueue) {
+    static const bool second = [] {
+        const char* v = std::getenv("WOWEE_VK_ASYNC_UPLOAD_QUEUE");
+        return v && *v && *v != '0';
+    }();
+    static const bool forceWait = [] {
+        const char* v = std::getenv("WOWEE_VK_WAIT_UPLOADS");
+        return v && *v && *v != '0';
+    }();
+    return uploadOrder(hasSecondQueue, second, forceWait);
+}
+
+static void recordUploadDependency(VkCommandBuffer cmd) {
+    const auto barrier = uploadDependency();
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.memoryBarrierCount = 1;
+    dep.pMemoryBarriers = &barrier;
+    cmdPipelineBarrier2(cmd, dep);
+}
+
 VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     // Failed acquisition or missing timestamps must not repeat a previous sample.
     gpuTimings_.clear();
@@ -2960,11 +2985,14 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     }
 
     // Any work queued for this frame slot is now guaranteed to be unused by the GPU.
+    xr::markBegin(xr::BeginPart::Slot);
     runDeferredCleanup(currentFrame);
+    xr::markBegin(xr::BeginPart::Cleanup);
 
     // The wait above is what makes this slot's timestamps readable: the submit
     // that wrote them has completed. Read before the pool is reset below.
     readGpuTimings(currentFrame);
+    xr::markBegin(xr::BeginPart::Readback);
 
     // Acquire next swapchain image using the free semaphore.
     // After acquiring we swap it into the per-image slot so the old per-image
@@ -2973,6 +3001,7 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     VkResult result = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
         nextAcquireSemaphore_, VK_NULL_HANDLE, &imageIndex);
     noteFrameWait(FrameWait::Acquire, acquireStart);
+    xr::markBegin(xr::BeginPart::Acquire);
 
     if (result == VK_ERROR_OUT_OF_DATE_KHR) {
         swapchainDirty = true;
@@ -3014,10 +3043,24 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
         gpuMark(frame.commandBuffer, "frame start");
     }
 
-    // If async upload batches are still in flight (submitted to the transfer queue),
-    // wait for their fences and insert a memory barrier so the graphics queue sees
-    // the completed layout transitions and transfer writes.
-    if (!inFlightBatches_.empty()) {
+    xr::markBegin(xr::BeginPart::Commands);
+    // Same-queue batches publish their writes at the end of the upload
+    // command buffer. pollUploadBatches retains staging until its own fence
+    // completes, independently of the frame slot. The secondary queue and
+    // the explicit comparison mode keep the conservative host wait.
+    const bool waitForUploads = !inFlightBatches_.empty() &&
+                                asyncUploadOrder(hasDedicatedTransfer_).waitOnHost;
+#if defined(WOWEE_VR) && defined(_WIN32)
+    if (xr::trace.id) {
+        xr::trace.uploadSubmitted = batchesSubmitted_;
+        xr::trace.uploadRetired = batchesRetired_;
+        xr::trace.uploadPending = static_cast<uint32_t>(inFlightBatches_.size());
+        xr::trace.uploadWait = waitForUploads;
+        for (const auto& b : inFlightBatches_)
+            xr::trace.uploadBuffers += static_cast<uint32_t>(b.stagingBuffers.size() + b.rawStaging.size());
+    }
+#endif
+    if (waitForUploads) {
 #if defined(WOWEE_VR) && defined(_WIN32)
         const double start = xr::trace.id ? xr::traceNowMs() : 0;
 #endif
@@ -3025,22 +3068,13 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
 #if defined(WOWEE_VR) && defined(_WIN32)
         if (xr::trace.id) xr::trace.uploadMs = xr::traceNowMs() - start;
 #endif
-
-        VkMemoryBarrier2 memBarrier{};
-        memBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        memBarrier.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        memBarrier.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-        memBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        memBarrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        VkDependencyInfo memDep{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-        memDep.memoryBarrierCount = 1;
-        memDep.pMemoryBarriers = &memBarrier;
-        cmdPipelineBarrier2(frame.commandBuffer, memDep);
+        recordUploadDependency(frame.commandBuffer);
     }
 
 #ifdef WOWEE_VR
     // Last, once this frame is certain to reach endFrame: the headset's frame
     // is begun here and ended there, and the two have to pair up.
+    xr::markBegin(xr::BeginPart::Uploads);
     xr::system().beginFrame();
 #endif
 
@@ -3458,45 +3492,48 @@ void VkContext::endUploadBatch() {
         return;
     }
 
-    // Submit commands with a NEW fence - don't wait, let GPU work in parallel.
-    vkEndCommandBuffer(batchCmd_);
+    const auto order = asyncUploadOrder(hasDedicatedTransfer_);
+    // Record on the producer. This also covers batches submitted after
+    // beginFrame and batches retired before the next frame is recorded.
+    if (!order.secondQueue) recordUploadDependency(batchCmd_);
 
     VkFenceCreateInfo fenceInfo{};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     VkFence fence = VK_NULL_HANDLE;
-    vkCreateFence(device, &fenceInfo, nullptr, &fence);
-
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &batchCmd_;
-
-    // On the graphics queue, not the transfer one, unless asked otherwise.
-    //
-    // Both queues are in the same family, so no ownership transfer is needed -
-    // that much of the setup comment is right. But same family is not same
-    // queue: two queues run independently, and nothing here ordered them. The
-    // upload was submitted with a fence and no semaphore, the fence only ever
-    // used to free staging afterwards, so the graphics queue could sample a
-    // texture while the transfer queue was still writing it. Undefined, and on
-    // this driver it hangs.
-    //
-    // Submitting to the same queue the rendering uses makes submission order
-    // the execution order, and the layout transitions already recorded in this
-    // command buffer do the rest. It costs the parallelism the split was for.
-    //
-    // Why it surfaced now: this client alone makes almost no async batches, and
-    // FrameXML makes hundreds. Both device losses under investigation landed
-    // within a second of the *first* batch of the session.
-    //
-    // WOWEE_VK_ASYNC_UPLOAD_QUEUE=1 restores the old behaviour, for confirming
-    // that is what this was rather than taking it on argument.
-    static const bool asyncUploadQueue = [] {
-        const char* v = std::getenv("WOWEE_VK_ASYNC_UPLOAD_QUEUE");
-        return v && *v && *v != '0';
-    }();
-    VkQueue targetQueue = (hasDedicatedTransfer_ && asyncUploadQueue) ? transferQueue_ : graphicsQueue;
-    noteDeviceLost("async upload batch submit", vkQueueSubmit(targetQueue, 1, &submitInfo, fence));
+    if (vkCreateFence(device, &fenceInfo, nullptr, &fence) != VK_SUCCESS) {
+        LOG_ERROR("Async upload fence unavailable, submitting synchronously");
+        // Restore the outermost batch for the synchronous path, which has
+        // its own shared-fence fallback. No submit has taken place yet.
+        uploadBatchDepth_ = 1;
+        inUploadBatch_ = true;
+        endUploadBatchSync();
+        return;
+    }
+    VkResult result = vkEndCommandBuffer(batchCmd_);
+    if (result == VK_SUCCESS) {
+        VkSubmitInfo submitInfo{};
+        submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submitInfo.commandBufferCount = 1;
+        submitInfo.pCommandBuffers = &batchCmd_;
+        const VkQueue targetQueue = order.secondQueue ? transferQueue_ : graphicsQueue;
+        result = vkQueueSubmit(targetQueue, 1, &submitInfo, fence);
+    }
+    if (result != VK_SUCCESS) {
+        // Never enqueue an unsignalled fence for a failed submit.
+        noteDeviceLost("async upload batch submit", result);
+        LOG_ERROR("Async upload submission failed: ", static_cast<int>(result));
+        vkDestroyFence(device, fence, nullptr);
+        vkFreeCommandBuffers(device, pool, 1, &batchCmd_);
+        batchCmd_ = VK_NULL_HANDLE;
+        for (auto& staging : batchStagingBuffers_) destroyBuffer(allocator, staging);
+        for (auto& raw : batchRawStaging_) {
+            vkDestroyBuffer(device, raw.buffer, nullptr);
+            vkFreeMemory(device, raw.memory, nullptr);
+        }
+        batchStagingBuffers_.clear();
+        batchRawStaging_.clear();
+        return;
+    }
 
     // Said once, with the handle, because these are the only fences created
     // after startup - so a validation message naming a high handle is one of
@@ -3504,6 +3541,8 @@ void VkContext::endUploadBatch() {
     // hundreds of them; without it there are almost none, which is the shape
     // of the difference between the two branches.
     if (batchesSubmitted_ == 0) {
+        LOG_INFO("Async upload ordering: secondQueue=", order.secondQueue,
+                 " waitOnHost=", order.waitOnHost);
         LOG_WARNING("first async upload batch fence = 0x", std::hex,
                     reinterpret_cast<uint64_t>(fence), std::dec);
     }

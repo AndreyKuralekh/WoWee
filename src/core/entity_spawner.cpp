@@ -73,6 +73,8 @@ std::string npcCapePath(pipeline::AssetManager& assets, uint32_t displayId, bool
 }
 
 namespace {
+constexpr float kDetectedStealthOpacity = 0.35f;
+
 // Enclose geometry and all per-display images in the same graphics upload.
 // A texture loaded outside a batch waits for a GPU fence on the calling thread.
 class NpcUpload {
@@ -152,7 +154,6 @@ void EntitySpawner::syncCreatureStealthVisuals() {
 
     // Undetected stealth is culled by the server. Units that are sent with the
     // CREEP visibility flag use the translucent detected-stealth presentation.
-    constexpr float kDetectedStealthOpacity = 0.35f;
     for (const auto& [guid, instanceId] : creatureInstances_) {
         auto entIt = entities.find(guid);
         if (entIt == entities.end() || !entIt->second) continue;
@@ -422,6 +423,7 @@ void EntitySpawner::clearAllQueues() {
     deferredEquipmentQueue_.clear();
     pendingGameObjectSpawns_.clear();
     gameObjectM2Loads_.clear();
+    transportPartLoads_.clear();
     gameObjectPendingState_.clear();
     // Including the one that is already partway onto the GPU. An incremental
     // upload survives a map change otherwise: processPendingWmoUploads() only
@@ -2757,7 +2759,14 @@ void EntitySpawner::spawnOnlineCreature(uint64_t guid, uint32_t displayId, float
     // rides from the start, as a player does (see spawnOnlinePlayer).
     if (gameHandler_) {
         auto unit = std::dynamic_pointer_cast<game::Unit>(gameHandler_->getEntityManager().getEntity(guid));
-        if (unit && unit->getMountDisplayId() != 0) setRemotePlayerMountDisplayId(guid, unit->getMountDisplayId());
+        if (unit) {
+            // Apply the target before the first draw, including replacements
+            // with an existing GUID. The periodic scan only handles changes.
+            const bool stealth = unit->hasCreepVisibility();
+            creatureWasStealthed_[guid] = stealth;
+            if (stealth) charRenderer->setInstanceOpacity(instanceId, kDetectedStealthOpacity);
+            if (unit->getMountDisplayId() != 0) setRemotePlayerMountDisplayId(guid, unit->getMountDisplayId());
+        }
     }
     mark("pose and mount");
     creatureModelIds_[guid] = modelId;

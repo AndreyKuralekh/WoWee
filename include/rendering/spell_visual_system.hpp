@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -18,11 +19,11 @@ class CharacterRenderer;
 
 class SpellVisualSystem {
 public:
-    SpellVisualSystem() = default;
-    ~SpellVisualSystem() = default;
+    SpellVisualSystem();
+    ~SpellVisualSystem();
 
     // Initialize with references to the M2 renderer and parent renderer
-    void initialize(M2Renderer* m2Renderer, Renderer* renderer);
+    void initialize(M2Renderer* m2Renderer, Renderer* renderer, pipeline::AssetManager* assets);
     void shutdown();
 
     // Spawn a spell visual at a world position.
@@ -121,6 +122,7 @@ private:
     };
 
     struct SpellMissile {
+        uint32_t waitingModel = 0;
         uint32_t instanceId = 0;
         glm::vec3 position{0.0f};
         glm::vec3 end{0.0f};
@@ -159,9 +161,18 @@ private:
     void removeUnitStateEffects(UnitStateVisuals& unit);
 
     void loadSpellVisualDbc();
-    // The M2Renderer model for a spell effect path, loaded on first use. 0 if
-    // it cannot be had.
-    uint32_t spellEffectModel(const std::string& modelPath);
+    struct Loads;
+    std::unique_ptr<Loads> loads_;
+    // An ID can be reserved before the model is resident.
+    uint32_t requestEffectModel(const std::string& path);
+    void publishSpellModels(float deltaTime);
+    void playTransient(uint32_t visualId, glm::vec3 position, bool impact, uint32_t caster,
+                       bool precast, uint32_t castMs, float age = 0.0f);
+    void spawnPrecast(uint32_t visualId, const glm::vec3& worldPosition, uint32_t castTimeMs,
+                      uint32_t attachInstanceId, const std::string& modelPath, uint32_t modelId);
+    void spawnCast(uint32_t visualId, const glm::vec3& worldPosition, bool useImpactKit,
+                   uint32_t attachInstanceId, const std::string& modelPath, uint32_t modelId);
+    void startArea(uint32_t handle, uint32_t modelId, const glm::vec3& position);
 
     M2Renderer* m2Renderer_ = nullptr;
     Renderer* renderer_ = nullptr;
@@ -170,26 +181,16 @@ private:
     std::vector<SpellVisualInstance> activeSpellVisuals_;
     std::vector<PhysicalProjectile> physicalProjectiles_;
     std::vector<SpellMissile> spellMissiles_;
-    std::unordered_map<uint32_t, std::string> spellVisualMissilePath_; // visualId → missile M2 path
-    std::unordered_map<uint32_t, std::string> spellVisualAreaPath_;    // visualId → persistent area M2 path
-    // TargetImpactKit: on the units hit, and only there - unlike the impact
-    // path above it is never a stand-in for a cast effect at the caster.
-    std::unordered_map<uint32_t, std::string> spellVisualTargetImpactPath_;
+    struct VisualTables;
+    std::unique_ptr<VisualTables> tables_;
     std::unordered_map<uint32_t, uint32_t> areaVisualInstances_;       // handle → M2 instance
     uint32_t nextAreaVisualHandle_ = 1;
-    std::unordered_map<uint32_t, std::string> spellVisualPrecastPath_; // visualId → precast M2 path
-    std::unordered_map<uint32_t, std::string> spellVisualCastPath_;   // visualId → cast M2 path
-    std::unordered_map<uint32_t, std::string> spellVisualImpactPath_; // visualId → impact M2 path
-    std::unordered_map<uint32_t, std::vector<StateEffectDef>> spellVisualState_; // visualId → state kit
-    std::unordered_map<uint32_t, std::vector<StateEffectDef>> spellVisualPrecastKit_; // visualId → precast kit, by slot
-    std::unordered_map<uint32_t, std::vector<StateEffectDef>> spellVisualCastKit_;    // visualId → cast kit, by slot
     std::unordered_map<uint64_t, UnitStateVisuals> unitStateVisuals_;           // unit guid → its effects
     std::unordered_map<std::string, uint32_t> spellVisualModelIds_;   // M2 path → M2Renderer modelId
     std::unordered_set<uint32_t> spellVisualFailedModels_;           // modelIds that failed to load (negative cache)
     uint32_t nextSpellVisualModelId_ = 999000; // Reserved range 999000-999799
     uint32_t nextProjectileModelId_ = 998000;  // Reserved range 998000-998999
     std::unordered_map<std::string, uint32_t> projectileModelIds_;
-    bool spellVisualDbcLoaded_ = false;
     static constexpr float SPELL_VISUAL_MAX_DURATION = 5.0f;
     static constexpr float SPELL_VISUAL_DEFAULT_DURATION = 2.0f;
 

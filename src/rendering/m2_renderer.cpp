@@ -435,6 +435,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
         glm::vec4 colorIntensity;
         bool flame = false;  // lamps/torches/braziers gutter; lava burns steady
         bool slowFlicker = false;  // behind glass: a slow breath, not a gutter
+        uint32_t lampId = 0;
         // Fixture placement, used only to seed the flicker phase. The light's own
         // position animates with the flame, which would re-roll the phase every frame.
         glm::vec3 phaseSeed{0.0f};
@@ -476,6 +477,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
         if (lightIndex >= instances.size()) continue;
         const auto& instance = instances[lightIndex];
         const M2ModelGPU* model = instance.cachedModel;
+        const uint32_t lampId = model && model->isLanternLike ? instance.id : 0;
         if (!model || (!model->isLanternLike && !model->isTorch &&
                        !model->isBrazierOrFire && !model->isForge &&
                        !model->isLavaModel && !model->fireLight.valid &&
@@ -498,7 +500,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
             constexpr float kHeldLightStrength = 0.8f;
             candidates.push_back({.distSq = distSq, .posRadius = glm::vec4(worldPos, model->heldLightReach),
                                   .colorIntensity = glm::vec4(model->heldLightColor, kHeldLightStrength),
-                                  .flame = true, .slowFlicker = true, .phaseSeed = instance.position});
+                                  .flame = true, .slowFlicker = true, .lampId = lampId, .phaseSeed = instance.position});
             continue;
         }
 
@@ -507,7 +509,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
         // A lamp lit by its line's numbers shines there too, in rooms, but as
         // the lamp it is: off the list, or a room's lanterns would push its
         // hearth out. Outdoors it stays the lamp it was, its pool for the night.
-        if (fireListWanted && model->fireLight.valid &&
+        if ((fireListWanted || model->fireLight.lamp) && model->fireLight.valid &&
             (!model->fireLight.given || (fireParams_.enabled && instance.roomAmbient.w > 0.5f))) {
             const auto& fl = model->fireLight;
             glm::vec3 worldPos(0.0f);
@@ -530,13 +532,16 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
             const glm::vec3 delta = worldPos - cameraPos;
             const float distSq = glm::dot(delta, delta);
             if (distSq > 300.0f * 300.0f) continue;
-            if (fl.given) {
+            // A real lamp competes with other lamps, not with the small
+            // set reserved for fires. Keep the authored point on its bone.
+            if (fl.given || fl.lamp) {
+                const bool inRoom = fl.given || instance.roomAmbient.w > 0.5f;
                 candidates.push_back({.distSq = distSq,
                     .posRadius = glm::vec4(worldPos, fl.radius * std::clamp(instance.scale, 0.5f, 2.0f)),
                     .colorIntensity = glm::vec4(fl.color, fl.intensity),
-                    .flame = true, .slowFlicker = true, .phaseSeed = instance.position,
-                    .roomOnly = true,
-                    .bakedRoom = true,
+                    .flame = true, .slowFlicker = true, .lampId = lampId, .phaseSeed = instance.position,
+                    .roomOnly = inRoom || instance.lightStaysInRoom,
+                    .bakedRoom = inRoom,
                     .keepsHalo = instance.lightStaysInRoom});
                 continue;
             }
@@ -561,7 +566,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
             const float radius = fl.radius * std::clamp(instance.scale, 0.5f, 2.0f);
             fires.push_back({.distSq = distSq, .posRadius = glm::vec4(worldPos, radius),
                              .colorIntensity = glm::vec4(fl.color, fl.intensity),
-                             .flame = true, .slowFlicker = fl.lamp, .phaseSeed = instance.position,
+                             .flame = true, .lampId = lampId, .phaseSeed = instance.position,
                              .roomOnly = instance.roomAmbient.w > 0.5f || instance.lightStaysInRoom,
                                   .bakedRoom = instance.roomAmbient.w > 0.5f,
                                   .keepsHalo = instance.lightStaysInRoom});
@@ -583,7 +588,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
                                                 10.0f, 35.0f);
                 candidates.push_back({.distSq = distSq, .posRadius = glm::vec4(worldPos, radius),
                                       .colorIntensity = glm::vec4(1.0f, 0.28f, 0.035f, 1.75f),
-                                      .flame = false, .phaseSeed = instance.position,
+                                      .flame = false, .lampId = lampId, .phaseSeed = instance.position,
                                       .roomOnly = instance.roomAmbient.w > 0.5f || instance.lightStaysInRoom,
                                   .bakedRoom = instance.roomAmbient.w > 0.5f,
                                   .keepsHalo = instance.lightStaysInRoom});
@@ -636,7 +641,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
             else if (batch.glowTint == 2) color = glm::vec3(1.0f, 0.24f, 0.14f);
             candidates.push_back({.distSq = distSq, .posRadius = glm::vec4(worldPos, radius),
                                   .colorIntensity = glm::vec4(color, intensity), .flame = true,
-                                  .phaseSeed = instance.position,
+                                  .lampId = lampId, .phaseSeed = instance.position,
                                   .roomOnly = instance.roomAmbient.w > 0.5f || instance.lightStaysInRoom,
                                   .bakedRoom = instance.roomAmbient.w > 0.5f,
                                   .keepsHalo = instance.lightStaysInRoom});
@@ -700,7 +705,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
                         .posRadius = glm::vec4(worldPos, radius),
                         .colorIntensity = glm::vec4(color, intensity),
                         .flame = true, .slowFlicker = model->hasLanternGlass,
-                        .phaseSeed = instance.position,
+                        .lampId = lampId, .phaseSeed = instance.position,
                         .roomOnly = instance.roomAmbient.w > 0.5f || instance.lightStaysInRoom,
                                   .bakedRoom = instance.roomAmbient.w > 0.5f,
                                   .keepsHalo = instance.lightStaysInRoom});
@@ -768,8 +773,34 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
     }
     const uint32_t count = std::min<uint32_t>(maxLights,
         static_cast<uint32_t>(candidates.size()));
+    if (count) std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(), nearer);
+    // Trace local illumination separately from geometry and billboard glow.
+    // A single fixture may have multiple emitters in the light budget.
+    static const bool trace = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+    if (trace) {
+        std::vector<uint32_t> selected;
+        selected.reserve(count + fireCount);
+        for (uint32_t i = 0; i < fireCount; ++i)
+            if (auto id = fires[fireOrder[i]].lampId) selected.push_back(id);
+        for (uint32_t i = 0; i < count; ++i)
+            if (auto id = candidates[i].lampId) selected.push_back(id);
+        std::sort(selected.begin(), selected.end());
+        selected.erase(std::unique(selected.begin(), selected.end()), selected.end());
+        const auto report = [&](uint32_t id, const char* event) {
+            auto it = instanceIndexById.find(id);
+            if (it == instanceIndexById.end()) return;
+            const auto& lamp = instances[it->second];
+            LOG_INFO("Lamp light event=", event, " instance=", id,
+                     " distance=", glm::distance(lamp.position, cameraPos),
+                     " selected=", count + fireCount, " candidates=", candidates.size() + fires.size());
+        };
+        for (auto id : selected)
+            if (!std::binary_search(tracedLampLights_.begin(), tracedLampLights_.end(), id)) report(id, "on");
+        for (auto id : tracedLampLights_)
+            if (!std::binary_search(selected.begin(), selected.end(), id)) report(id, "off");
+        tracedLampLights_.swap(selected);
+    }
     if (count == 0) return fireCount;
-    std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(), nearer);
     // Guttering is applied to the light itself, not just the glow sprite: the
     // pool of light a lamp throws on the ground and nearby walls is what the eye
     // actually reads as firelight, so modulating the sprite alone was too subtle
@@ -1768,6 +1799,7 @@ void M2Renderer::shutdown() {
         destroyInstanceBones(inst);
     }
     instances.clear();
+    signFades_.clear();
     clearAuxIndices();
     spatialGrid.clear();
     instanceIndexById.clear();
@@ -2456,6 +2488,11 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId, Loa
             break;
         }
     }
+    // A fixture may be part of a larger object (the Stormwind vendor
+    // wagon). Its configured M2 light identifies it even when the model
+    // filename has no lantern token. Keep held items on their own path.
+    if (gpuModel.fireLight.valid && gpuModel.fireLight.lamp && gpuModel.fireLight.atLight)
+        gpuModel.isLanternLike = true;
     if (gpuModel.isHangingCloth) {
         // Named, once each, so a banner that does not move can be told from a
         // banner this never saw: cloth built into a building's own mesh is not

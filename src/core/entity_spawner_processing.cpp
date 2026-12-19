@@ -861,10 +861,6 @@ void EntitySpawner::finishWmoSpawn(const PreparedGameObjectWMO& result, uint32_t
             batch.guid = result.guid;
             batch.modelId = modelId;
             batch.instanceId = instanceId;
-            batch.x = result.x;
-            batch.y = result.y;
-            batch.z = result.z;
-            batch.orientation = result.orientation;
             batch.doodadBudget = doodadTemplates->size();
             pendingTransportDoodadBatches_.push_back(batch);
         }
@@ -910,7 +906,7 @@ void EntitySpawner::processPendingWmoUploads() {
 }
 
 EntitySpawner::PreparedGameObjectM2 EntitySpawner::prepareGameObjectM2(
-        pipeline::AssetManager& assets, const std::string& path) {
+        pipeline::AssetManager& assets, const std::string& path, bool transportPart) {
     using Clock = std::chrono::steady_clock;
     PreparedGameObjectM2 result;
     auto last = Clock::now();
@@ -927,8 +923,9 @@ EntitySpawner::PreparedGameObjectM2 EntitySpawner::prepareGameObjectM2(
         return result;
     }
     auto model = std::make_shared<pipeline::M2Model>(pipeline::M2Loader::load(bytes));
-    // Collision classification uses the actual path, not the embedded name.
-    model->name = path;
+    // Game object collision classification uses the actual path. Ship parts
+    // have no collision and keep their original animation/model identity.
+    if (!transportPart || model->name.empty()) model->name = path;
     result.parseMs = elapsed();
     if (model->vertices.empty()) {
         LOG_WARNING("Failed to parse gameobject M2: ", path);
@@ -1302,7 +1299,7 @@ void EntitySpawner::processPendingTransportRegistrations() {
 }
 
 void EntitySpawner::processPendingTransportDoodads() {
-    if (pendingTransportDoodadBatches_.empty()) return;
+    if (pendingTransportDoodadBatches_.empty() && transportPartLoads_.empty()) return;
     if (!renderer_ || !assetManager_) return;
 
     auto* wmoRenderer = renderer_->getWMORenderer();
@@ -1319,6 +1316,34 @@ void EntitySpawner::processPendingTransportDoodads() {
     auto* vkCtx = renderer_->getVkContext();
     if (vkCtx) vkCtx->beginUploadBatch();
 
+    // Publish at most one cold model per tick, inside the upload batch.
+    // The workers only touch assets. Instance placement and Vulkan stay here.
+    transportPartLoads_.publishOne([&](auto targets, PreparedGameObjectM2 result) {
+        publishTransportPart(pendingTransportDoodadBatches_, targets, [&](const auto& part) {
+            if (m2Renderer->hasModel(part.displayId)) return true;
+            if (!result.model || !result.model->isValid()) {
+                LOG_WARNING("Transport doodad unusable: ", part.path);
+                return false;
+            }
+            static const bool profile = envFlagEnabled("WOWEE_FRAME_PROFILE", false);
+            rendering::M2Renderer::LoadTimes times{};
+            const auto start = std::chrono::steady_clock::now();
+            m2Renderer->setPredecodedBLPCache(&result.textures);
+            const bool loaded = m2Renderer->loadModel(*result.model, part.displayId, profile ? &times : nullptr);
+            m2Renderer->setPredecodedBLPCache(nullptr);
+            if (profile) {
+                const double ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - start).count();
+                LOG_INFO("Transport M2 readMs=", result.readMs, " parseMs=", result.parseMs,
+                         " blpMs=", result.textureMs, " uploadMs=", ms, " geometryMs=", times.geometry,
+                         " texturesMs=", times.textures, " buffersMs=", times.buffers,
+                         " collisionMs=", times.collision, " path=", part.path);
+            }
+            if (!loaded) LOG_WARNING("Transport doodad failed to upload: ", part.path);
+            return loaded;
+        });
+    });
+
     size_t budgetLeft = MAX_TRANSPORT_DOODADS_PER_FRAME;
     for (auto it = pendingTransportDoodadBatches_.begin();
          it != pendingTransportDoodadBatches_.end() && budgetLeft > 0;) {
@@ -1333,6 +1358,7 @@ void EntitySpawner::processPendingTransportDoodads() {
             continue;
         }
 
+        if (it->waiting) { ++it; continue; }
         const auto* doodadTemplates = wmoRenderer->getDoodadTemplates(it->modelId);
         if (!doodadTemplates || doodadTemplates->empty()) {
             it = pendingTransportDoodadBatches_.erase(it);
@@ -1341,51 +1367,28 @@ void EntitySpawner::processPendingTransportDoodads() {
 
         const size_t maxIndex = std::min(it->doodadBudget, doodadTemplates->size());
         while (it->nextIndex < maxIndex && budgetLeft > 0) {
-            // Per-doodad time budget (each does synchronous file I/O + parse + GPU upload)
+            // Include the cost of publishing a ready model in the frame budget.
             float innerMs = std::chrono::duration<float, std::milli>(
                 std::chrono::steady_clock::now() - startTime).count();
             if (innerMs >= kDoodadBudgetMs) { budgetLeft = 0; break; }
 
             const auto& doodadTemplate = (*doodadTemplates)[it->nextIndex];
-            it->nextIndex++;
-            budgetLeft--;
+            const auto& path = doodadTemplate.m2Path;
+            const uint32_t doodadModelId = static_cast<uint32_t>(std::hash<std::string>{}(path));
+            if (!m2Renderer->hasModel(doodadModelId)) {
+                // A full queue leaves the cursor untouched for the next tick.
+                it->waiting = transportPartLoads_.enqueue(
+                    {it->guid, it->instanceId, doodadModelId, it->nextIndex, path}, path,
+                    [assets = assetManager_](const auto& modelPath) {
+                        return ThreadPool::ioWorkers().submit([assets, modelPath] {
+                            return prepareGameObjectM2(*assets, modelPath, true);
+                        });
+                    });
+                break;
+            }
+            ++it->nextIndex;
+            --budgetLeft;
 
-            // Every failure below used to be a silent continue, so a transport
-            // that lost a doodad lost it without a trace - the ship rendered,
-            // minus its sails or its paddlewheel, and nothing said why. A v264
-            // model carries no indices of its own, so a .skin that does not
-            // resolve leaves isValid() false and drops the piece; that is the
-            // one worth naming loudly.
-            uint32_t doodadModelId = static_cast<uint32_t>(std::hash<std::string>{}(doodadTemplate.m2Path));
-            auto m2Data = assetManager_->readFile(doodadTemplate.m2Path);
-            if (m2Data.empty()) {
-                LOG_WARNING("Transport doodad missing: ", doodadTemplate.m2Path);
-                continue;
-            }
-
-            pipeline::M2Model m2Model = pipeline::M2Loader::load(m2Data);
-            if (m2Model.name.empty()) m2Model.name = doodadTemplate.m2Path;
-            std::string skinPath = pipeline::skinPathForM2(doodadTemplate.m2Path);
-            std::vector<uint8_t> skinData = assetManager_->readFile(skinPath);
-            if (!skinData.empty() && m2Model.version >= 264) {
-                pipeline::M2Loader::loadSkin(skinData, m2Model);
-            } else if (skinData.empty() && m2Model.version >= 264) {
-                LOG_WARNING("Transport doodad ", doodadTemplate.m2Path, " is version ",
-                            m2Model.version, " and its skin '", skinPath,
-                            "' did not resolve - it has no indices and will be skipped");
-            }
-            if (!m2Model.isValid()) {
-                LOG_WARNING("Transport doodad unusable: ", doodadTemplate.m2Path,
-                            " version=", m2Model.version,
-                            " verts=", m2Model.vertices.size(),
-                            " indices=", m2Model.indices.size());
-                continue;
-            }
-
-            if (!m2Renderer->loadModel(m2Model, doodadModelId)) {
-                LOG_WARNING("Transport doodad failed to upload: ", doodadTemplate.m2Path);
-                continue;
-            }
             // Created at the origin and moved into place by the parent WMO's
             // transform, so its position here is a placeholder and must not be
             // deduplicated against - otherwise the second ship of a class is
@@ -1439,11 +1442,8 @@ void EntitySpawner::processPendingTransportDoodads() {
             if (it->spawnedDoodads > 0) {
                 LOG_DEBUG("Spawned ", it->spawnedDoodads,
                          " transport doodads for WMO instance ", it->instanceId);
-                glm::vec3 renderPos = core::coords::canonicalToRender(glm::vec3(it->x, it->y, it->z));
-                glm::mat4 wmoTransform(1.0f);
-                wmoTransform = glm::translate(wmoTransform, renderPos);
-                wmoTransform = glm::rotate(wmoTransform, it->orientation, glm::vec3(0, 0, 1));
-                wmoRenderer->setInstanceTransform(it->instanceId, wmoTransform);
+                // addDoodadToInstance already applied the current hull transform.
+                // Replaying the spawn transform here would rewind a moving ship.
             }
             it = pendingTransportDoodadBatches_.erase(it);
         } else {
@@ -1961,6 +1961,7 @@ void EntitySpawner::processPendingRemotePlayerMounts() {
         cr->getInstancePosition(riderInstance, pos);
         uint32_t mountInstance = cr->createInstance(modelId, pos, glm::vec3(0.0f), 1.0f);
         if (mountInstance != 0) {
+            cr->inheritSpawnFade(mountInstance, riderInstance);
             const bool moving = gameHandler_ && [&] {
                 auto entity = gameHandler_->getEntityManager().getEntity(guid);
                 return entity && entity->isActivelyMoving();
@@ -2184,6 +2185,7 @@ void EntitySpawner::onGameObjectInfoReceived(uint32_t entry) {
 
 void EntitySpawner::despawnGameObject(uint64_t guid) {
     gameObjectM2Loads_.cancel(guid);
+    transportPartLoads_.cancel(guid);
     std::erase_if(pendingGameObjectSpawns_, [guid](const auto& s) { return s.guid == guid; });
     gameObjectPendingState_.erase(guid);
     pendingTransportDoodadBatches_.erase(

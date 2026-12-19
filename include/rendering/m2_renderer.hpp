@@ -3,6 +3,7 @@
 #include "rendering/collision_geometry.hpp"
 #include "rendering/stereo_particle_bounds.hpp"
 #include "rendering/m2_view_distance.hpp"
+#include "rendering/spawn_fade.hpp"
 #include "rendering/spatial_grid.hpp"
 #include "rendering/shadow_params.hpp"
 
@@ -434,6 +435,8 @@ struct M2Instance {
     // visible") so a freshly spawned instance skips the HiZ test rather than
     // being judged against depth data that never contained it.
     uint8_t hizPrevCulledFrames = 2;
+    uint8_t tracedHalo = 0; // 0 unknown, 1 far, 2 fading, 3 full, 4 multiple flames, 5 card
+    bool traceWasVisible = false; // WOWEE_VISIBILITY_TRACE, follows swap-remove
     // Server game object (mailbox, chest, node, door): exempt from the adaptive
     // ambient-doodad distance, which collapses to ~200 units in a city and hid
     // interactable objects long before the server stopped sending them.
@@ -1296,6 +1299,8 @@ private:
     // this so a reaped model is re-loaded instead of skipped as a stale hit.
     std::vector<uint32_t> reapedModelIds_;
     std::vector<M2Instance> instances;
+    struct SignFade { uint32_t id; SpawnFade clock; };
+    std::vector<SignFade> signFades_; // only newly spawned signs, independent of instance indices
 
     // O(1) dedup: key = (modelId, quantized x, quantized y, quantized z) → instanceId
     struct DedupKey {
@@ -1400,6 +1405,17 @@ private:
         float effectiveMaxDistSq;
         std::array<uint32_t, 2> lightMask;
     };
+    // Each worker owns one slot until the render thread joins it. Reuse
+    // capacity across frames and only merge slots used by the current pass.
+    struct alignas(64) VisibleChunk {
+        RoomStats rooms;
+        std::vector<VisibleEntry> opaque;
+        std::vector<VisibleEntry> transparent;
+        size_t records = 0;
+        float furthestSq = 0;
+    };
+    static constexpr uint32_t maxVisibilityChunks = 4;
+    std::array<VisibleChunk, maxVisibilityChunks> visibilityChunks_;
     std::vector<VisibleEntry> sortedVisible_;  // Reused each frame
     std::vector<VisibleEntry> transparentVisible_; // Only models needing pass 2
     struct GlowSprite {
@@ -1535,6 +1551,7 @@ private:
         return fireParams_.enabled ? 1.0f - 0.15f * nightGlow_ : 1.0f;
     }
     mutable uint32_t lastFireLightCount_ = 0;
+    mutable std::vector<uint32_t> tracedLampLights_; // last selection when tracing
     mutable uint64_t lastRoomHaloMask_ = 0;
     FireVolumeParams fireVolumeParams_;
     struct FireVolume {

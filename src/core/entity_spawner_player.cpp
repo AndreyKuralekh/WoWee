@@ -1013,10 +1013,7 @@ void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_
                         modelId,
                         instanceId,
                         0,
-                        doodadBudget,
-                        0,
-                        x, y, z,
-                        orientation
+                        doodadBudget
                     });
                 } else {
                 LOG_DEBUG("Transport WMO has no doodads or templates not available");
@@ -1117,6 +1114,9 @@ void EntitySpawner::spawnOnlineGameObject(uint64_t guid, uint32_t entry, uint32_
         // was hiding mailboxes/chests well inside the range the server still
         // considers them visible.
         m2Renderer->setInstanceIsGameObject(instanceId, true);
+        static const bool traceProps = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+        if (traceProps) LOG_INFO("Visibility bind guid=", guid, " display=", displayId,
+                                 " instance=", instanceId, " model=", modelPath);
 
         // Deeprun Tram cars: riding never used real mesh collision to begin with (Z is
         // fully code-locked to the transport's simulated position while boarded, not

@@ -269,15 +269,18 @@ std::vector<SourceRow> sourceRows() {
 TEST_CASE("the source rows parse the way the compiled ones read", "[settings][schema]") {
     // If this drifts, the checks below stop looking at anything.
     const auto rows = sourceRows();
-    std::size_t count = 0;
-    clientSettingsSchema(count);
-    INFO("parsed " << rows.size() << " rows from the source against " << count
-                   << " compiled - a debug build has one more than a release one");
-    CHECK(rows.size() >= count);
-    // The slack is for rows a build leaves out. The VR rows are among them
-    // in every build of this test, which is compiled without WOWEE_VR:
-    // twenty-two settings and eighteen controller buttons.
-    CHECK(rows.size() <= count + 49);
+    // The number of VR-only bindings changes as controller options are added.
+    // Every compiled key must parse, and only conditional keys may be absent.
+    std::set<std::string> compiled;
+    for (const auto& desc : schema()) compiled.insert(desc.key);
+    for (const auto& row : rows) {
+        INFO("source key " << row.key);
+        const bool found = compiled.erase(row.key) != 0;
+        if (!row.conditional) CHECK(found);
+    }
+    for (const auto& key : compiled) {
+        FAIL_CHECK("compiled key not found in source rows: " << key);
+    }
 }
 
 TEST_CASE("no row inherits a heading from a conditional one", "[settings][schema]") {

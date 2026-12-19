@@ -13,6 +13,8 @@
 
 #include "core/frame_pacer.hpp"
 #include "xr/frame_trace.hpp"
+#include "xr/trace_writer.hpp"
+#include <future>
 
 using wowee::core::FramePacer;
 
@@ -299,4 +301,58 @@ TEST_CASE("M2 cutout and leaf GPU marks remain separate per eye", "[xr-trace]") 
         ++matched;
     }
     CHECK(matched == 2);
+}
+
+TEST_CASE("begin segments survive slot reuse and reset on the next frame", "[pacing][begin]") {
+    using namespace wowee::xr;
+    FrameHistory<2> history;
+    BeginTimeline spans;
+    spans.start(100, 1000);
+    spans.mark(BeginPart::Resources, 101, 1400);
+    spans.mark(BeginPart::Slot, 103, 1500);
+    spans.mark(BeginPart::Locate, 150, 1900);
+    spans.mark(BeginPart::Hands, 151, 2300);
+    FrameTrace frame;
+    frame.beginParts = spans;
+    frame.endCycles = 925;
+    frame.layers = 3;
+    history.save(0, frame);
+    spans.start(155, 2500);
+    spans.mark(BeginPart::Slot, 157, 0);
+    CHECK(spans.peakCycles == 0);
+    CHECK(spans.ms[static_cast<unsigned>(BeginPart::Locate)] == 0);
+    auto recorded = history.take(0);
+    CHECK(recorded.beginParts.peak == 47);
+    CHECK(recorded.beginParts.peakCycles == 400);
+    CHECK(recorded.beginParts.ms[static_cast<unsigned>(BeginPart::Slot)] == 2);
+    CHECK(recorded.endCycles == 925);
+    CHECK(recorded.layers == 3);
+    CHECK(history.take(0).beginParts.peak == 0);
+}
+
+TEST_CASE("profile writer preserves order, drains at close and bounds stalled output", "[pacing][begin]") {
+    std::vector<int> rows;
+    std::promise<void> entered, resume;
+    auto gate = resume.get_future();
+    wowee::xr::TraceWriter<int, 2> writer;
+    CHECK_FALSE(writer.push(0));
+    writer.start([&](int n) {
+        if (n == 1) {
+            entered.set_value();
+            gate.wait();
+        }
+        rows.push_back(n);
+    });
+    CHECK(writer.push(1));
+    entered.get_future().wait();
+    CHECK(writer.push(2));
+    CHECK(writer.push(3));
+    CHECK_FALSE(writer.push(4));
+    resume.set_value();
+    writer.stop();
+    CHECK_FALSE(writer.push(5));
+    writer.start([&](int n) { rows.push_back(n); });
+    CHECK(writer.push(6));
+    writer.stop();
+    CHECK(rows == std::vector<int>{1, 2, 3, 6});
 }

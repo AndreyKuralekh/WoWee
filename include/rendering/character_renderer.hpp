@@ -3,6 +3,7 @@
 #include "rendering/vk_shader.hpp"
 #include "rendering/shadow_params.hpp"
 #include "rendering/room_light.hpp"
+#include "rendering/spawn_fade.hpp"
 
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/blp_loader.hpp"
@@ -130,6 +131,7 @@ public:
     void setInstanceTorsoYaw(uint32_t instanceId, float deltaYawRad);
     void moveInstanceTo(uint32_t instanceId, const glm::vec3& destination, float durationSeconds);
     void startFadeIn(uint32_t instanceId, float durationSeconds);
+    void inheritSpawnFade(uint32_t instanceId, uint32_t parentId);
     void setInstanceOpacity(uint32_t instanceId, float opacity);
     [[nodiscard]] const pipeline::M2Model* getModelData(uint32_t modelId) const;
     [[nodiscard]] const pipeline::M2Model* getInstanceModelData(uint32_t instanceId) const;
@@ -381,10 +383,8 @@ private:
         // Weapon attachments (weapons parented to this instance's bones)
         std::vector<WeaponAttachment> weaponAttachments;
 
-        // Opacity (for fade-in)
-        float opacity = 1.0f;
-        float fadeInTime = 0.0f;     // elapsed fade time (seconds)
-        float fadeInDuration = 0.0f; // total fade duration (0 = no fade)
+        float opacity = 1.0f; // set by stealth/ghost state
+        SpawnFade spawnFade;
 
         // Movement interpolation
         bool isMoving = false;

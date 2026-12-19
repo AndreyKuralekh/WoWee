@@ -43,6 +43,11 @@ double counterMs(int64_t ticks) {
     return static_cast<double>(ticks) * scale;
 }
 
+uint64_t traceThreadCycles() {
+    ULONG64 cycles = 0;
+    return QueryThreadCycleTime(GetCurrentThread(), &cycles) ? cycles : 0;
+}
+
 double traceNowMs() {
     LARGE_INTEGER stamp{};
     QueryPerformanceCounter(&stamp);

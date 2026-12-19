@@ -17,6 +17,7 @@
 #include "rendering/animation_controller.hpp"
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <set>
 #include <cstring>
 #include <zlib.h>
@@ -26,6 +27,22 @@ namespace game {
 
 namespace {
 
+
+// Use the player's current movement coordinates, in the same canonical
+// space as the entities. The camera can be offset from the avatar in VR.
+void traceVisibility(const char* event, const Entity& entity, const MovementInfo& player) {
+    static const bool enabled = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
+    if (!enabled) return;
+    const bool npc = entity.getType() == ObjectType::UNIT;
+    if (!npc && entity.getType() != ObjectType::GAMEOBJECT) return;
+    const auto display = npc ? static_cast<const Unit&>(entity).getDisplayId()
+                             : static_cast<const GameObject&>(entity).getDisplayId();
+    const float dx = entity.getX() - player.x, dy = entity.getY() - player.y;
+    LOG_INFO("Visibility server event=", event, " kind=", npc ? "npc" : "go",
+             " guid=", entity.getGuid(), " display=", display,
+             " xy=", std::sqrt(dx * dx + dy * dy),
+             " xyz=", std::hypot(dx, dy, entity.getZ() - player.z));
+}
 
 int updateObjectBlocksBudgetPerUpdate(WorldState state) {
     static const int inWorldBudget =
@@ -232,6 +249,7 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
         }
 
         LOG_DEBUG("Entity went out of range: 0x", std::hex, guid, std::dec);
+        traceVisibility("range", *entity, owner_.movementInfoRef());
         // Trigger despawn callbacks before removing entity
         if (entity->getType() == ObjectType::UNIT && owner_.creatureDespawnCallbackRef()) {
             owner_.creatureDespawnCallbackRef()(guid);
@@ -1688,6 +1706,7 @@ void EntityController::dispatchEntitySpawn(uint64_t guid, ObjectType objectType,
                 if (unitScale <= 0.01f || unitScale > 100.0f) unitScale = 1.0f;
             }
         }
+        traceVisibility("spawn", *unit, owner_.movementInfoRef());
         owner_.creatureSpawnCallbackRef()(guid, unit->getDisplayId(),
             unit->getX(), unit->getY(), unit->getZ(), unit->getOrientation(), unitScale);
     }
@@ -2241,6 +2260,7 @@ void EntityController::onCreateGameObject(const UpdateBlock& block, std::shared_
                 }
             }
         }
+        traceVisibility("spawn", *go, owner_.movementInfoRef());
         owner_.gameObjectSpawnCallbackRef()(block.guid, go->getEntry(), go->getDisplayId(),
             go->getX(), go->getY(), go->getZ(), go->getOrientation(), goScale);
     }
@@ -2809,6 +2829,7 @@ void EntityController::handleDestroyObject(network::Packet& packet) {
         // Mirror out-of-range handling: invoke render-layer despawn callbacks before entity removal.
         auto entity = entityManager.getEntity(data.guid);
         if (entity) {
+            traceVisibility("destroy", *entity, owner_.movementInfoRef());
             if (entity->getType() == ObjectType::UNIT && owner_.creatureDespawnCallbackRef()) {
                 owner_.creatureDespawnCallbackRef()(data.guid);
             } else if (entity->getType() == ObjectType::PLAYER && owner_.playerDespawnCallbackRef()) {

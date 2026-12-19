@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xr/frame_trace.hpp"
+#include "xr/trace_writer.hpp"
 #include "xr/frame_waits.hpp"
 #include "rendering/vk_context.hpp"
 #include "core/env_flag.hpp"
@@ -24,6 +25,18 @@ class VrSyncTrace {
     double cpu_ = 0, deviationMs_ = 0;
     unsigned bits_ = 0;
     std::ofstream csv_;
+    struct Sample {
+        xr::FrameTrace frame;
+        unsigned slot;
+        unsigned bits;
+        double periodNs;
+        uint64_t tail;
+        std::optional<double> duration;
+        xr::EyeDurations eyes;
+    };
+    uint64_t dropped_ = 0;
+    bool active_ = false;
+    xr::TraceWriter<Sample> writer_;
 
     void calibrate(VkDevice device) {
         const VkCalibratedTimestampInfoEXT info[] = {
@@ -77,15 +90,28 @@ public:
                 "gpu_mode,surface_lights,volume_fog,light_mask,fog_mask,early_wmo,"
                 "slot_ready_ms,acquire_ms,xr_images_ms,terrain_chunks,wmo_draws,m2_draws,m2_split,m2_mask,m2_leaf,leaf_draws,specialized_draws,"
                 "building,rooms,room_tests,room_shown,floor_tests,enclosure_ms,m2_cull_ms,verify_ms";
+        for (auto name : xr::beginNames) csv_ << ",bf_" << name << "_ms";
+        csv_ << ",bf_peak_cycles,xr_end_cycles,xr_layers";
         for (unsigned eye = 0; eye < 2; ++eye)
             for (auto name : xr::gpuEyeStages)
                 csv_ << ",gpu" << eye << '_' << (name == "to headset" ? "copy" : name) << "_ms";
-        csv_ << '\n';
+        csv_ << ",upload_submitted,upload_retired,upload_pending,upload_buffers,upload_wait\n";
         LOG_INFO("VR trace: GPU calibration=", calibrate_ != nullptr, " file=", path);
+        // Only this worker touches the stream and the calibration pair from
+        // here until close(). No queue, command buffer or pool crosses threads.
+        writer_.start([this, device](const Sample& sample) { write(device, sample); });
+        active_ = true;
     }
 
     void close() {
-        if (csv_.is_open()) csv_.close();
+        active_ = false;
+        writer_.stop();
+        if (csv_.is_open()) {
+            csv_.close();
+            if (!csv_) LOG_WARNING("VR trace: failed writing the profile");
+        }
+        if (dropped_) LOG_WARNING("VR trace: skipped ", dropped_, " samples (writer busy)");
+        dropped_ = 0;
         history_ = {};
         cpu_ = 0;
         calibrate_ = nullptr;
@@ -96,7 +122,7 @@ public:
 
     void begin(unsigned slot, double slotMs) {
         xr::trace = {};
-        if (!xr::trackFrameWaits || !csv_.is_open()) return;
+        if (!xr::trackFrameWaits || !active_) return;
         xr::trace.id = ++history_.next;
         xr::trace.previous = history_.pending.at(slot).id;
         xr::trace.slotReady = xr::traceNowMs();
@@ -105,22 +131,32 @@ public:
 
     void save(unsigned slot) { history_.save(slot, xr::trace); }
 
-    void resolve(unsigned slot, VkDevice device, double periodNs, const uint64_t* stamps, unsigned n,
+    void resolve(unsigned slot, double periodNs, const uint64_t* stamps, unsigned n,
                  const char* const* labels = nullptr) {
         auto f = history_.take(slot);
-        if (!f.world || !csv_) return;
+        if (!f.world || !active_) return;
+        const bool hasTail = stamps && n >= 2 && f.tail;
+        // Copy the results before Vulkan reuses the slot. In particular, the
+        // raw stamps and the label pointers are valid only on this thread.
+        Sample sample{f, slot, bits_, periodNs, hasTail ? stamps[n-1] : 0,
+            hasTail ? xr::gpuOffsetMs(stamps[n-1], stamps[0], bits_, periodNs) : std::nullopt,
+            xr::eyeDurations(hasTail ? stamps : nullptr, labels, n, bits_, periodNs)};
+        if (!writer_.push(std::move(sample))) ++dropped_;
+    }
+
+private:
+    void write(VkDevice device, const Sample& sample) {
+        const auto& [f, slot, bits, periodNs, tail, duration, eyes] = sample;
         csv_ << f.id << ',' << slot << ',' << f.previous << ',' << f.slotMs << ',' << f.uploadMs
              << ',' << f.waitMs << ',' << f.beginMs << ',' << f.submit << ',' << f.submitted - f.submit
              << ',' << f.releaseMs << ',' << f.end << ',' << f.returned - f.end << ',' << f.presentMs
              << ',' << f.periodMs << ',';
         if (f.predicted > 0) csv_ << f.predicted;
         csv_ << ',';
-        const auto duration = stamps && n >= 2 && f.tail
-            ? xr::gpuOffsetMs(stamps[n-1], stamps[0], bits_, periodNs) : std::nullopt;
         if (duration && *duration >= 0 && *duration < 1000) {
             csv_ << *duration;
             if (calibrate_ && (!cpu_ || xr::traceNowMs() - cpu_ > 250)) calibrate(device);
-            const auto offset = xr::gpuOffsetMs(stamps[n-1], gpu_, bits_, periodNs);
+            const auto offset = xr::gpuOffsetMs(tail, gpu_, bits, periodNs);
             if (cpu_ && offset && std::abs(*offset) < 1000) {
                 const double finish = cpu_ + *offset;
                 csv_ << ',' << finish - *duration << ',' << finish << ',' << deviationMs_;
@@ -140,14 +176,16 @@ public:
              << ',' << int(f.m2Leaf) << ',' << f.leafDraws << ',' << f.specializedDraws
              << ',' << f.building << ',' << f.roomCount << ',' << f.roomTests << ',' << f.roomShown
              << ',' << f.floorTests << ',' << f.enclosureMs << ',' << f.m2CullMs << ',' << f.verifyMs;
-        const auto eyes = xr::eyeDurations(f.tail ? stamps : nullptr, labels, n, bits_, periodNs);
+        for (double ms : f.beginParts.ms) csv_ << ',' << ms;
+        csv_ << ',' << f.beginParts.peakCycles << ',' << f.endCycles << ',' << f.layers;
         for (const auto& eye : eyes) {
             for (const auto& ms : eye) {
                 csv_ << ',';
                 if (ms) csv_ << *ms;
             }
         }
-        csv_ << '\n';
+        csv_ << ',' << f.uploadSubmitted << ',' << f.uploadRetired << ',' << f.uploadPending
+             << ',' << f.uploadBuffers << ',' << int(f.uploadWait) << '\n';
         if ((f.id & 127) == 0) csv_.flush();
     }
 };

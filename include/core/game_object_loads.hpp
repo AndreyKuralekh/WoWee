@@ -76,4 +76,44 @@ public:
     }
 };
 
+// One outstanding template per hull. A ready model can serve several ships,
+// but each template (including repeats on one ship) gets its own instance.
+struct PendingTransportDoodadBatch {
+    uint64_t guid = 0;
+    uint32_t modelId = 0;
+    uint32_t instanceId = 0;
+    size_t nextIndex = 0;
+    size_t doodadBudget = 0;
+    size_t spawnedDoodads = 0;
+    bool waiting = false;
+};
+
+struct TransportPartRequest {
+    uint64_t guid;
+    uint32_t instanceId;
+    uint32_t displayId; // hash of the M2 path, the renderer's model key
+    size_t index;
+    std::string path;
+};
+
+// A successful upload leaves the cursor on the template to instantiate from
+// the cache. Failure skips only this template. Never upload for a stale hull.
+template<class Upload>
+void publishTransportPart(auto& batches, const auto& targets, Upload upload) {
+    bool attempted = false, loaded = false;
+    for (const auto& target : targets) {
+        auto it = std::find_if(batches.begin(), batches.end(), [&](const auto& b) {
+            return b.waiting && b.guid == target.guid && b.instanceId == target.instanceId &&
+                   b.nextIndex == target.index;
+        });
+        if (it == batches.end()) continue;
+        if (!attempted) {
+            loaded = upload(target);
+            attempted = true;
+        }
+        it->waiting = false;
+        if (!loaded) ++it->nextIndex;
+    }
+}
+
 } // namespace wowee::core
