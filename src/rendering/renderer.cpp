@@ -826,7 +826,9 @@ void Renderer::updatePerFrameUBO() {
             const glm::vec4& p0 = currentFrameData.localLightPosRadius[0];
             LOG_INFO("localLights: count=", localLightCount, " of ", MAX_LOCAL_LIGHTS,
                      " first rgb=(", c0.r, ",", c0.g, ",", c0.b, ") intensity=", c0.w,
-                     " radius=", p0.w);
+                     " radius=", p0.w,
+                     " candidates=", m2Renderer ? m2Renderer->lastLightCandidates() : size_t{0},
+                     " cutoff=", m2Renderer ? m2Renderer->lastLightCutoff() : 0.0f);
         }
     }
 

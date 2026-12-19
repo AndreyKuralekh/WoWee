@@ -647,6 +647,10 @@ public:
     /** Of the lights the last gatherLocalLights returned, bit i for light i:
      *  kept to its rooms for surfaces, glowing in the air all the same. */
     [[nodiscard]] uint64_t lastRoomHaloMask() const { return lastRoomHaloMask_; }
+    /** How many lights the last gatherLocalLights chose from, and the distance
+     *  by which the ones it took had faded out (light_budget.hpp). */
+    [[nodiscard]] size_t lastLightCandidates() const { return lastLightCandidates_; }
+    [[nodiscard]] float lastLightCutoff() const { return lastLightCutoff_; }
     /** Share of a fire light an interior WMO group takes on top of its baked
      *  light (fire_lights.cfg `interior_mix`). */
     [[nodiscard]] static float fireInteriorMix();
@@ -1563,6 +1567,8 @@ private:
     mutable uint32_t lastFireLightCount_ = 0;
     mutable std::vector<uint32_t> tracedLampLights_; // last selection when tracing
     mutable uint64_t lastRoomHaloMask_ = 0;
+    mutable size_t lastLightCandidates_ = 0;
+    mutable float lastLightCutoff_ = 0.0f;
     FireVolumeParams fireVolumeParams_;
     struct FireVolume {
         glm::vec3 boxMin{0.0f};

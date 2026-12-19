@@ -1,6 +1,7 @@
 #include <atomic>
 #include "rendering/placement_transform.hpp"
 #include "rendering/m2_renderer.hpp"
+#include "rendering/light_budget.hpp"
 #include "rendering/rt_bvh.hpp"
 #include "rendering/rt_scene.hpp"
 #include "core/env_flag.hpp"
@@ -431,6 +432,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
 
     struct Candidate {
         float distSq;
+        float rank = 0.0f;  // distance as the budget weighs it (light_budget.hpp)
         glm::vec4 posRadius;
         glm::vec4 colorIntensity;
         bool flame = false;  // lamps/torches/braziers gutter; lava burns steady
@@ -714,7 +716,8 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
         }
     }
 
-    const auto nearer = [](const Candidate& a, const Candidate& b) { return a.distSq < b.distSq; };
+    for (Candidate& c : candidates) c.rank = std::sqrt(c.distSq) * (c.bakedRoom ? kBakedRoomRank : 1.0f);
+    const auto nearer = [](const Candidate& a, const Candidate& b) { return a.rank < b.rank; };
     std::vector<uint32_t> fireOrder(fires.size());
     for (uint32_t i = 0; i < fireOrder.size(); ++i) fireOrder[i] = i;
     std::sort(fireOrder.begin(), fireOrder.end(),
@@ -756,6 +759,8 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
         : 0u;
     lastFireLightCount_ = fireCount;
     if (fireCount > 0) {
+        const float fireCutoff = fireCount < fires.size()
+            ? std::min(std::sqrt(fires[fireOrder[fireCount]].distSq), kLocalLightReach) : kLocalLightReach;
         for (uint32_t i = 0; i < fireCount; ++i) {
             const Candidate& c = fires[fireOrder[i]];
             outPosRadius[i] = c.posRadius;
@@ -766,6 +771,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
                 ? lanternBreath(c.phaseSeed)
                 : fireFlicker(c.phaseSeed, fireParams_.seconds, fireParams_.flicker);
             if (c.slowFlicker && !c.bakedRoom) outColorIntensity[i].w *= headsetNightLamp();
+            outColorIntensity[i].w *= lightBudgetFade(std::sqrt(c.distSq), fireCutoff);
         }
         outPosRadius += fireCount;
         outColorIntensity += fireCount;
@@ -773,7 +779,14 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
     }
     const uint32_t count = std::min<uint32_t>(maxLights,
         static_cast<uint32_t>(candidates.size()));
-    if (count) std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(), nearer);
+    // One more than is taken: the first left out says where the rest fade.
+    const size_t ranked = std::min<size_t>(static_cast<size_t>(count) + 1, candidates.size());
+    std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(ranked),
+                      candidates.end(), nearer);
+    const float cutoff = count < candidates.size() ? std::min(candidates[count].rank, kLocalLightReach)
+                                                   : kLocalLightReach;
+    lastLightCandidates_ = candidates.size();
+    lastLightCutoff_ = cutoff;
     // Trace local illumination separately from geometry and billboard glow.
     // A single fixture may have multiple emitters in the light budget.
     static const bool trace = core::envFlagEnabled("WOWEE_VISIBILITY_TRACE", false);
@@ -811,6 +824,7 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
         if (candidates[i].roomOnly) outPosRadius[i].w = -outPosRadius[i].w;
         if (candidates[i].keepsHalo && fireCount + i < 64) lastRoomHaloMask_ |= uint64_t{1} << (fireCount + i);
         outColorIntensity[i] = candidates[i].colorIntensity;
+        outColorIntensity[i].w *= lightBudgetFade(candidates[i].rank, cutoff);
         if (candidates[i].flame) {
             // A flame behind a lantern's glass breathes, with its glass.
             outColorIntensity[i].w *= candidates[i].slowFlicker
