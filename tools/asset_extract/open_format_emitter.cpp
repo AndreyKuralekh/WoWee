@@ -32,6 +32,7 @@
 #include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <mutex>
 #include <thread>
@@ -398,6 +399,32 @@ void emitOpenFormats(const std::string& rootDir,
     std::atomic<uint32_t> wobOk{0}, wobFail{0};
     std::atomic<uint32_t> whmOk{0}, whmFail{0};
 
+    // Every conversion goes to a folder of its own beside the sidecars, under
+    // their final names (a .wot names its .whm), and is renamed over them: a
+    // tree may share its files by hard links, and a sidecar opened for writing
+    // would change in the other tree too.
+    auto replaceSidecars = [](const std::string& base, std::initializer_list<const char*> exts,
+                              auto&& emit) {
+        const fs::path dir = base + ".tmp";
+        const std::string tmp = (dir / fs::path(base).filename()).string();
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        bool ok = false;
+        try {
+            fs::create_directories(dir);
+            ok = emit(tmp);
+        } catch (const std::exception& e) {
+            LOG_ERROR("Conversion failed for ", base, ": ", e.what());
+        }
+        for (const char* ext : exts) {
+            if (!ok || !fs::exists(tmp + ext, ec)) continue;
+            fs::rename(tmp + ext, base + ext, ec);
+            if (ec) ok = false;
+        }
+        fs::remove_all(dir, ec);
+        return ok;
+    };
+
     auto worker = [&]() {
         for (;;) {
             size_t i = nextIdx.fetch_add(1);
@@ -406,23 +433,28 @@ void emitOpenFormats(const std::string& rootDir,
             try {
                 switch (job.kind) {
                     case Kind::Png:
-                        if (emitPngFromBlp(job.path, job.base + ".png")) pngOk++;
+                        if (replaceSidecars(job.base, {".png"}, [&](const std::string& b) {
+                                return emitPngFromBlp(job.path, b + ".png"); })) pngOk++;
                         else pngFail++;
                         break;
                     case Kind::JsonDbc:
-                        if (emitJsonFromDbc(job.path, job.base + ".json")) jsonOk++;
+                        if (replaceSidecars(job.base, {".json"}, [&](const std::string& b) {
+                                return emitJsonFromDbc(job.path, b + ".json"); })) jsonOk++;
                         else jsonFail++;
                         break;
                     case Kind::Wom:
-                        if (emitWomFromM2(job.path, job.base)) womOk++;
+                        if (replaceSidecars(job.base, {".wom"}, [&](const std::string& b) {
+                                return emitWomFromM2(job.path, b); })) womOk++;
                         else womFail++;
                         break;
                     case Kind::Wob:
-                        if (emitWobFromWmo(job.path, job.base)) wobOk++;
+                        if (replaceSidecars(job.base, {".wob"}, [&](const std::string& b) {
+                                return emitWobFromWmo(job.path, b); })) wobOk++;
                         else wobFail++;
                         break;
                     case Kind::Terrain:
-                        if (emitTerrainFromAdt(job.path, job.base)) whmOk++;
+                        if (replaceSidecars(job.base, {".whm", ".wot", ".woc"}, [&](const std::string& b) {
+                                return emitTerrainFromAdt(job.path, b); })) whmOk++;
                         else whmFail++;
                         break;
                 }

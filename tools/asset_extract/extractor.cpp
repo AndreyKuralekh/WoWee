@@ -2,6 +2,7 @@
 #include "path_mapper.hpp"
 #include "manifest_writer.hpp"
 #include "open_format_emitter.hpp"
+#include "replace_file.hpp"
 
 #include <StormLib.h>
 
@@ -217,7 +218,8 @@ static bool convertDbcToCsv(const std::string& dbcPath, const std::string& csvPa
         out << "\n";
     }
 
-    return true;
+    out.close();
+    return out.good();
 }
 
 static std::vector<std::string> getUsedDbcNamesForExpansion(const std::string& expansion) {
@@ -1001,8 +1003,13 @@ bool Extractor::run(const Options& opts) {
             fs::path outPath(fullOutputPath);
             fs::create_directories(outPath.parent_path(), ec);
 
-            std::ofstream out(fullOutputPath, std::ios::binary);
-            if (!out.is_open()) {
+            const bool written = replaceFile(outPath, [&](const fs::path& tmp) {
+                std::ofstream out(tmp, std::ios::binary);
+                out.write(reinterpret_cast<const char*>(data.data()), data.size());
+                out.close();
+                return out.good();
+            });
+            if (!written) {
                 stats.filesFailed++;
                 if (failLogCount < 5) {
                     failLogCount++;
@@ -1011,8 +1018,6 @@ bool Extractor::run(const Options& opts) {
                 }
                 continue;
             }
-            out.write(reinterpret_cast<const char*>(data.data()), data.size());
-            out.close();
 
             // Add manifest entry
             ManifestWriter::FileEntry entry;
@@ -1193,7 +1198,7 @@ bool Extractor::run(const Options& opts) {
                 missing++;
                 continue;
             }
-            if (!convertDbcToCsv(in, out)) {
+            if (!replaceFile(out, [&](const fs::path& tmp) { return convertDbcToCsv(in, tmp.string()); })) {
                 fail++;
             } else {
                 ok++;
@@ -1265,7 +1270,11 @@ bool Extractor::run(const Options& opts) {
                     auto dstDir = fs::path(effectiveOutputDir) / "misc";
                     fs::create_directories(dstDir);
                     auto dst = dstDir / name;
-                    fs::copy_file(src, dst, fs::copy_options::overwrite_existing);
+                    const auto cache = [](const fs::path& from, const fs::path& to) {
+                        if (!replaceFile(to, [&](const fs::path& tmp) { return fs::copy_file(from, tmp); }))
+                            std::cerr << "  Failed to cache: " << to.string() << "\n";
+                    };
+                    cache(src, dst);
                     std::cout << "Cached " << name << " -> " << dst.string() << "\n";
 
                     // Legacy auth integrity hashes include companion DLLs. Keep
@@ -1277,8 +1286,7 @@ bool Extractor::run(const Options& opts) {
                         const auto companionSrc = fs::path(dir) / companion;
                         if (!fs::exists(companionSrc)) continue;
                         const auto companionDst = dstDir / companion;
-                        fs::copy_file(companionSrc, companionDst,
-                                      fs::copy_options::overwrite_existing);
+                        cache(companionSrc, companionDst);
                         std::cout << "Cached " << companion << " -> "
                                   << companionDst.string() << "\n";
                     }

@@ -1,4 +1,5 @@
 #include "manifest_writer.hpp"
+#include "replace_file.hpp"
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -17,7 +18,8 @@ bool ManifestWriter::write(const std::string& outputPath,
                            const std::vector<FileEntry>& entries) {
     // Write JSON manually to avoid pulling nlohmann/json into the tool
     // (though it would also work fine). This keeps the tool dependency-light.
-    std::ofstream file(outputPath);
+    return replaceFile(outputPath, [&](const std::filesystem::path& tmp) {
+    std::ofstream file(tmp);
     if (!file.is_open()) {
         return false;
     }
@@ -64,7 +66,9 @@ bool ManifestWriter::write(const std::string& outputPath,
     file << "  }\n";
     file << "}\n";
 
+    file.close();
     return file.good();
+    });
 }
 
 } // namespace tools
