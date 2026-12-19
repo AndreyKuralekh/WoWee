@@ -86,7 +86,7 @@ namespace SplineFlagWotlk {
     constexpr uint32_t FALLING         = 0x00000200;
     constexpr uint32_t NO_SPLINE       = 0x00000400;
     constexpr uint32_t PARABOLIC       = 0x00000800;
-    constexpr uint32_t WALKMODE        = 0x00001000;
+    constexpr uint32_t WALKMODE        = 0x00001000;  // to some servers; to AzerothCore, can swim
     constexpr uint32_t FLYING          = 0x00002000;
     constexpr uint32_t ORIENT_FIXED    = 0x00004000;
     constexpr uint32_t FINAL_POINT     = 0x00008000;
@@ -100,6 +100,18 @@ namespace SplineFlagWotlk {
 
     constexpr uint32_t UNCOMPRESSED_MASK = CATMULLROM | CYCLIC | ENTER_CYCLE;
 } // namespace SplineFlagWotlk
+
+/// Whether a 3.3.5 unit walks a path rather than runs it, by how fast it is sent
+/// along: its speed is the nearer to its walk. Nothing else in the move says so
+/// on every server - 0x1000 is walk mode to some and means swimming to others.
+[[nodiscard]] constexpr bool walksSplinePath(float length, uint32_t durationMs, float walkSpeed, float runSpeed) {
+    if (durationMs == 0 || length <= 0.0f) return false;
+    const float speed = length * 1000.0f / static_cast<float>(durationMs);
+    constexpr float kUnsaidWalk = 2.5f;
+    constexpr float kUnsaidBetween = 4.0f;
+    if (walkSpeed <= 0.0f) walkSpeed = kUnsaidWalk;
+    return speed < (runSpeed > walkSpeed ? (walkSpeed + runSpeed) * 0.5f : kUnsaidBetween);
+}
 
 [[nodiscard]] constexpr bool isPreWotlkSplineWalking(uint32_t splineFlags) {
     return (splineFlags & SplineFlag::PRE_WOTLK_RUNMODE) == 0;

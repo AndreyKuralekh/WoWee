@@ -161,6 +161,14 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
             float speed = packet.readFloat();
             if (guid == owner_.getPlayerGuid() && std::isfinite(speed) && speed > 0.01f && speed < 200.0f)
                 this->*member = speed;
+            else if (std::isfinite(speed) && speed > 0.01f && speed < 200.0f) {
+                // Another unit's: told a walk from a run by (walksSplinePath).
+                auto entity = owner_.getEntityManager().getEntity(guid);
+                if (!entity || entity->getType() != ObjectType::UNIT) return;
+                auto unit = std::static_pointer_cast<Unit>(entity);
+                if (member == &MovementHandler::serverRunSpeed_) unit->setRunSpeed(speed);
+                else if (member == &MovementHandler::serverWalkSpeed_) unit->setWalkSpeed(speed);
+            }
         };
     };
     table[Opcode::SMSG_SPLINE_SET_RUN_SPEED]      = makeSplineSpeedHandler(&MovementHandler::serverRunSpeed_);
@@ -1668,15 +1676,27 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
                 : 0u;
         owner_.unitMoveFlagsCallbackRef()(data.guid, locomotionFlags, ~0u);
     }
-    // WotLK says it in the spline too: MoveSplineFlag::Walkmode (0x1000) on
-    // a move is a creature walking it - a patrolling guard, a woodcutter
-    // going to his tree - and without it they ran on the spot at walking
-    // pace. Only the walking bit is touched.
+    // WotLK says it by how fast the path is gone along - a patrolling guard, a
+    // woodcutter going to his tree: a run on the spot at walking pace otherwise.
+    // Only the walking bit is touched, and not of what falls or is thrown.
     else if (!usesPreWotlkSplineFlags && data.hasDest && entity->getType() == ObjectType::UNIT &&
+             !(data.splineFlags & (SplineFlagWotlk::FALLING | SplineFlagWotlk::PARABOLIC)) &&
              owner_.unitMoveFlagsCallbackRef()) {
+        const auto unit = std::static_pointer_cast<Unit>(entity);
+        glm::vec3 at(data.x, data.y, data.z);
+        float length = 0.0f;
+        for (const auto& w : data.waypoints) {
+            length += glm::distance(at, glm::vec3(w.x, w.y, w.z));
+            at = glm::vec3(w.x, w.y, w.z);
+        }
+        length += glm::distance(at, glm::vec3(data.destX, data.destY, data.destZ));
         constexpr uint32_t kWalk = static_cast<uint32_t>(MovementFlags::WALKING);
-        owner_.unitMoveFlagsCallbackRef()(
-            data.guid, (data.splineFlags & SplineFlagWotlk::WALKMODE) ? kWalk : 0u, kWalk);
+        constexpr float kTurnOnTheSpot = 0.1f;
+        if (length > kTurnOnTheSpot) {
+            owner_.unitMoveFlagsCallbackRef()(
+                data.guid, walksSplinePath(length, data.duration, unit->getWalkSpeed(), unit->getRunSpeed()) ? kWalk : 0u,
+                kWalk);
+        }
     }
 
     if (data.hasDest) {
@@ -1869,10 +1889,23 @@ void MovementHandler::handleMonsterMoveTransport(network::Packet& packet) {
                 : 0u;
         owner_.unitMoveFlagsCallbackRef()(moverGuid, locomotionFlags, ~0u);
     } else if (!usesPreWotlkSplineFlags && hasDest && entity->getType() == ObjectType::UNIT &&
+               !(splineFlags & (SplineFlagWotlk::FALLING | SplineFlagWotlk::PARABOLIC)) &&
                owner_.unitMoveFlagsCallbackRef()) {
+        const auto unit = std::static_pointer_cast<Unit>(entity);
+        glm::vec3 at(localX, localY, localZ);
+        float length = 0.0f;
+        for (const auto& w : spline.waypoints) {
+            length += glm::distance(at, w);
+            at = w;
+        }
+        length += glm::distance(at, glm::vec3(destLocalX, destLocalY, destLocalZ));
         constexpr uint32_t kWalk = static_cast<uint32_t>(MovementFlags::WALKING);
-        owner_.unitMoveFlagsCallbackRef()(
-            moverGuid, (splineFlags & SplineFlagWotlk::WALKMODE) ? kWalk : 0u, kWalk);
+        constexpr float kTurnOnTheSpot = 0.1f;
+        if (length > kTurnOnTheSpot) {
+            owner_.unitMoveFlagsCallbackRef()(
+                moverGuid, walksSplinePath(length, duration, unit->getWalkSpeed(), unit->getRunSpeed()) ? kWalk : 0u,
+                kWalk);
+        }
     }
 
     if (!owner_.getTransportManager()) {

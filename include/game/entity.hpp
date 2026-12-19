@@ -376,6 +376,12 @@ public:
     [[nodiscard]] uint32_t getAuraState() const { return auraState; }
     void setAuraState(uint32_t state) { auraState = state; }
 
+    // What the server has it walk and run at, in yards a second; 0 not said.
+    [[nodiscard]] float getWalkSpeed() const { return walkSpeed; }
+    [[nodiscard]] float getRunSpeed() const { return runSpeed; }
+    void setWalkSpeed(float v) { walkSpeed = v; }
+    void setRunSpeed(float v) { runSpeed = v; }
+
     // Level
     [[nodiscard]] uint32_t getLevel() const { return level; }
     void setLevel(uint32_t l) { level = l; }
@@ -440,6 +446,8 @@ protected:
     uint32_t maxPowers[7] = {};  // Max values per power type
     uint8_t powerType = 0;       // Active power type
     uint32_t auraState = 0;      // UNIT_FIELD_AURASTATE reactive opportunity mask
+    float walkSpeed = 0.0f;
+    float runSpeed = 0.0f;
     uint32_t level = 1;
     uint32_t entry = 0;
     uint32_t displayId = 0;

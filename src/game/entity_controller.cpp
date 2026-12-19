@@ -2039,6 +2039,11 @@ void EntityController::flushPendingEvents() {
 // ============================================================
 
 void EntityController::onCreateUnit(const UpdateBlock& block, std::shared_ptr<Entity>& entity) {
+    if (block.hasMovement) {
+        auto unit = std::static_pointer_cast<Unit>(entity);
+        unit->setWalkSpeed(block.walkSpeed);
+        unit->setRunSpeed(block.runSpeed);
+    }
     // Name query for creatures
     auto it = block.fields.find(fieldIndex(UF::OBJECT_FIELD_ENTRY));
     if (it != block.fields.end() && it->second != 0) {
