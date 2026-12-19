@@ -171,16 +171,20 @@ std::map<std::string, std::string> fieldBindings(const std::string& panel) {
 
 /// The keys applySettingSideEffects knows how to push somewhere.
 std::set<std::string> sideEffectKeys(const std::string& panel) {
-    const size_t start = panel.find("void SettingsPanel::applySettingSideEffects");
-    REQUIRE(start != std::string::npos);
-    const size_t end = panel.find("\n}\n", start);
-    const std::string body = panel.substr(start, end - start);
-
     std::set<std::string> out;
-    const std::regex key(R"RX(key == "([a-z0-9_]+)")RX");
-    for (std::sregex_iterator it(body.begin(), body.end(), key), last;
-         it != last; ++it) {
-        out.insert((*it)[1].str());
+    // The headset's settings have a function of their own, called from the first.
+    for (const char* head : {"void SettingsPanel::applySettingSideEffects",
+                             "bool SettingsPanel::applyVrSettingSideEffect"}) {
+        const size_t start = panel.find(head);
+        REQUIRE(start != std::string::npos);
+        const size_t end = panel.find("\n}\n", start);
+        const std::string body = panel.substr(start, end - start);
+
+        const std::regex key(R"RX(key == "([a-z0-9_]+)")RX");
+        for (std::sregex_iterator it(body.begin(), body.end(), key), last;
+             it != last; ++it) {
+            out.insert((*it)[1].str());
+        }
     }
     return out;
 }

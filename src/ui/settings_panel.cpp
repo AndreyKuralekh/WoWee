@@ -1287,6 +1287,204 @@ bool isVolumeKey(const std::string& key) {
 
 }  // namespace
 
+#ifdef WOWEE_VR
+// The headset's own settings, each to the part of XrSystem that reads it.
+// True when the key was one of them.
+bool SettingsPanel::applyVrSettingSideEffect(const std::string& key) {
+    // The panel moves as its sliders do.
+    if (key == "vrpanelfollow" || key == "vrpaneldistance" || key == "vrpanelwidth") {
+        xr::system().setPanelPlacement(static_cast<xr::XrSystem::PanelFollow>(pendingVrPanelFollow),
+                                       pendingVrPanelDistance, pendingVrPanelWidth);
+        return true;
+    }
+    if (key == "vrinterfaceres") {
+        xr::system().setInterfaceResolution(pendingVrInterfaceResolution);
+        return true;
+    }
+    if (key == "vrshowfps") {
+        xr::system().setShowFrameRate(pendingVrShowFps);
+        return true;
+    }
+    if (key == "vrfirstperson") {
+        xr::system().setFirstPerson(pendingVrFirstPerson);
+        return true;
+    }
+    if (key == "vrbodyfollowshead") {
+        xr::system().setBodyFollowsHead(pendingVrBodyFollowsHead);
+        return true;
+    }
+    if (key == "vrsnapturn") {
+        xr::system().setSnapTurn(pendingVrSnapTurn);
+        return true;
+    }
+    if (key == "vrvignette") {
+        xr::system().setVignette(pendingVrVignette);
+        return true;
+    }
+    if (key == "vrmovedirection") {
+        xr::system().setMoveByHand(pendingVrMoveDirection == 1);
+        return true;
+    }
+    if (key == "vrlefthanded") {
+        xr::system().setLeftHanded(pendingVrLeftHanded);
+        return true;
+    }
+    if (key == "vrworldscale") {
+        xr::system().setWorldScale(pendingVrWorldScale);
+        return true;
+    }
+    if (key == "vreyeheight") {
+        xr::system().setEyeHeightOffset(pendingVrEyeHeight);
+        return true;
+    }
+    if (key == "vrglow") {
+        xr::system().setGlow(pendingVrGlow);
+        return true;
+    }
+    if (key == "vrshadows") {
+        xr::system().setHeadsetShadows(pendingVrShadows);
+        return true;
+    }
+    if (key == "vrshadowstrength") {
+        xr::system().setHeadsetShadowStrength(pendingVrShadowStrength);
+        return true;
+    }
+    if (key == "vrfirelight") {
+        xr::system().setFireLight(pendingVrFireLight);
+        return true;
+    }
+    if (key == "vrfirelightmax") {
+        xr::system().setFireLightMax(pendingVrFireLightMax);
+        return true;
+    }
+    if (key == "vrfireflicker") {
+        xr::system().setFireFlicker(pendingVrFireFlicker);
+        return true;
+    }
+    if (key == "vrsoftparticles") {
+        xr::system().setSoftParticles(pendingVrSoftParticles);
+        return true;
+    }
+    if (key == "vrfirevolume") {
+        xr::system().setFireVolume(pendingVrFireVolume);
+        return true;
+    }
+    if (key == "vrfirevolumedist") {
+        xr::system().setFireVolumeDistance(pendingVrFireVolumeDist);
+        return true;
+    }
+    if (key == "vrfirevolumesteps") {
+        xr::system().setFireVolumeSteps(pendingVrFireVolumeSteps);
+        return true;
+    }
+    if (key == "vrfireheathaze") {
+        xr::system().setFireHeatHaze(pendingVrFireHeatHaze);
+        return true;
+    }
+    if (key == "vrwaterrefraction") {
+        xr::system().setWaterRefraction(pendingVrWaterRefraction);
+        return true;
+    }
+    if (key == "vrunderwater") {
+        xr::system().setUnderwaterView(pendingVrUnderwater);
+        return true;
+    }
+    if (key == "vrunderwatersway") {
+        xr::system().setUnderwaterSway(pendingVrUnderwaterSway);
+        return true;
+    }
+    if (key == "vrwatercaustics") {
+        xr::system().setWaterCaustics(pendingVrWaterCaustics);
+        return true;
+    }
+    if (key == "vrwaterfallmist") {
+        xr::system().setWaterfallMist(pendingVrWaterfallMist);
+        return true;
+    }
+    // The eye images are made before the settings are read; XrSystem reads
+    // this one from the file itself, at the next start.
+    if (key == "vreyescale") return true;
+    if (key == "vrswingstrike") {
+        xr::system().setSwingStrike(pendingVrSwingStrike);
+        return true;
+    }
+    if (key == "vrswingspeed") {
+        xr::system().setSwingSpeed(pendingVrSwingSpeed);
+        return true;
+    }
+    if (key == "vrbars" || key == "vrbarsize" || key == "vrbaropacity" || key == "vrbarscombatonly") {
+        xr::XrSystem::WristBars& bars = xr::system().wristBars();
+        bars.shown = pendingVrBars;
+        bars.size = pendingVrBarSize;
+        bars.opacity = pendingVrBarOpacity;
+        bars.combatOnly = pendingVrBarsCombatOnly;
+        return true;
+    }
+    if (key == "vrhapticstrength") {
+        xr::system().setHapticStrength(pendingVrHapticStrength);
+        return true;
+    }
+    if (key == "vrkeepcasting") {
+        xr::system().setKeepCasting(pendingVrKeepCasting);
+        return true;
+    }
+    if (key == "vrdrawbyreach") {
+        xr::system().setDrawByReach(pendingVrDrawByReach);
+        return true;
+    }
+    if (key == "vrbody") {
+        xr::system().setBodyMode(pendingVrBody);
+        return true;
+    }
+    if (key == "vrmountrear") {
+        xr::system().setMountRearFollows(pendingVrMountRear);
+        return true;
+    }
+    if (key == "vrcrouch") {
+        xr::system().setCrouchFollows(pendingVrCrouch);
+        return true;
+    }
+    if (key == "vrhands") {
+        xr::system().setShowHands(pendingVrHands);
+        return true;
+    }
+    if (key == "vrhandtone") {
+        xr::system().setHandTone(pendingVrHandTone);
+        return true;
+    }
+    if (key == "vrhandpanels") {
+        xr::system().setHandPanels(pendingVrHandPanels);
+        return true;
+    }
+    if (key == "vrhidebars") {
+        xr::system().setHideBars(pendingVrHideBars);
+        return true;
+    }
+    if (key == "vrhandpanelsize") {
+        xr::system().setHandPanelSize(pendingVrHandPanelSize);
+        return true;
+    }
+    if (key == "vrwindows") {
+        xr::system().setWindows(pendingVrWindows);
+        return true;
+    }
+    if (key == "vrwindowsize") {
+        xr::system().setWindowSize(pendingVrWindowSize);
+        return true;
+    }
+    if (key == "vrshine") {
+        // Only where there is a headset: started flat, this build is the flat
+        // client and shines as it does. 0.5 is what the renderer uses itself.
+        auto* wmo = services_.renderer ? services_.renderer->getWMORenderer() : nullptr;
+        if (wmo && (xr::system().available() || xr::system().fakeHeadset())) {
+            wmo->setSpecularIntensity(0.5f * pendingVrShine);
+        }
+        return true;
+    }
+    return false;
+}
+#endif
+
 void SettingsPanel::applySettingSideEffects(const std::string& key) {
     // The settings window applies each value where its slider is, so a change
     // made through FrameXML or the Wowee options panel used to update the number
@@ -1317,195 +1515,7 @@ void SettingsPanel::applySettingSideEffects(const std::string& key) {
         return;
     }
 #ifdef WOWEE_VR
-    // The panel moves as its sliders do.
-    if (key == "vrpanelfollow" || key == "vrpaneldistance" || key == "vrpanelwidth") {
-        xr::system().setPanelPlacement(static_cast<xr::XrSystem::PanelFollow>(pendingVrPanelFollow),
-                                       pendingVrPanelDistance, pendingVrPanelWidth);
-        return;
-    }
-    if (key == "vrinterfaceres") {
-        xr::system().setInterfaceResolution(pendingVrInterfaceResolution);
-        return;
-    }
-    if (key == "vrshowfps") {
-        xr::system().setShowFrameRate(pendingVrShowFps);
-        return;
-    }
-    if (key == "vrfirstperson") {
-        xr::system().setFirstPerson(pendingVrFirstPerson);
-        return;
-    }
-    if (key == "vrbodyfollowshead") {
-        xr::system().setBodyFollowsHead(pendingVrBodyFollowsHead);
-        return;
-    }
-    if (key == "vrsnapturn") {
-        xr::system().setSnapTurn(pendingVrSnapTurn);
-        return;
-    }
-    if (key == "vrvignette") {
-        xr::system().setVignette(pendingVrVignette);
-        return;
-    }
-    if (key == "vrmovedirection") {
-        xr::system().setMoveByHand(pendingVrMoveDirection == 1);
-        return;
-    }
-    if (key == "vrlefthanded") {
-        xr::system().setLeftHanded(pendingVrLeftHanded);
-        return;
-    }
-    if (key == "vrworldscale") {
-        xr::system().setWorldScale(pendingVrWorldScale);
-        return;
-    }
-    if (key == "vreyeheight") {
-        xr::system().setEyeHeightOffset(pendingVrEyeHeight);
-        return;
-    }
-    if (key == "vrglow") {
-        xr::system().setGlow(pendingVrGlow);
-        return;
-    }
-    if (key == "vrshadows") {
-        xr::system().setHeadsetShadows(pendingVrShadows);
-        return;
-    }
-    if (key == "vrshadowstrength") {
-        xr::system().setHeadsetShadowStrength(pendingVrShadowStrength);
-        return;
-    }
-    if (key == "vrfirelight") {
-        xr::system().setFireLight(pendingVrFireLight);
-        return;
-    }
-    if (key == "vrfirelightmax") {
-        xr::system().setFireLightMax(pendingVrFireLightMax);
-        return;
-    }
-    if (key == "vrfireflicker") {
-        xr::system().setFireFlicker(pendingVrFireFlicker);
-        return;
-    }
-    if (key == "vrsoftparticles") {
-        xr::system().setSoftParticles(pendingVrSoftParticles);
-        return;
-    }
-    if (key == "vrfirevolume") {
-        xr::system().setFireVolume(pendingVrFireVolume);
-        return;
-    }
-    if (key == "vrfirevolumedist") {
-        xr::system().setFireVolumeDistance(pendingVrFireVolumeDist);
-        return;
-    }
-    if (key == "vrfirevolumesteps") {
-        xr::system().setFireVolumeSteps(pendingVrFireVolumeSteps);
-        return;
-    }
-    if (key == "vrfireheathaze") {
-        xr::system().setFireHeatHaze(pendingVrFireHeatHaze);
-        return;
-    }
-    if (key == "vrwaterrefraction") {
-        xr::system().setWaterRefraction(pendingVrWaterRefraction);
-        return;
-    }
-    if (key == "vrunderwater") {
-        xr::system().setUnderwaterView(pendingVrUnderwater);
-        return;
-    }
-    if (key == "vrunderwatersway") {
-        xr::system().setUnderwaterSway(pendingVrUnderwaterSway);
-        return;
-    }
-    if (key == "vrwatercaustics") {
-        xr::system().setWaterCaustics(pendingVrWaterCaustics);
-        return;
-    }
-    if (key == "vrwaterfallmist") {
-        xr::system().setWaterfallMist(pendingVrWaterfallMist);
-        return;
-    }
-    // The eye images are made before the settings are read; XrSystem reads
-    // this one from the file itself, at the next start.
-    if (key == "vreyescale") return;
-    if (key == "vrswingstrike") {
-        xr::system().setSwingStrike(pendingVrSwingStrike);
-        return;
-    }
-    if (key == "vrswingspeed") {
-        xr::system().setSwingSpeed(pendingVrSwingSpeed);
-        return;
-    }
-    if (key == "vrbars" || key == "vrbarsize" || key == "vrbaropacity" || key == "vrbarscombatonly") {
-        xr::XrSystem::WristBars& bars = xr::system().wristBars();
-        bars.shown = pendingVrBars;
-        bars.size = pendingVrBarSize;
-        bars.opacity = pendingVrBarOpacity;
-        bars.combatOnly = pendingVrBarsCombatOnly;
-        return;
-    }
-    if (key == "vrhapticstrength") {
-        xr::system().setHapticStrength(pendingVrHapticStrength);
-        return;
-    }
-    if (key == "vrkeepcasting") {
-        xr::system().setKeepCasting(pendingVrKeepCasting);
-        return;
-    }
-    if (key == "vrdrawbyreach") {
-        xr::system().setDrawByReach(pendingVrDrawByReach);
-        return;
-    }
-    if (key == "vrbody") {
-        xr::system().setBodyMode(pendingVrBody);
-        return;
-    }
-    if (key == "vrmountrear") {
-        xr::system().setMountRearFollows(pendingVrMountRear);
-        return;
-    }
-    if (key == "vrcrouch") {
-        xr::system().setCrouchFollows(pendingVrCrouch);
-        return;
-    }
-    if (key == "vrhands") {
-        xr::system().setShowHands(pendingVrHands);
-        return;
-    }
-    if (key == "vrhandtone") {
-        xr::system().setHandTone(pendingVrHandTone);
-        return;
-    }
-    if (key == "vrhandpanels") {
-        xr::system().setHandPanels(pendingVrHandPanels);
-        return;
-    }
-    if (key == "vrhidebars") {
-        xr::system().setHideBars(pendingVrHideBars);
-        return;
-    }
-    if (key == "vrhandpanelsize") {
-        xr::system().setHandPanelSize(pendingVrHandPanelSize);
-        return;
-    }
-    if (key == "vrwindows") {
-        xr::system().setWindows(pendingVrWindows);
-        return;
-    }
-    if (key == "vrwindowsize") {
-        xr::system().setWindowSize(pendingVrWindowSize);
-        return;
-    }
-    if (key == "vrshine") {
-        // Only where there is a headset: started flat, this build is the flat
-        // client and shines as it does. 0.5 is what the renderer uses itself.
-        if (wmo && (xr::system().available() || xr::system().fakeHeadset())) {
-            wmo->setSpecularIntensity(0.5f * pendingVrShine);
-        }
-        return;
-    }
+    if (applyVrSettingSideEffect(key)) return;
 #endif
     if (key == "viewdistance") {
         if (renderer) renderer->setViewDistance(pendingViewDistance);

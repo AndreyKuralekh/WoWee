@@ -388,6 +388,9 @@ public:
     /// instead, and without this it would update the number, save it, and
     /// change nothing on screen.
     void applySettingSideEffects(const std::string& key);
+#ifdef WOWEE_VR
+    bool applyVrSettingSideEffect(const std::string& key);
+#endif
 
     /// Draw every setting the schema files under `category`, as ImGui
     /// controls, with a heading wherever the section changes.
