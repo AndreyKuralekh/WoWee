@@ -776,6 +776,7 @@ private:
     struct WMOInstance {
         uint32_t id;
         uint32_t modelId;
+        uint32_t placementId = 0;  // the map's own id of it (MODF), 0 if not from a map tile
         glm::vec3 position;
         glm::vec3 rotation;  // Euler angles (radians)
         float scale;
@@ -882,6 +883,12 @@ private:
     const ModelData* enclosingModel_ = nullptr;
     std::unordered_set<uint32_t> enclosingVisibleGroups_;
     std::vector<EnclosureBox> visibleRoomBoxes_;
+    // The buildings walked this frame from outdoors, and which groups show.
+    struct WalkedBuilding {
+        uint32_t placementId = 0;
+        std::vector<uint8_t> shown;
+    };
+    std::vector<WalkedBuilding> walkedBuildings_;
 public:
     /**
      * Whether the camera is shut in a building this frame: standing in one of
@@ -914,6 +921,22 @@ public:
     void groupsAtInEnclosure(const glm::vec3& worldPos, std::vector<int16_t>& out) const;
     // Prepared by updateEnclosure and read concurrently by the M2 cull workers.
     bool enclosureShowsModel(const glm::vec3& worldPos, unsigned& floorTests) const;
+    void setInstancePlacement(uint32_t instanceId, uint32_t placementId);
+    /** Whether a doodad of these indoor groups of a placed building is out of
+     *  sight: the camera is in the building's grounds, but outdoors or with
+     *  the outdoors in view, and the portals show none of the groups - so
+     *  their walls are not drawn either. Prepared by updateEnclosure, read by
+     *  the M2 cull workers. */
+    bool roomsHidden(uint32_t placementId, const std::vector<uint16_t>& groups) const {
+        for (const auto& walked : walkedBuildings_) {
+            if (walked.placementId != placementId) continue;
+            for (const uint16_t g : groups) {
+                if (g >= walked.shown.size() || walked.shown[g]) return false;
+            }
+            return true;
+        }
+        return false;
+    }
     size_t visibleRoomCount() const { return visibleRoomBoxes_.size(); }
     bool enclosureShowsGroup(int group) const {
         return group >= 0 && enclosingVisibleGroups_.count(static_cast<uint32_t>(group)) != 0;

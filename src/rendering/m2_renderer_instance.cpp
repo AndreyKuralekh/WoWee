@@ -1,5 +1,6 @@
 #include <cstdlib>
 #include "rendering/m2_renderer.hpp"
+#include "rendering/wmo_renderer.hpp"
 #include "rendering/m2_renderer_internal.h"
 #include "rendering/m2_model_classifier.hpp"
 #include "rendering/vk_context.hpp"
@@ -547,6 +548,18 @@ void M2Renderer::setInstanceLightStaysInRoom(uint32_t instanceId, bool stays) {
     auto idxIt = instanceIndexById.find(instanceId);
     if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return;
     instances[idxIt->second].lightStaysInRoom = stays;
+}
+
+void M2Renderer::setInstanceIndoorGroups(uint32_t instanceId, uint32_t buildingId, std::vector<uint16_t> groups) {
+    auto idxIt = instanceIndexById.find(instanceId);
+    if (idxIt == instanceIndexById.end() || idxIt->second >= instances.size()) return;
+    instances[idxIt->second].buildingId = buildingId;
+    instances[idxIt->second].indoorGroups = std::move(groups);
+}
+
+bool M2Renderer::roomHidden(const M2Instance& instance) const {
+    return buildings_ && !instance.indoorGroups.empty() &&
+           buildings_->roomsHidden(instance.buildingId, instance.indoorGroups);
 }
 
 void M2Renderer::setSkipCollision(uint32_t instanceId, bool skip) {

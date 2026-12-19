@@ -751,6 +751,7 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                     std::unordered_set<uint32_t> loadedDoodadIndices;
                     std::unordered_set<uint32_t> wmoPreparedModelIds;  // within-WMO model dedup
                     const std::vector<pipeline::DoodadRoomLight> roomLights = pipeline::doodadRoomLights(wmoModel);
+                    std::vector<std::vector<uint16_t>> indoorGroups = pipeline::doodadIndoorGroups(wmoModel);
                     for (uint32_t setIdx : setsToLoad) {
                         const auto& doodadSet = wmoModel.doodadSets[setIdx];
                     for (uint32_t di = 0; di < doodadSet.count; di++) {
@@ -866,6 +867,10 @@ std::shared_ptr<PendingTile> TerrainManager::prepareTile(int x, int y) {
                             doodadReady.roomAmbient = rl.ambient;
                             doodadReady.roomDirect = rl.direct;
                             doodadReady.roomToLight = glm::normalize(glm::mat3(wmoMatrix) * rl.toLight);
+                        }
+                        if (doodadIdx < indoorGroups.size()) {
+                            doodadReady.buildingId = placement.uniqueId;
+                            doodadReady.indoorGroups = std::move(indoorGroups[doodadIdx]);
                         }
                         pending->wmoDoodads.push_back(std::move(doodadReady));
                     }
@@ -1168,6 +1173,7 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
                     }
                     ft.wmoInstanceIds.push_back(wmoInstId);
                     if (wmoReady.uniqueId != 0) {
+                        wmoRenderer->setInstancePlacement(wmoInstId, wmoReady.uniqueId);
                         placedWmoIds.insert(wmoReady.uniqueId);
                         ft.tileWmoUniqueIds.push_back(wmoReady.uniqueId);
                     }
@@ -1245,6 +1251,10 @@ bool TerrainManager::advanceFinalization(FinalizingTile& ft) {
                     if (doodad.inRoom) {
                         m2Renderer->setInstanceRoomLight(wmoDoodadInstId, doodad.roomAmbient, doodad.roomDirect,
                                                          doodad.roomToLight);
+                    }
+                    if (doodad.buildingId != 0 && !doodad.indoorGroups.empty()) {
+                        m2Renderer->setInstanceIndoorGroups(wmoDoodadInstId, doodad.buildingId,
+                                                            std::move(doodad.indoorGroups));
                     }
                     ft.m2InstanceIds.push_back(wmoDoodadInstId);
                 }

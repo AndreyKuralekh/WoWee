@@ -2839,11 +2839,17 @@ bool WMORenderer::walkPortals(const ModelData& model, const glm::mat4& modelMatr
     return true;
 }
 
+void WMORenderer::setInstancePlacement(uint32_t instanceId, uint32_t placementId) {
+    const auto it = instanceIndexById.find(instanceId);
+    if (it != instanceIndexById.end() && it->second < instances.size()) instances[it->second].placementId = placementId;
+}
+
 bool WMORenderer::updateEnclosure(const Camera& camera) {
     const uint32_t before = enclosingInstanceId_;
     enclosingInstanceId_ = 0;
     enclosingModel_ = nullptr;
     visibleRoomBoxes_.clear();
+    walkedBuildings_.clear();
     if (!portalWalk_) return false;
     const glm::vec3 camPos = camera.getPosition();
     Frustum frustum;
@@ -2861,10 +2867,22 @@ bool WMORenderer::updateEnclosure(const Camera& camera) {
         const ModelData& model = it->second;
         const glm::vec3 local = glm::vec3(instance.invModelMatrix * glm::vec4(camPos, 1.0f));
         const int group = findCameraGroup(model, local);
-        if (group < 0 || (model.groups[static_cast<size_t>(group)].groupFlags & 0x8)) continue;
+        if (group < 0) continue;
         bool outside = false;
         visible.clear();
-        if (!walkPortals(model, instance.modelMatrix, local, frustum, visible, outside) || outside) continue;
+        if (!walkPortals(model, instance.modelMatrix, local, frustum, visible, outside)) continue;
+        if (outside) {
+            if (instance.placementId != 0) {
+                WalkedBuilding walked{.placementId = instance.placementId,
+                                      .shown = std::vector<uint8_t>(model.groups.size(), 0)};
+                for (const auto index : visible) {
+                    if (index < walked.shown.size()) walked.shown[index] = 1;
+                }
+                walkedBuildings_.push_back(std::move(walked));
+            }
+            continue;
+        }
+        walkedBuildings_.clear();
         enclosingInstanceId_ = instance.id;
         enclosingInvMatrix_ = instance.invModelMatrix;
         enclosingBoundsMin_ = instance.worldBoundsMin;

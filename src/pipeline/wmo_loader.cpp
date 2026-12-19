@@ -778,6 +778,26 @@ std::vector<bool> doodadsInRooms(const WMOModel& model) {
     return out;
 }
 
+std::vector<std::vector<uint16_t>> doodadIndoorGroups(const WMOModel& model) {
+    // Open to the sky counts as outdoors: a district's courtyards are not
+    // exterior groups, and their trees rise over the roofs in front of them.
+    constexpr uint32_t kExterior = 0x8, kExteriorLit = 0x40;
+    std::vector<std::vector<uint16_t>> out(model.doodads.size());
+    std::vector<bool> outdoors(model.doodads.size(), false);
+    for (size_t gi = 0; gi < model.groups.size() && gi <= 0xFFFF; ++gi) {
+        const auto& group = model.groups[gi];
+        for (uint16_t ref : group.doodadRefs) {
+            if (ref >= out.size()) continue;
+            if (group.flags & (kExterior | kExteriorLit)) outdoors[ref] = true;
+            else out[ref].push_back(static_cast<uint16_t>(gi));
+        }
+    }
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (outdoors[i]) out[i].clear();
+    }
+    return out;
+}
+
 std::vector<DoodadRoomLight> doodadRoomLights(const WMOModel& model) {
     std::vector<DoodadRoomLight> out(model.doodads.size());
     // The interior's fixed light when no light of the building is near:

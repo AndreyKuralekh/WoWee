@@ -117,6 +117,9 @@ struct PendingTile {
         glm::vec3 roomAmbient{0.0f};
         glm::vec3 roomDirect{0.0f};
         glm::vec3 roomToLight{0.0f, 0.0f, 1.0f};
+        // Shown only with these groups of its building (doodadIndoorGroups).
+        uint32_t buildingId = 0;
+        std::vector<uint16_t> indoorGroups;
     };
     std::vector<WMODoodadReady> wmoDoodads;
 

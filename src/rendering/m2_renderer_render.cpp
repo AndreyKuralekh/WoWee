@@ -1319,6 +1319,14 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
                 ++out.rooms.shown;
             }
 
+            // Seen from outdoors, a room no portal shows is not drawn, and
+            // neither is what stands in it: a shop's lantern hung in the sky
+            // over the roofs of Stormwind.
+            if (roomHidden(instance)) {
+                if (traceProps) traceProp(instance, "room");
+                continue;
+            }
+
             if (traceProps) traceProp(instance, nullptr);
             out.furthestSq = std::max(out.furthestSq, distSq);
             const VisibleEntry visible{.index = i, .modelId = instance.modelId, .distSq = distSq,

@@ -800,6 +800,7 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
         if (!inst.cachedModel) continue;
         const auto& gpu = *inst.cachedModel;
         if (gpu.isInstancePortal) continue;
+        if (roomHidden(inst)) continue;
 
 
         // Cache the last emitter's per-emitter state so adjacent particles

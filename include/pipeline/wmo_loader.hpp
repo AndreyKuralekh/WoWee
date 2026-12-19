@@ -257,6 +257,11 @@ std::vector<DoodadRoomLight> doodadRoomLights(const WMOModel& model);
 /// light, which walks a room's every vertex for every doodad in it.
 std::vector<bool> doodadsInRooms(const WMOModel& model);
 
+/// The groups each doodad belongs to (MODR), for one that belongs to roofed
+/// groups alone: it shows only while one of them does. Empty for the rest -
+/// a doodad of any group outdoors or lit by the sky, or of none.
+std::vector<std::vector<uint16_t>> doodadIndoorGroups(const WMOModel& model);
+
 // Lit at least as the walls round it are: `wall` is the room's baked vertex
 // light there (as the room shader draws it, the loader's halving undone). A
 // building replaced with a later one's (the Reforged houses of Goldshire)

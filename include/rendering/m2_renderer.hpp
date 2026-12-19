@@ -456,6 +456,10 @@ struct M2Instance {
     bool carriesParticles = false;
     // Stands in a room of a moving hull: its light is kept off the hull's outside.
     bool lightStaysInRoom = false;
+    // A building's doodad standing indoors: the building's placement and its
+    // groups the doodad belongs to. Drawn only while one of them is.
+    uint32_t buildingId = 0;
+    std::vector<uint16_t> indoorGroups;
     // A game object drawn elsewhere than the server has it (updateObjectFixups):
     // where that is, and when it was last asked about.
     glm::vec3 fixedTo{1e9f};
@@ -959,6 +963,10 @@ public:
     /// is drawn only if it stands in one of the building's groups the portals
     /// show, or is a game object; null draws everything.
     void setEnclosure(const WMORenderer* wmo) { enclosure_ = wmo; }
+    /// The buildings whose rooms this frame's portal walk has judged, seen
+    /// from outdoors (WMORenderer::roomsHidden).
+    void setBuildings(const WMORenderer* wmo) { buildings_ = wmo; }
+    void setInstanceIndoorGroups(uint32_t instanceId, uint32_t buildingId, std::vector<uint16_t> groups);
     struct RoomStats {
         unsigned tested = 0, shown = 0, floors = 0;
         double cullMs = 0;
@@ -1048,6 +1056,8 @@ private:
     bool initialized_ = false;
     bool insideInterior = false;
     const WMORenderer* enclosure_ = nullptr;
+    const WMORenderer* buildings_ = nullptr;
+    [[nodiscard]] bool roomHidden(const M2Instance& instance) const;
     RoomStats roomStats_{};
     uint32_t verifyBuilding_ = 0;
     size_t verifyCursor_ = 0;

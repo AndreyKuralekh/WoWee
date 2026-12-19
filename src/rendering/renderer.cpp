@@ -3555,7 +3555,10 @@ void Renderer::renderWorld(game::World* world, game::GameHandler* gameHandler) {
     const auto enclosureStart = std::chrono::steady_clock::now();
 #endif
     const bool enclosed = wmoRenderer && camera && wmoRenderer->updateEnclosure(*camera);
-    if (m2Renderer) m2Renderer->setEnclosure(enclosed ? wmoRenderer.get() : nullptr);
+    if (m2Renderer) {
+        m2Renderer->setEnclosure(enclosed ? wmoRenderer.get() : nullptr);
+        m2Renderer->setBuildings(camera ? wmoRenderer.get() : nullptr);
+    }
 #ifdef WOWEE_VR
     if (vrEyePass_ && xr::trace.id) {
         auto& trace = xr::trace;
