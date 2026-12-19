@@ -219,6 +219,10 @@ TEST_CASE("every setting reaches its target at startup", "[settings]") {
         // decides whether the box is on screen at login. The side effect is
         // for the tick mid-session, when nothing is about to ask.
         {"chatboxvisible", "the interface reads it through GetCVar(\"chatStyle\")"},
+        // Read from the file rather than from the field: the eye images are
+        // made before the settings are loaded. The case below holds the two
+        // readers to the same line of the same file.
+        {"vreyescale", "XrSystem reads it from settings.cfg before the eyes are made"},
     };
 
     for (const std::string& key : sideEffects) {
@@ -241,6 +245,33 @@ TEST_CASE("every setting reaches its target at startup", "[settings]") {
                     " so the value is shown on the control and never applied");
         CHECK(handedToSomething(screen, bound->second));
     }
+}
+
+TEST_CASE("the eye resolution saved is the one the headset reads", "[settings]") {
+    // XrSystem has its own reader for this one line, so nothing but this keeps
+    // it on the name, the range and the default the settings screen uses. Any
+    // of them drifting leaves a slider that saves and changes nothing.
+    const std::string xr = wowee::test::slurp("src/xr/xr_system.cpp");
+    const std::string config = wowee::test::slurp("src/ui/game_screen_minimap.cpp");
+    const size_t at = xr.find("int eyeScaleSetting()");
+    REQUIRE(at != std::string::npos);
+    const std::string reader = xr.substr(at, xr.find("\n}\n", at) - at);
+
+    CHECK(config.find("out << \"vr_eye_scale=\" << settingsPanel_.pendingVrEyeScale") != std::string::npos);
+    CHECK(reader.find("\"vr_eye_scale=\"") != std::string::npos);
+    CHECK(reader.find("getConfigRoot()) / \"settings.cfg\"") != std::string::npos);
+
+    // Read and then used: the value the eye images are sized by.
+    CHECK(xr.find("envIntClamped(\"WOWEE_VR_EYE_SCALE\", eyeScaleSetting()") != std::string::npos);
+
+    // The row is compiled only into a VR build and this test is not one, so its
+    // range and default are read from the source: "Int, min, max, step, ..., default},"
+    const std::string schema = wowee::test::slurp("src/ui/settings_schema.cpp");
+    const std::regex row(R"RX(\{"vreyescale", "[^"]*", SettingKind::Int, (\d+), (\d+),[^{}]*, (\d+)\},)RX");
+    std::smatch m;
+    REQUIRE(std::regex_search(schema, m, row));
+    CHECK(reader.find(", " + m[1].str() + ", " + m[2].str() + ")") != std::string::npos);
+    CHECK(reader.find("kDefault = " + m[3].str() + ";") != std::string::npos);
 }
 
 TEST_CASE("field of view is applied where the camera exists", "[settings]") {
