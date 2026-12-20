@@ -3,16 +3,19 @@
 #include <cassert>
 #include <iomanip>
 #include <iostream>
+#include <string_view>
 
 using namespace wowee::xr;
 
-int main() {
+int main(int argc, char** argv) {
+    const bool stable = argc == 2 && std::string_view(argv[1]) == "--stable";
+    if (argc > 1 && !stable) return 2;
     const glm::vec3 pole = glm::normalize(glm::vec3(-0.35f, 0.6f, -1.0f));
     ElbowState arm;
     const glm::mat3 neutral(1.0f);
     const glm::vec3 origin(0);
     const auto check = [&](double t, glm::vec3 direction, float radius) {
-        const auto p = solveElbow(arm, t, 0, origin, direction, pole, 0.5f, radius, neutral);
+        const auto p = solveElbow(arm, t, 0, origin, direction, pole, 0.5f, radius, neutral, stable);
         assert(std::abs(glm::length(p - direction * 0.5f) - radius) < 1e-5f);
         assert(std::abs(glm::dot(arm.bend, direction)) < 1e-5f);
         return p;
@@ -41,7 +44,7 @@ int main() {
         const float radius = glm::length(e - s - axis * offset);
         const auto hint = glm::normalize(glm::vec3(-0.35f, side ? -0.6f : 0.6f, -1.0f));
         if (reset) state[side] = {};
-        const auto p = solveElbow(state[side], t, side, s, w, hint, offset, radius, hand);
+        const auto p = solveElbow(state[side], t, side, s, w, hint, offset, radius, hand, stable);
         assert(std::abs(glm::length(p - s) - glm::length(e - s)) < 1e-5f);
         assert(std::abs(glm::length(p - w) - glm::length(e - w)) < 1e-5f);
         std::cout << p.x << ' ' << p.y << ' ' << p.z << '\n';

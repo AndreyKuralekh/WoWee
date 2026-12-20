@@ -552,9 +552,21 @@ void Renderer::vrBeginViews() {
                 if (sweep) {
                     static const auto start = std::chrono::steady_clock::now();
                     const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
-                    const float roll = glm::radians(140.0f) * std::sin(t * 0.8f);
-                    wrist = glm::rotate(wrist, hand == 0 ? roll : -roll, glm::vec3(0, 0, 1));
-                    wrist[3].z -= 0.22f * (1.0f - std::cos(t * 0.55f));
+                    static const bool across = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", false)
+                                            && core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", false);
+                    if (across) {
+                        // Turn the knuckles towards each other with the backs up.
+                        const float side = hand == 0 ? -1.0f : 1.0f;
+                        const float yaw = glm::radians(95.0f + 25.0f * std::sin(t * 1.5f));
+                        wrist = glm::rotate(glm::mat4(1.0f), side * yaw, glm::vec3(0, 1, 0));
+                        // Leave room for elbow swivel instead of stretching to full reach.
+                        const float spread = 0.09f - 0.045f * std::sin(t * 1.5f);
+                        wrist[3] = glm::vec4(side * spread, -0.295f, -0.21f, 1.0f);
+                    } else {
+                        const float roll = glm::radians(140.0f) * std::sin(t * 0.8f);
+                        wrist = glm::rotate(wrist, hand == 0 ? roll : -roll, glm::vec3(0, 0, 1));
+                        wrist[3].z -= 0.22f * (1.0f - std::cos(t * 0.55f));
+                    }
                 }
             } else {
                 vrWristSeen_[hand] = false;

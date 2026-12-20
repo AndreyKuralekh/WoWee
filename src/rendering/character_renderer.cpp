@@ -2766,10 +2766,14 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         const glm::vec3 wrist = shoulder + along * reach;
         static const bool mobileElbow = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", false);
         if (mobileElbow) {
-            if (rig.swivel.time < 0.0) LOG_INFO("VR arm: mobile elbow active, side ", arm);
+            static const bool stabilize = core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", false);
+            if (rig.swivel.time < 0.0) {
+                LOG_INFO("VR arm: mobile elbow active, side ", arm);
+                if (stabilize) LOG_INFO("VR arm: stabilized elbow active, side ", arm);
+            }
             const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             elbow = xr::solveElbow(rig.swivel, now, arm, shoulder, wrist, pole,
-                                   upperLength * cosine, upperLength * sine, instance.armReachTurn[arm]);
+                                   upperLength * cosine, upperLength * sine, instance.armReachTurn[arm], stabilize);
         }
 
         const glm::vec3 upperRest = (pF - pU) / a, foreRest = (pH - pF) / b;
