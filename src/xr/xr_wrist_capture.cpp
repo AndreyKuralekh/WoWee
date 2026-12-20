@@ -32,6 +32,7 @@ struct Capture {
     Clock::time_point start{}, next[2]{};
     std::string source[2];
     int records = 0;
+    int64_t displayTime = 0;
 
     ~Capture() { if (file) std::fclose(file); }
 
@@ -44,6 +45,7 @@ struct Capture {
 
     void write(Json row, Clock::time_point now) {
         row["version"] = 1;
+        if (displayTime) row["displayTime"] = displayTime;
         row["ms"] = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
         const auto line = row.dump(-1, ' ', false, Json::error_handler_t::replace) + "\n";
         if (std::fwrite(line.data(), 1, line.size(), file) != line.size() || std::fflush(file) != 0) {
@@ -65,6 +67,16 @@ Capture* capture() {
     return &data;
 }
 } // namespace
+
+int64_t wristCaptureFrame(int64_t displayTime) {
+    auto* c = capture();
+    if (!c) return -1;
+    std::lock_guard lock(c->mutex);
+    if (c->stopped) return 120'000'000;
+    c->displayTime = displayTime;
+    if (!c->file) return -1;
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - c->start).count();
+}
 
 void wristCaptureInput(int side, bool tracked, bool fake, bool controller) {
     auto* c = capture();

@@ -500,6 +500,7 @@ void XrSystem::endSession() {
 // frame and look at both halves of it in the window.
 void XrSystem::startFake() {
     fake_ = true;
+    bodyCapture_.open(XR_NULL_HANDLE, XR_NULL_SYSTEM_ID, XR_NULL_HANDLE, false, false, true);
     frame_ = std::make_unique<FrameData>();
     eyeWidth_ = 1344;
     eyeHeight_ = 1440;
@@ -827,6 +828,7 @@ void XrSystem::beginFrame() {
             return v && *v ? static_cast<float>(std::atof(v)) : 0.0f;
         }();
         updateCrouch(drop);
+        if (bodyCapture_.recording()) recordBodyFrame(0, nullptr);
         return;
     }
     if (instance_ == XR_NULL_HANDLE) return;
@@ -910,6 +912,14 @@ void XrSystem::beginFrame() {
     }
     xr::markBegin(xr::BeginPart::Locate);
     locateHands(f.displayTime);
+    if (bodyCapture_.recording()) {
+        XrPosef head = f.views[0].pose;
+        const auto& right = f.views[1].pose.position;
+        head.position.x = (head.position.x + right.x) * 0.5f;
+        head.position.y = (head.position.y + right.y) * 0.5f;
+        head.position.z = (head.position.z + right.z) * 0.5f;
+        recordBodyFrame(f.displayTime, &head);
+    }
     xr::markBegin(xr::BeginPart::Hands);
 
     // The pointer is the system's, and the system's is not in the picture;

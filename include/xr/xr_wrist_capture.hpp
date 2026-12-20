@@ -13,6 +13,10 @@ namespace wowee::xr {
 // source changes at the input site, independently of the IK result.
 void wristCaptureInput(int side, bool tracked, bool fake, bool controller);
 
+// Tag wrist rows with the predicted display time, return microseconds from
+// the first in-world pose, or a negative value before recording starts.
+int64_t wristCaptureFrame(int64_t displayTime);
+
 struct WristSample {
     int side, upper, fore, hand;
     float stretch;

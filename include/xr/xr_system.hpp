@@ -31,6 +31,7 @@
  */
 
 #include "xr/xr_controls.hpp"
+#include "xr/xr_body_capture.hpp"
 #include "xr/xr_hands.hpp"
 #include <glm/glm.hpp>
 #include <openxr/openxr.h>
@@ -624,6 +625,7 @@ private:
     void createHandTrackers();
     void destroyHandTrackers();
     void locateHands(XrTime time);
+    void recordBodyFrame(XrTime time, const XrPosef* head);
     void placeHands(const glm::mat4& trackingToWorld);
     void beginSession();
     void endSession();
@@ -710,6 +712,9 @@ private:
     std::chrono::steady_clock::time_point windowsMoved_{};
     struct HandData;
     HandData* hands_ = nullptr;  // null without hand tracking
+    BodyCapture bodyCapture_;
+    bool bodyExtension_ = false;
+    bool fidelityExtension_ = false;
     HandPoses handsInWorld_;
     /// Yards of the world to a metre of the room.
     [[nodiscard]] float yardsPerMetre() const { return 1.0f / (0.9144f * worldScale_); }
