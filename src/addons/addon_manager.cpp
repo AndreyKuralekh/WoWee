@@ -1745,6 +1745,15 @@ void AddonManager::saveAllSavedVariables() {
     // the way out of the process would write every one of those files from a
     // state that never loaded them.
     if (!addonsLoaded_) return;
+#ifdef WOWEE_VR
+    // The capture profile is disposable, but SavedVariables live next to
+    // the addons in the original installation. Keep their reads intact.
+    if (const char* path = std::getenv("WOWEE_VR_WRIST_CAPTURE"); path && *path) {
+        // record-wrist.ps1 also checks this marker before starting a build.
+        LOG_INFO("VR wrist capture: skipping addon SavedVariables");
+        return;
+    }
+#endif
     for (const auto& addon : addons_) {
         auto savedVars = addon.getSavedVariables();
         if (!savedVars.empty()) {
