@@ -16,6 +16,9 @@
  */
 #include <atomic>
 #include "rendering/character_renderer.hpp"
+#ifdef WOWEE_VR
+#include "xr/xr_wrist_capture.hpp"
+#endif
 #include "rendering/m2_renderer.hpp"
 #include "rendering/pom_quality.hpp"
 #include "rendering/shadow_params.hpp"
@@ -2880,6 +2883,10 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
             const glm::mat4& from = parent == upper ? upperPlain : parent == fore ? forePlain : m[parent];
             m[i] = from * instance.boneLocals[i];
         }
+        xr::captureWristPose({arm, upper, fore, hand, stretch, shoulder, elbow, wrist,
+                              instance.armReachAt[arm], foreTurn, handTurn, instance.armReachTurn[arm],
+                              instance.cachedModel->data, instance.activeGeosets, rig.descendants,
+                              m, instance.boneLocals});
     }
 }
 #endif

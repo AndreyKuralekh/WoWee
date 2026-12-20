@@ -29,6 +29,7 @@
 #include "rendering/vk_utils.hpp"
 #include "xr/xr_glow.hpp"
 #include "xr/xr_hands.hpp"
+#include "xr/xr_wrist_capture.hpp"
 #include "xr/xr_system.hpp"
 
 #include <SDL3/SDL.h>
@@ -539,12 +540,22 @@ void Renderer::vrBeginViews() {
         for (int hand = 0; hand < 2; ++hand) {
             glm::mat4 wrist(1.0f);
             constexpr uint32_t kWristJoint = 1;
+            xr::wristCaptureInput(hand, hands.tracked[hand], hands.fake, hands.onController[hand]);
             if (hands.tracked[hand]) {
                 wrist = hands.joint[hand][kWristJoint];
             } else if (hands.fake) {
                 // Palms facing, as round a controller: the backs of the hands out.
                 wrist = glm::rotate(glm::mat4(1.0f), glm::radians(hand == 0 ? 90.0f : -90.0f), glm::vec3(0, 0, 1));
                 wrist[3] = glm::vec4(hand == 0 ? -0.2f : 0.2f, -0.3f, -0.2f, 1.0f);
+                // Repeatable roll and reach exercise for the offline capture pipeline only.
+                static const bool sweep = core::envFlagEnabled("WOWEE_VR_WRIST_SWEEP");
+                if (sweep) {
+                    static const auto start = std::chrono::steady_clock::now();
+                    const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+                    const float roll = glm::radians(140.0f) * std::sin(t * 0.8f);
+                    wrist = glm::rotate(wrist, hand == 0 ? roll : -roll, glm::vec3(0, 0, 1));
+                    wrist[3].z -= 0.22f * (1.0f - std::cos(t * 0.55f));
+                }
             } else {
                 vrWristSeen_[hand] = false;
                 continue;
