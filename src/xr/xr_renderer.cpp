@@ -327,8 +327,8 @@ void Renderer::vrBeginViews() {
     if (characterRenderer && characterInstanceId) {
         characterRenderer->setInstanceHeadless(characterInstanceId, false);
         if (vrBodyShown_) {
-            characterRenderer->setInstanceArmReach(characterInstanceId, 0, false);
-            characterRenderer->setInstanceArmReach(characterInstanceId, 1, false);
+            characterRenderer->setInstanceArmReach(characterInstanceId, 0, CharacterRenderer::ArmInput::ClearFrame);
+            characterRenderer->setInstanceArmReach(characterInstanceId, 1, CharacterRenderer::ArmInput::ClearFrame);
         }
     }
     vrBodyShown_ = false;
@@ -691,7 +691,12 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
     // Seated, the eyes are lower (vrSeatedEyeDrop_), and the wrists are held from them.
     const glm::vec3 eyes = characterPosition + glm::vec3(0.0f, 0.0f, cameraController->followedEyeHeight() - vrSeatedEyeDrop_);
     for (int hand = 0; hand < 2; ++hand) {
-        characterRenderer->setInstanceArmReach(characterInstanceId, hand, vrWristSeen_[hand],
+        using Input = CharacterRenderer::ArmInput;
+        const auto& hands = xr::system().handsInWorld();
+        const Input input = !vrWristSeen_[hand] ? Input::Lost :
+                            !hands.tracked[hand] ? Input::Fake :
+                            hands.onController[hand] ? Input::Controller : Input::Tracked;
+        characterRenderer->setInstanceArmReach(characterInstanceId, hand, input,
                                                eyes + vrWristOffset_[hand], vrWristTurn_[hand], vrFingerBend_[hand],
                                                vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr);
     }

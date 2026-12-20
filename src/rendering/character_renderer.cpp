@@ -2737,7 +2737,7 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
     auto& posed = instance.reachRig->posed;
     for (int arm = 0; arm < 2; ++arm) {
         if (!instance.armReach[arm]) continue;
-        const auto& rig = instance.reachRig->arms[arm];
+        auto& rig = instance.reachRig->arms[arm];
         const int upper = rig.upper, fore = rig.fore, hand = rig.hand;
         if (upper < 0 || fore < 0 || hand < 0) continue;
 
@@ -2762,8 +2762,15 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         const glm::vec3 pole = glm::normalize(glm::vec3(-0.35f, arm == 0 ? 0.6f : -0.6f, -1.0f));
         glm::vec3 bend = pole - along * glm::dot(pole, along);
         bend = glm::length(bend) > 1e-4f ? glm::normalize(bend) : glm::vec3(0.0f, 0.0f, -1.0f);
-        const glm::vec3 elbow = shoulder + along * (upperLength * cosine) + bend * (upperLength * sine);
+        glm::vec3 elbow = shoulder + along * (upperLength * cosine) + bend * (upperLength * sine);
         const glm::vec3 wrist = shoulder + along * reach;
+        static const bool mobileElbow = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", false);
+        if (mobileElbow) {
+            if (rig.swivel.time < 0.0) LOG_INFO("VR arm: mobile elbow active, side ", arm);
+            const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            elbow = xr::solveElbow(rig.swivel, now, arm, shoulder, wrist, pole,
+                                   upperLength * cosine, upperLength * sine, instance.armReachTurn[arm]);
+        }
 
         const glm::vec3 upperRest = (pF - pU) / a, foreRest = (pH - pF) / b;
         const glm::mat3 upperNow = turnOf(m[upper]), foreNow = turnOf(m[fore]);
@@ -4442,12 +4449,18 @@ void CharacterRenderer::setInstanceArmsOnly(uint32_t instanceId, bool armsOnly) 
     }
 }
 
-void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, bool reach, const glm::vec3& wrist,
+void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInput input, const glm::vec3& wrist,
                                              const glm::mat3& wristTurn, const float* fingerBend,
                                              const glm::vec3* thumbAim) {
     auto it = instances.find(instanceId);
     if (it == instances.end() || arm < 0 || arm > 1) return;
     CharacterInstance& instance = it->second;
+    // The unconditional reset before each frame is not a tracking loss.
+    if (input != ArmInput::ClearFrame && instance.armInput[arm] != input) {
+        if (instance.reachRig) instance.reachRig->arms[arm].swivel = {};
+        instance.armInput[arm] = input;
+    }
+    const bool reach = input != ArmInput::ClearFrame && input != ArmInput::Lost;
     instance.armReach[arm] = reach;
     instance.armFingers[arm] = reach && fingerBend;
     if (!reach) return;

@@ -4,6 +4,9 @@
 #include "rendering/shadow_params.hpp"
 #include "rendering/room_light.hpp"
 #include "rendering/spawn_fade.hpp"
+#ifdef WOWEE_VR
+#include "xr/xr_elbow.hpp"
+#endif
 
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/blp_loader.hpp"
@@ -164,7 +167,8 @@ public:
     /// `thumbAim`, where there is one, is two directions in the wrist's own
     /// axes - the thumb's metacarpal and proximal phalanx - which the thumb's
     /// two bones are turned to instead of being bent.
-    void setInstanceArmReach(uint32_t instanceId, int arm, bool reach, const glm::vec3& wrist = glm::vec3(0.0f),
+    enum class ArmInput { ClearFrame, Lost, Controller, Tracked, Fake };
+    void setInstanceArmReach(uint32_t instanceId, int arm, ArmInput input, const glm::vec3& wrist = glm::vec3(0.0f),
                              const glm::mat3& wristTurn = glm::mat3(1.0f), const float* fingerBend = nullptr,
                              const glm::vec3* thumbAim = nullptr);
     /// Draws only the instance's forearms and hands, and of what hangs from
@@ -316,6 +320,7 @@ private:
             int thumbTip = -1;
             int fingerCount = 0;
             glm::mat3 wristBasis{1.0f};
+            xr::ElbowState swivel;
             std::vector<int> descendants;
         } arms[2];
         std::vector<uint8_t> posed;
@@ -344,6 +349,7 @@ private:
         bool headless = false;  // see setInstanceHeadless
         // See setInstanceArmReach; the wrist in the model's own space.
         bool armReach[2] = {false, false};
+        ArmInput armInput[2] = {ArmInput::Lost, ArmInput::Lost};
         std::unique_ptr<ReachRig> reachRig;
         bool armsOnly = false;  // see setInstanceArmsOnly
         glm::vec3 armReachAt[2] = {glm::vec3(0.0f), glm::vec3(0.0f)};
