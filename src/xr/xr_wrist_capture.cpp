@@ -104,6 +104,7 @@ void captureWristPose(const WristSample& s) {
     c->next[side] = now + std::chrono::milliseconds(66);
     Json skin = Json::object(), locals = Json::object();
     skin[std::to_string(s.upper)] = rows(s.skin[s.upper]);
+    if (s.clavicle >= 0) skin[std::to_string(s.clavicle)] = rows(s.skin[s.clavicle]);
     for (int i : s.descendants) {
         skin[std::to_string(i)] = rows(s.skin[i]);
         if (s.model.bones[i].parentBone == s.fore) locals[std::to_string(i)] = rows(s.locals[i]);
@@ -111,6 +112,8 @@ void captureWristPose(const WristSample& s) {
     c->write({{"event","pose"}, {"side",side}, {"source",c->source[side]},
               {"vertices",s.model.vertices.size()}, {"bones",s.model.bones.size()},
               {"chain",{s.upper,s.fore,s.hand}}, {"geosets",s.geosets},
+              {"baseShoulder",point(s.baseShoulder)}, {"collarVector",point(s.collarVector)},
+              {"clavicle",s.clavicle},
               {"shoulder",point(s.shoulder)}, {"elbow",point(s.elbow)},
               {"wrist",point(s.wrist)}, {"target",point(s.target)}, {"stretch",s.stretch},
               {"foreTurn",rows(s.foreTurn)}, {"handTurn",rows(s.handTurn)},

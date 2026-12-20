@@ -2675,6 +2675,15 @@ CharacterRenderer::ReachRig::ReachRig(const pipeline::M2Model& model) : posed(mo
     for (int arm = 0; arm < 2; ++arm) {
         auto& rig = arms[arm];
         if (!findArm(model, arm, rig.upper, rig.fore, rig.hand)) continue;
+        // Only rotate a dedicated left/right shoulder key bone. Never move
+        // a shared spine parent or leave an unrelated branch behind.
+        const int parentBone = bones[rig.upper].parentBone;
+        if (parentBone >= 0 && parentBone < rig.upper && bones[parentBone].keyBoneId == 2 + arm &&
+            std::count_if(bones.begin(), bones.end(), [parentBone](const auto& b) {
+                return b.parentBone == parentBone;
+            }) == 1) {
+            rig.clavicle = parentBone;
+        }
         const int hand = rig.hand;
         glm::vec3 fingers(0.0f);
         int found = 0;
@@ -2744,7 +2753,29 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         const glm::vec3 pU = bones[upper].pivot, pF = bones[fore].pivot, pH = bones[hand].pivot;
         const float a = glm::length(pF - pU), b = glm::length(pH - pF);
         if (a < 1e-4f || b < 1e-4f) continue;
-        const glm::vec3 shoulder(m[upper] * glm::vec4(pU, 1.0f));
+        const glm::vec3 baseShoulder(m[upper] * glm::vec4(pU, 1.0f));
+        glm::vec3 shoulder = baseShoulder, collarVector(0.0f);
+        static const bool mobileElbow = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", false);
+        static const bool stabilize = core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", false);
+        static const bool mobileShoulder = core::envFlagEnabled("WOWEE_VR_MOBILE_SHOULDER", false);
+        const double now = mobileElbow ?
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0.0;
+        if (rig.clavicle >= 0) {
+            auto& matrix = m[rig.clavicle];
+            const glm::vec3 pivot = bones[rig.clavicle].pivot;
+            const glm::vec3 root(matrix * glm::vec4(pivot, 1.0f));
+            collarVector = baseShoulder - root;
+            if (mobileElbow && stabilize && mobileShoulder) {
+                const bool starting = rig.shoulder.time < 0.0;
+                const glm::mat3 turn = xr::shoulderTurn(rig.shoulder, now, arm, collarVector,
+                    instance.armReachAt[arm] - baseShoulder, a + b, instance.armReachTurn[arm]);
+                if (rig.shoulder.time >= 0.0) {
+                    if (starting) LOG_INFO("VR arm: mobile shoulder active, side ", arm, ", bone ", rig.clavicle);
+                    shoulder += turn * collarVector - collarVector;
+                    matrix = boneAt(root, turn, glm::mat3(matrix), pivot);
+                }
+            }
+        }
         const glm::vec3 toWrist = instance.armReachAt[arm] - shoulder;
         const float d = glm::length(toWrist);
         if (d < 1e-4f) continue;
@@ -2764,14 +2795,11 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         bend = glm::length(bend) > 1e-4f ? glm::normalize(bend) : glm::vec3(0.0f, 0.0f, -1.0f);
         glm::vec3 elbow = shoulder + along * (upperLength * cosine) + bend * (upperLength * sine);
         const glm::vec3 wrist = shoulder + along * reach;
-        static const bool mobileElbow = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", false);
         if (mobileElbow) {
-            static const bool stabilize = core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", false);
             if (rig.swivel.time < 0.0) {
                 LOG_INFO("VR arm: mobile elbow active, side ", arm);
                 if (stabilize) LOG_INFO("VR arm: stabilized elbow active, side ", arm);
             }
-            const double now = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
             elbow = xr::solveElbow(rig.swivel, now, arm, shoulder, wrist, pole,
                                    upperLength * cosine, upperLength * sine, instance.armReachTurn[arm], stabilize);
         }
@@ -2897,7 +2925,7 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         xr::captureWristPose({arm, upper, fore, hand, stretch, shoulder, elbow, wrist,
                               instance.armReachAt[arm], foreTurn, handTurn, instance.armReachTurn[arm],
                               instance.cachedModel->data, instance.activeGeosets, rig.descendants,
-                              m, instance.boneLocals});
+                              m, instance.boneLocals, baseShoulder, collarVector, rig.clavicle});
     }
 }
 #endif
@@ -4461,7 +4489,10 @@ void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInp
     CharacterInstance& instance = it->second;
     // The unconditional reset before each frame is not a tracking loss.
     if (input != ArmInput::ClearFrame && instance.armInput[arm] != input) {
-        if (instance.reachRig) instance.reachRig->arms[arm].swivel = {};
+        if (instance.reachRig) {
+            instance.reachRig->arms[arm].swivel = {};
+            instance.reachRig->arms[arm].shoulder = {};
+        }
         instance.armInput[arm] = input;
     }
     const bool reach = input != ArmInput::ClearFrame && input != ArmInput::Lost;

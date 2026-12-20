@@ -6,6 +6,7 @@
 #include "rendering/spawn_fade.hpp"
 #ifdef WOWEE_VR
 #include "xr/xr_elbow.hpp"
+#include "xr/xr_shoulder.hpp"
 #endif
 
 #include "pipeline/m2_loader.hpp"
@@ -321,6 +322,8 @@ private:
             int fingerCount = 0;
             glm::mat3 wristBasis{1.0f};
             xr::ElbowState swivel;
+            int clavicle = -1;
+            xr::ShoulderState shoulder;
             std::vector<int> descendants;
         } arms[2];
         std::vector<uint8_t> posed;

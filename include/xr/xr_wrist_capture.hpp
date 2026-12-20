@@ -23,6 +23,8 @@ struct WristSample {
     const std::vector<int>& descendants;
     const std::vector<glm::mat4>& skin;
     const std::vector<glm::mat4>& locals;
+    glm::vec3 baseShoulder, collarVector;
+    int clavicle;
 };
 
 void captureWristPose(const WristSample& sample);
