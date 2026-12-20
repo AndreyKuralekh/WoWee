@@ -7,6 +7,7 @@
 #ifdef WOWEE_VR
 #include "xr/xr_elbow.hpp"
 #include "xr/xr_shoulder.hpp"
+#include "xr/xr_wrist_twist.hpp"
 #endif
 
 #include "pipeline/m2_loader.hpp"
@@ -314,6 +315,9 @@ private:
     // for the lifetime of the instance, while the wrist targets change.
     struct ReachRig {
         explicit ReachRig(const pipeline::M2Model& model);
+        bool uploadTwist(void* mapped) const;
+        bool twistEnabled = false;
+        xr::TwistPalette twist[2];
         struct Arm {
             int upper = -1, fore = -1, hand = -1;
             int first[5] = {-1, -1, -1, -1, -1};
@@ -324,6 +328,7 @@ private:
             xr::ElbowState swivel;
             int clavicle = -1;
             xr::ShoulderState shoulder;
+            xr::TwistHistory roll;
             std::vector<int> descendants;
         } arms[2];
         std::vector<uint8_t> posed;

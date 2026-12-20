@@ -1,0 +1,28 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define MAX_BONES 240u
+struct Pose { mat4 palette[240]; mat4 vertex[320]; };
+layout(std430, binding=0) buffer Cases { Pose cases[]; };
+#define bones cases[gl_WorkGroupID.x].palette
+#include "../assets/shaders/character_twist.glsli"
+
+layout(local_size_x=64) in;
+void main() {
+    for (uint i=gl_LocalInvocationID.x; i<320u; i+=64u) {
+        mat4 v = cases[gl_WorkGroupID.x].vertex[i];
+        if (v[0].w == 0.0) continue;
+        vec4 w = v[1];
+        uvec4 b = uvec4(v[2]);
+        mat4 skin = bones[b.x]*w.x + bones[b.y]*w.y + bones[b.z]*w.z + bones[b.w]*w.w;
+        vec3 pos = (skin*v[0]).xyz;
+        mat3 jac = mat3(skin);
+        bool changed = applyWristTwist(v[0].xyz, b, w, pos, jac);
+        float det = determinant(jac);
+        if (changed && abs(det)>1e-6) {
+            mat3 normal = transpose(inverse(jac));
+            for (int j=0; j<3; ++j)
+                if (any(isnan(normal[j])) || any(isinf(normal[j]))) pos.x = 1000.0;
+        }
+        cases[gl_WorkGroupID.x].vertex[i][0] = vec4(pos, det);
+    }
+}

@@ -2599,6 +2599,9 @@ void CharacterRenderer::calculateBoneMatrices(CharacterInstance& instance) {
     // same fault. tools/bounded_log_check.py reports it.
     if (diagFrames < 3) diagFrames++;
 #ifdef WOWEE_VR
+    if (instance.reachRig) {
+        for (auto& t : instance.reachRig->twist) t.params = glm::mat4(0.0f);
+    }
     if (reaching) reachArms(instance);
 #endif
 }
@@ -2727,6 +2730,28 @@ CharacterRenderer::ReachRig::ReachRig(const pipeline::M2Model& model) : posed(mo
         LOG_INFO("VR body: ", arm == 0 ? "left" : "right", " arm bones ", rig.upper, " ",
                  rig.fore, " ", hand, ", ", found, " finger key bones under the hand");
     }
+    if (!core::envFlagEnabled("WOWEE_VR_WRIST_TWIST", false)) return;
+    // The prototype is calibrated for the captured HumanFemale HD rig only.
+    if (n != 219 || model.vertices.size() != 17157) return;
+    for (int arm = 0; arm < 2; ++arm) {
+        const auto& rig = arms[arm];
+        const auto ids = xr::kTwistBones[arm];
+        if (rig.upper != ids.upper || rig.fore != ids.fore || rig.hand != ids.hand ||
+            bones[ids.half].parentBone != ids.fore || bones[ids.end].parentBone != ids.fore) return;
+        const auto& e = bones[ids.fore].pivot;
+        const auto& w = bones[ids.hand].pivot;
+        if (glm::length(bones[ids.half].pivot - .5f * (e + w)) > 1e-5f ||
+            glm::length(bones[ids.end].pivot - w) > 1e-5f) return;
+    }
+    twistEnabled = true;
+    LOG_INFO("VR wrist twist: matched HumanFemale rig");
+}
+
+bool CharacterRenderer::ReachRig::uploadTwist(void* mapped) const {
+    static_assert(xr::kTwistFirst + 8 == MAX_BONES);
+    if (!mapped || !twistEnabled || !(twist[0].params[0].w || twist[1].params[0].w)) return false;
+    std::memcpy(static_cast<char*>(mapped) + xr::kTwistFirst * sizeof(glm::mat4), twist, sizeof(twist));
+    return true;
 }
 
 // Each reaching arm posed after its animation: the upper arm and the forearm
@@ -2921,6 +2946,16 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
             const int parent = bones[i].parentBone;
             const glm::mat4& from = parent == upper ? upperPlain : parent == fore ? forePlain : m[parent];
             m[i] = from * instance.boneLocals[i];
+        }
+        if (instance.reachRig->twistEnabled) {
+            const double time = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const bool first = rig.roll.time < 0;
+            if (xr::makeTwistPalette(instance.reachRig->twist[arm], rig.roll, time,
+                    xr::kTwistBones[arm], pF, pH, elbow, stretch, upperTurn, foreTurn, handTurn,
+                    m.data(), instance.boneLocals.data()) && first) {
+                LOG_INFO("VR wrist twist: active, side ", arm);
+            }
         }
         xr::captureWristPose({arm, upper, fore, hand, stretch, shoulder, elbow, wrist,
                               instance.armReachAt[arm], foreTurn, handTurn, instance.armReachTurn[arm],
@@ -3168,7 +3203,12 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             : getModelMatrix(instance);
 
         // Push the model matrix and the room it stands in
-        const CharPush charPush{modelMat, instance.roomAmbient, instance.roomDirect, instance.roomToLight};
+        CharPush charPush{modelMat, instance.roomAmbient, instance.roomDirect, instance.roomToLight};
+        charPush.roomToLight.w = 0;
+#ifdef WOWEE_VR
+        if (instance.reachRig && instance.reachRig->uploadTwist(instance.boneMapped[frameIndex]))
+            charPush.roomToLight.w = 1;
+#endif
         vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(CharPush), &charPush);
 
@@ -4003,6 +4043,10 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
         currentTexSet = shadowParams_.set;
 
         ShadowPush push{.lightSpaceModel = lightSpaceMatrix * modelMat};
+#ifdef WOWEE_VR
+        if (inst.reachRig && inst.reachRig->uploadTwist(inst.boneMapped[frameIndex]))
+            push.sway.x = 1;
+#endif
         vkCmdPushConstants(cmd, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
                            0, sizeof(ShadowPush), &push);
 
@@ -4492,6 +4536,8 @@ void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInp
         if (instance.reachRig) {
             instance.reachRig->arms[arm].swivel = {};
             instance.reachRig->arms[arm].shoulder = {};
+            instance.reachRig->arms[arm].roll = {};
+            instance.reachRig->twist[arm].params = glm::mat4(0.0f);
         }
         instance.armInput[arm] = input;
     }

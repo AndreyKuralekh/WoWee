@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 #define MAX_BONES 240u  // must match CharacterRenderer::MAX_BONES
 
@@ -52,6 +53,8 @@ vec3 fallbackTangent(vec3 n) {
     return safeNormalize(cross(axis, n), vec3(1.0, 0.0, 0.0));
 }
 
+#include "character_twist.glsli"
+
 void main() {
     // Bone slots past the model's own count stay identity, so clamping keeps a
     // stray index harmless instead of reading past the buffer.
@@ -64,6 +67,14 @@ void main() {
     vec4 skinnedPos = skinMat * vec4(aPos, 1.0);
     vec3 skinnedNorm = mat3(skinMat) * aNormal;
     vec3 skinnedTan = mat3(skinMat) * aTangent.xyz;
+    if (push.roomToLight.w > 0.5) {
+        mat3 jac = mat3(skinMat);
+        if (applyWristTwist(aPos, bi, aBoneWeights, skinnedPos.xyz, jac)) {
+            if (abs(determinant(jac)) > 1e-6)
+                skinnedNorm = transpose(inverse(jac)) * aNormal;
+            skinnedTan = jac * aTangent.xyz;
+        }
+    }
 
     vec4 worldPos = push.model * skinnedPos;
     mat3 modelMat3 = mat3(push.model);
