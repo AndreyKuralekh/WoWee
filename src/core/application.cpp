@@ -28,6 +28,7 @@
 #include "xr/xr_server.hpp"
 #include "xr/xr_system.hpp"
 #include "xr/frame_waits.hpp"
+#include "audio/player_voice_manager.hpp"
 #endif
 #include "core/memory_monitor.hpp"
 #include "rendering/renderer.hpp"
@@ -2462,6 +2463,11 @@ void Application::reloadExpansionData() {
                                                   std::filesystem::exists(assetManifest)
             ? assetProfile->dataPath
             : baseDataPath;
+#ifdef WOWEE_VR
+        if (desiredAssetPath != assetManager->getDataPath() && audioCoordinator_) {
+            if (auto* voice = audioCoordinator_->getPlayerVoiceManager()) voice->drainVoice();
+        }
+#endif
         if (desiredAssetPath != assetManager->getDataPath() &&
             assetManager->switchDataPath(desiredAssetPath) &&
             desiredAssetPath != baseDataPath) {

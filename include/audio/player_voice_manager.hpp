@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <random>
 #include <chrono>
+#ifdef WOWEE_VR
+#include "xr/xr_error_voice.hpp"
+#endif
 
 namespace wowee {
 namespace pipeline { class AssetManager; }
@@ -65,7 +68,12 @@ public:
     bool initialize(pipeline::AssetManager* assets);
     void shutdown();
 
-    void setEnabled(bool enabled) { enabled_ = enabled; }
+    void setEnabled(bool enabled) {
+        enabled_ = enabled;
+#ifdef WOWEE_VR
+        if (!enabled) errorVoice_.cancel();
+#endif
+    }
     [[nodiscard]] bool isEnabled() const { return enabled_; }
 
     void setVolumeScale(float scale);
@@ -74,8 +82,17 @@ public:
     /// Play a spoken error response for the player's race/gender.
     /// raceId: game Race enum value (1=Human .. 11=Draenei); gender: 0=male, 1=female
     void playError(PlayerErrorSpeech type, uint8_t raceId, uint8_t gender);
+#ifdef WOWEE_VR
+    bool hasPendingVoice() const { return errorVoice_.pending(); }
+    void updateVoice(uint8_t raceId, uint8_t gender);
+    void drainVoice() { errorVoice_.drain(); }
+#endif
 
 private:
+#ifdef WOWEE_VR
+    xr::ErrorVoice errorVoice_;
+    bool asyncVoice_ = false;
+#endif
     struct SpeechSample {
         std::string path;
         std::vector<uint8_t> data;
