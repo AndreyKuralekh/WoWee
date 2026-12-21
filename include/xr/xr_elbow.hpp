@@ -11,13 +11,16 @@ namespace wowee::xr {
 struct ElbowState {
     glm::vec3 bend{0.0f};
     double time = -1.0;
+    glm::vec3 wrist{0.0f};
+    glm::mat3 hand{1.0f};
 };
 
 // Choose a point on the two-bone IK circle. Only swivel is free: preserve
 // the reached wrist, hand rotation, shoulder and both stretched lengths.
 inline glm::vec3 solveElbow(ElbowState& state, double now, int side,
                             glm::vec3 shoulder, glm::vec3 wrist, glm::vec3 pole,
-                            float offset, float radius, const glm::mat3& hand, bool stabilize = false) {
+                            float offset, float radius, const glm::mat3& hand, bool stabilize = false,
+                            bool quietElbow = false) {
     const glm::vec3 axis = glm::normalize(wrist - shoulder);
     const glm::vec3 center = shoulder + axis * offset;
     const float fore = glm::length(glm::vec2(glm::length(wrist - shoulder) - offset, radius));
@@ -94,16 +97,46 @@ inline glm::vec3 solveElbow(ElbowState& state, double now, int side,
                 swivel = candidate;
             }
         };
-        float step = glm::radians(10.0f);
+        const float step = glm::radians(10.0f);
         for (int i = -18; i < 18; ++i) consider(step * static_cast<float>(i));
-        for (int i = 0; i < 6; ++i) {
-            step *= 0.5f;
-            const float mid = swivel;
-            consider(mid - step);
-            consider(mid + step);
-        }
+        const auto refine = [&]() {
+            float delta = step;
+            for (int i = 0; i < 6; ++i) {
+                delta *= 0.5f;
+                const float mid = swivel;
+                consider(mid - delta);
+                consider(mid + delta);
+            }
+        };
+        refine();
         if (follow) {
             const float dt = static_cast<float>(elapsed);
+            if (quietElbow && stabilize && side == 0 && std::abs(swivel) > glm::radians(45.0f)
+                && glm::length(wrist - state.wrist) < 0.20f * fore * dt) {
+                // Frobenius distance is approximately sqrt(2) times the turn in radians.
+                const glm::mat3 d = hand - state.hand;
+                const float rotation = glm::dot(d[0], d[0]) + glm::dot(d[1], d[1]) + glm::dot(d[2], d[2]);
+                const float limit = glm::radians(30.0f) * dt;
+                if (rotation < 2.0f * limit * limit) {
+                    // Compare two refined minima. Crossing a worse wrist pose
+                    // needs a clear gain, with no timer or extra motion filter.
+                    const float farAngle = swivel, farCost = best;
+                    swivel = 0.0f;
+                    best = cost(0.0f);
+                    consider(-step);
+                    consider(step);
+                    refine();
+                    float nearStrain, midStrain, farStrain;
+                    cost(swivel, &nearStrain);
+                    cost(0.5f * farAngle, &midStrain);
+                    cost(farAngle, &farStrain);
+                    // Leave mild bends and transitions into a comfortable
+                    // pose alone. Unit strain is about 44 degrees ulnar.
+                    const float barrier = midStrain - std::max(nearStrain, farStrain);
+                    if (midStrain < 1.0f || farStrain < 0.12f || barrier <= 0.0f ||
+                        best - farCost > std::min(0.35f, 0.25f * barrier)) swivel = farAngle;
+                }
+            }
             float speed = 270.0f;
             if (across > 0.0f) {
                 // Avoid chasing alternate, equally strained solutions across
@@ -117,7 +150,7 @@ inline glm::vec3 solveElbow(ElbowState& state, double now, int side,
             swivel = std::clamp(swivel * (1.0f - std::exp(-dt / 0.045f)), -limit, limit);
         }
     }
-    state = {turn(swivel), now};
+    state = {turn(swivel), now, wrist, hand};
     return center + radius * state.bend;
 }
 

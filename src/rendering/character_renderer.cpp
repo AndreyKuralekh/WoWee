@@ -2825,6 +2825,7 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         glm::vec3 shoulder = baseShoulder, collarVector(0.0f);
         static const bool mobileElbow = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", false);
         static const bool stabilize = core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", false);
+        static const bool quietElbow = core::envFlagEnabled("WOWEE_VR_QUIET_ELBOW", false);
         static const bool mobileShoulder = core::envFlagEnabled("WOWEE_VR_MOBILE_SHOULDER", false);
         const double now = mobileElbow ?
             std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0.0;
@@ -2867,9 +2868,11 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
             if (rig.swivel.time < 0.0) {
                 LOG_INFO("VR arm: mobile elbow active, side ", arm);
                 if (stabilize) LOG_INFO("VR arm: stabilized elbow active, side ", arm);
+                if (stabilize && quietElbow && arm == 0) LOG_INFO("VR arm: quiet elbow active, side ", arm);
             }
             elbow = xr::solveElbow(rig.swivel, now, arm, shoulder, wrist, pole,
-                                   upperLength * cosine, upperLength * sine, instance.armReachTurn[arm], stabilize);
+                                   upperLength * cosine, upperLength * sine, instance.armReachTurn[arm],
+                                   stabilize, quietElbow);
         }
 
         const glm::vec3 upperRest = (pF - pU) / a, foreRest = (pH - pF) / b;
