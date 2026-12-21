@@ -541,8 +541,7 @@ private:
     static const char* vrEyeMark(uint32_t eye, uint32_t stage);
     bool vrLastHeadView(glm::vec3& position, glm::mat4& viewProjection) const;
     void vrPlaceBody(float torsoYawDeg);
-    bool vrBodyShift(glm::vec2& by) const;
-    static glm::vec2 vrBodyOffsetWithin(glm::vec2 offset);
+    bool vrBodyShift(glm::vec2& by, glm::vec2* neckTarget = nullptr) const;
     void vrSettleBody();
     bool vrFogForEyes(float density, float layerBase);
     void vrBuildFogForEye(uint32_t eye);

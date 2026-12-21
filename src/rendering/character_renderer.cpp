@@ -2691,6 +2691,9 @@ bool findArm(const pipeline::M2Model& model, int arm, int& upper, int& fore, int
 CharacterRenderer::ReachRig::ReachRig(const pipeline::M2Model& model) : posed(model.bones.size()) {
     const auto& bones = model.bones;
     const int n = static_cast<int>(bones.size());
+    for (int i = 0; i < n; ++i) {
+        if (bones[i].keyBoneId == kKeyBoneHead) { head = i; break; }
+    }
     const auto firstChild = [&](int parent) {
         if (parent >= 0) {
             for (int i = parent + 1; i < n; ++i)
@@ -2793,8 +2796,24 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
     if (static_cast<int>(instance.boneLocals.size()) != n || bones.size() != m.size()) return;
     if (!instance.reachRig) instance.reachRig = std::make_unique<ReachRig>(instance.cachedModel->data);
     auto& posed = instance.reachRig->posed;
+    // vrSettleBody will translate the whole posed model to put its animated
+    // neck behind the eyes. Anticipate only the animation part, keeping the
+    // same head sample as the targets. Never accumulate this on armReachAt.
+    glm::vec3 shift(0.0f);
+    const int head = instance.reachRig->head;
+    if (instance.anchorWrists && head >= 0 && !instance.hasOverrideModelMatrix) {
+        const auto& placement = instance.armPlacement;
+        const glm::mat4 model = getModelMatrix(instance);
+        const glm::vec2 neck(model * m[head] * glm::vec4(bones[head].pivot, 1.0f));
+        const glm::vec2 by = placement.neckTarget - neck;
+        const glm::vec2 after = ArmPlacement::within(placement.bodyOffset + by);
+        shift = glm::inverse(glm::mat3(model)) * glm::vec3(after - placement.bodyOffset, 0.0f);
+        static const bool logged = [] { LOG_INFO("VR wrist anchor: active"); return true; }();
+        (void)logged;
+    }
     for (int arm = 0; arm < 2; ++arm) {
         if (!instance.armReach[arm]) continue;
+        const glm::vec3 target = instance.armReachAt[arm] - shift;
         auto& rig = instance.reachRig->arms[arm];
         const int upper = rig.upper, fore = rig.fore, hand = rig.hand;
         if (upper < 0 || fore < 0 || hand < 0) continue;
@@ -2817,7 +2836,7 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
             if (mobileElbow && stabilize && mobileShoulder) {
                 const bool starting = rig.shoulder.time < 0.0;
                 const glm::mat3 turn = xr::shoulderTurn(rig.shoulder, now, arm, collarVector,
-                    instance.armReachAt[arm] - baseShoulder, a + b, instance.armReachTurn[arm]);
+                    target - baseShoulder, a + b, instance.armReachTurn[arm]);
                 if (rig.shoulder.time >= 0.0) {
                     if (starting) LOG_INFO("VR arm: mobile shoulder active, side ", arm, ", bone ", rig.clavicle);
                     shoulder += turn * collarVector - collarVector;
@@ -2825,7 +2844,7 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
                 }
             }
         }
-        const glm::vec3 toWrist = instance.armReachAt[arm] - shoulder;
+        const glm::vec3 toWrist = target - shoulder;
         const float d = glm::length(toWrist);
         if (d < 1e-4f) continue;
         const glm::vec3 along = toWrist / d;
@@ -2982,7 +3001,7 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
             }
         }
         xr::captureWristPose({arm, upper, fore, hand, stretch, shoulder, elbow, wrist,
-                              instance.armReachAt[arm], foreTurn, handTurn, instance.armReachTurn[arm],
+                              target, foreTurn, handTurn, instance.armReachTurn[arm],
                               instance.cachedModel->data, instance.activeGeosets, rig.descendants,
                               m, instance.boneLocals, baseShoulder, collarVector, rig.clavicle});
     }
@@ -4575,7 +4594,7 @@ void CharacterRenderer::setInstanceArmsOnly(uint32_t instanceId, bool armsOnly) 
 
 void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInput input, const glm::vec3& wrist,
                                              const glm::mat3& wristTurn, const float* fingerBend,
-                                             const glm::vec3* thumbAim) {
+                                             const glm::vec3* thumbAim, const ArmPlacement* placement) {
     auto it = instances.find(instanceId);
     if (it == instances.end() || arm < 0 || arm > 1) return;
     CharacterInstance& instance = it->second;
@@ -4593,6 +4612,8 @@ void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInp
     instance.armReach[arm] = reach;
     instance.armFingers[arm] = reach && fingerBend;
     if (!reach) return;
+    instance.anchorWrists = placement != nullptr;
+    if (placement) instance.armPlacement = *placement;
     if (fingerBend) std::copy(fingerBend, fingerBend + 10, instance.armFingerBend[arm]);
     instance.armThumbAimed[arm] = thumbAim != nullptr;
     if (thumbAim) {

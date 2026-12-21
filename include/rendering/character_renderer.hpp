@@ -170,9 +170,14 @@ public:
     /// axes - the thumb's metacarpal and proximal phalanx - which the thumb's
     /// two bones are turned to instead of being bent.
     enum class ArmInput { ClearFrame, Lost, Controller, Tracked, Fake };
+    struct ArmPlacement {
+        glm::vec2 neckTarget{0.0f};  // horizontal world position, same head sample as the wrists
+        glm::vec2 bodyOffset{0.0f};  // applied before animation
+        static glm::vec2 within(glm::vec2 offset);
+    };
     void setInstanceArmReach(uint32_t instanceId, int arm, ArmInput input, const glm::vec3& wrist = glm::vec3(0.0f),
                              const glm::mat3& wristTurn = glm::mat3(1.0f), const float* fingerBend = nullptr,
-                             const glm::vec3* thumbAim = nullptr);
+                             const glm::vec3* thumbAim = nullptr, const ArmPlacement* placement = nullptr);
     /// Draws only the instance's forearms and hands, and of what hangs from
     /// it only what the hands hold; it casts no shadow meanwhile.
     void setInstanceArmsOnly(uint32_t instanceId, bool armsOnly);
@@ -315,6 +320,7 @@ private:
     // for the lifetime of the instance, while the wrist targets change.
     struct ReachRig {
         explicit ReachRig(const pipeline::M2Model& model);
+        int head = -1;
         bool uploadTwist(void* mapped) const;
         bool twistEnabled = false;
         xr::TwistPalette twist[2];
@@ -361,6 +367,8 @@ private:
         std::unique_ptr<ReachRig> reachRig;
         bool armsOnly = false;  // see setInstanceArmsOnly
         unsigned stopProbeFrame = 0;  // fake wrists only, zero outside the probe
+        bool anchorWrists = false;
+        ArmPlacement armPlacement;
         glm::vec3 armReachAt[2] = {glm::vec3(0.0f), glm::vec3(0.0f)};
         glm::mat3 armReachTurn[2] = {glm::mat3(1.0f), glm::mat3(1.0f)};
         bool armFingers[2] = {false, false};

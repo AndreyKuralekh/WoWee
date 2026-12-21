@@ -696,14 +696,16 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
     characterRenderer->setInstanceRotation(characterInstanceId,
                                            glm::vec3(0.0f, 0.0f, glm::radians(cameraController->getYaw() - torsoYawDeg)));
     // The instance was stood on the character for this frame just before.
-    glm::vec2 by(0.0f);
-    if (!vrBodyShift(by)) return;
-    vrBodyOffset_ = vrBodyOffsetWithin(by);
+    glm::vec2 by(0.0f), neckTarget(0.0f);
+    if (!vrBodyShift(by, &neckTarget)) return;
+    vrBodyOffset_ = CharacterRenderer::ArmPlacement::within(by);
     characterRenderer->setInstancePosition(characterInstanceId, characterPosition + glm::vec3(vrBodyOffset_, 0.0f));
 
     // The arms reach for the player's own hands.
     // Seated, the eyes are lower (vrSeatedEyeDrop_), and the wrists are held from them.
     const glm::vec3 eyes = characterPosition + glm::vec3(0.0f, 0.0f, cameraController->followedEyeHeight() - vrSeatedEyeDrop_);
+    static const bool anchor = core::envFlagEnabled("WOWEE_VR_ANCHOR_WRISTS", false);
+    const CharacterRenderer::ArmPlacement placement{neckTarget, vrBodyOffset_};
     for (int hand = 0; hand < 2; ++hand) {
         using Input = CharacterRenderer::ArmInput;
         const auto& hands = xr::system().handsInWorld();
@@ -712,13 +714,14 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
                             hands.onController[hand] ? Input::Controller : Input::Tracked;
         characterRenderer->setInstanceArmReach(characterInstanceId, hand, input,
                                                eyes + vrWristOffset_[hand], vrWristTurn_[hand], vrFingerBend_[hand],
-                                               vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr);
+                                               vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr,
+                                               anchor ? &placement : nullptr);
     }
 }
 
 // How far the body has to move from where it stands now for its neck to be
 // behind the eyes.
-bool Renderer::vrBodyShift(glm::vec2& by) const {
+bool Renderer::vrBodyShift(glm::vec2& by, glm::vec2* neckTarget) const {
     constexpr int32_t kKeyBoneHead = 6;
     glm::vec3 neck(0.0f);
     if (!characterRenderer->getInstanceKeyBoneWorld(characterInstanceId, kKeyBoneHead, neck)) return false;
@@ -727,6 +730,7 @@ bool Renderer::vrBodyShift(glm::vec2& by) const {
     constexpr float kEyesForward = 0.09f;  // of the eye height
     const glm::vec2 wanted = glm::vec2(characterPosition) + vrHeadOffset_ -
                              vrHeadForward_ * (kEyesForward * cameraController->followedEyeHeight());
+    if (neckTarget) *neckTarget = wanted;
     by = wanted - glm::vec2(neck);
     return true;
 }
@@ -734,7 +738,7 @@ bool Renderer::vrBodyShift(glm::vec2& by) const {
 // The body's offset from the character, kept within a yard: a head further
 // off has gone through a wall or been recentred badly, and the body stays
 // with the character.
-glm::vec2 Renderer::vrBodyOffsetWithin(glm::vec2 offset) {
+glm::vec2 CharacterRenderer::ArmPlacement::within(glm::vec2 offset) {
     constexpr float kFurthest = 1.0f;
     const float away = glm::length(offset);
     return away > kFurthest ? offset * (kFurthest / away) : offset;
@@ -759,7 +763,7 @@ void Renderer::vrSettleBody() {
     }
     glm::vec2 by(0.0f);
     if (!vrBodyShift(by)) return;
-    const glm::vec2 offset = vrBodyOffsetWithin(vrBodyOffset_ + by);
+    const glm::vec2 offset = CharacterRenderer::ArmPlacement::within(vrBodyOffset_ + by);
     characterRenderer->nudgeInstance(characterInstanceId, glm::vec3(offset - vrBodyOffset_, 0.0f));
     vrBodyOffset_ = offset;
 }
