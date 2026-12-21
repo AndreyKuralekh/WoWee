@@ -28,6 +28,7 @@
 #include "xr/xr_server.hpp"
 #include "xr/xr_system.hpp"
 #include "xr/xr_chat_gate.hpp"
+#include "xr/xr_combat_hud.hpp"
 #include "xr/frame_waits.hpp"
 #include "audio/player_voice_manager.hpp"
 #endif
@@ -3820,12 +3821,97 @@ float swingReadiness(const game::GameHandler& game) {
     return now > last ? static_cast<float>(now - last) / speedMs : 0.0f;
 }
 
-// The rings round the wrists (TASK_04 step 3), as dots of light: blue round
-// the casting hand for the cast - filling with the server's cast, emptying
-// with a channel, and between casts the readiness of the spell in the glowing
-// frame, dim while it waits and bright once it can go - and red round the
-// other for the weapon's swing while auto-attacking, an estimate from its
-// speed and the last swing (the server does not say when the next is due).
+// Updated alongside the wrist effects, consumed by the shared OpenXR panel.
+// Never used by input, the strike gate, or the spell queue.
+xr::combat::Display combatDisplay;
+
+xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui, bool weaponOut) {
+    using namespace xr::combat;
+    Display d;
+    auto& vr = xr::system();
+    if (!game.isInWorld() || (!vr.sessionRunning() && !vr.fakeHeadset())) return d;
+    static const bool probe = envFlagEnabled("WOWEE_VR_UI_PROBE") && std::getenv("WOWEE_VR_WRIST_CAPTURE");
+    if (probe && vr.fakeHeadset()) {
+        static const auto start = std::chrono::steady_clock::now();
+        return sample(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+    }
+    const auto unit = [&](uint64_t id) {
+        return std::dynamic_pointer_cast<game::Unit>(game.getEntityManager().getEntity(id));
+    };
+    const auto self = unit(game.getPlayerGuid());
+    const auto guid = game.getTargetGuid();
+    const auto target = unit(guid);
+    if (target && guid != game.getPlayerGuid()) {
+        d.target = guid;
+        d.name = game::entityDisplayName(target);
+        if (target->getMaxHealth()) d.health = std::clamp(static_cast<float>(target->getHealth()) /
+                                                        static_cast<float>(target->getMaxHealth()), 0.0f, 1.0f);
+    }
+    const bool casting = game.isCasting() && !game.isRestoring();
+    if (!self || !vr.combatAllowed() ||
+        (!d.target && !casting && !game.isInCombat() && !game.isAutoAttacking() && !game.getStrikeTarget())) return d;
+    const auto distance = [&](const game::Unit& u) {
+        const auto& p = game.movementInfoRef();
+        return glm::distance(glm::vec3(p.x, p.y, p.z), glm::vec3(u.getLatestX(), u.getLatestY(), u.getLatestZ()));
+    };
+    const auto friendly = [&](const game::Unit& u) {
+        return !u.isHostile() && game.isFriendlyFaction(u.getFactionTemplate());
+    };
+    const auto attackable = [&](const game::Unit& u, uint64_t id) {
+        // The same exclusions as targeted melee spells. Neutral wildlife is valid.
+        constexpr uint32_t denied = 0x00000002u | 0x00000100u | 0x02000000u;
+        return id != game.getPlayerGuid() && u.getHealth() && !(u.getUnitFlags() & denied) &&
+               !friendly(u) && (!u.isInteractable() || u.isHostile() || game.isAggressiveTowardPlayer(id));
+    };
+    if (casting) {
+        d.spellId = game.getCurrentCastSpellId();
+        d.spell = cast(game.getCastProgress(), game.isChanneling());
+    } else if (ui) {
+        const int index = ui::ActionBarPanel::actionSlotForPage(
+            ui->getGameScreen().actionBarPanel().getMainActionBarPage(), vr.loadedSlot());
+        const auto& bar = game.getActionBar();
+        if (index >= 0 && index < static_cast<int>(bar.size()) && !bar[index].isEmpty()) {
+            const auto& slot = bar[index];
+            if (slot.type == game::ActionBarSlot::SPELL) {
+                const uint32_t id = slot.id;
+                d.spellId = id;
+                Cooldown timer;
+                timer.wait(slot.cooldownRemaining, slot.cooldownTotal);
+                timer.wait(game.getSpellCooldown(id), game.getSpellCooldownTotal(id));
+                timer.wait(game.getGCDRemaining(), game.getGCDTotal());
+                const auto data = game.getSpellData(id);
+                const auto aim = game.getSpellImplicitTargetA(id);
+                const bool enemy = game::spellclass::requiresHostileTarget(aim);
+                const bool ally = game::spellclass::requiresFriendlyTarget(aim);
+                bool allowed = game.getKnownSpells().count(id) && !game.isSpellPassive(id) &&
+                    (data.manaCost == 0 || self->getPowerByType(data.powerType) >= data.manaCost);
+                const bool canHelp = target && (guid == game.getPlayerGuid() || friendly(*target));
+                const bool fallback = ally && !canHelp && game.isAutoSelfCast();
+                if (enemy) allowed &= target && attackable(*target, guid);
+                if (ally) allowed &= canHelp || fallback;
+                if ((enemy || ally) && !fallback && target && guid != game.getPlayerGuid()) {
+                    const float yards = glm::distance(glm::vec3(self->getX(), self->getY(), self->getZ()),
+                                                      glm::vec3(target->getX(), target->getY(), target->getZ()));
+                    allowed &= target->getHealth() > 0 && data.maxRange > 0 &&
+                        game::spellclass::withinSpellRange(yards, data.minRange, data.maxRange,
+                                                          self->getCombatReach(), target->getCombatReach());
+                }
+                // Unknown, ground and item targets cannot be verified from the selected unit.
+                if (!enemy && !ally && aim != game::spellclass::kImplicitTargetCaster) allowed = false;
+                d.spell = timer.gauge(allowed);
+            }
+        }
+    }
+    if (game.isAutoAttacking() || game.getStrikeTarget() || (weaponOut && d.target)) {
+        const auto foe = d.target ? target : unit(game.getStrikeTarget());
+        const bool canHit = foe && attackable(*foe, d.target ? guid : game.getStrikeTarget()) &&
+            distance(*foe) <= 6.0f && (!vr.swingStrike() || weaponOut);
+        d.weapon = swing(swingReadiness(game), canHit);
+    }
+    return d;
+}
+
+// The wrist rings show the cast or channel and the estimated weapon timer.
 void appendWristBars(game::GameHandler& game, ui::UIManager* ui, bool bodyShown, bool femaleBody,
                      std::vector<rendering::M2Renderer::FreeGlow>& glows) {
     const xr::XrSystem::WristBars& bars = xr::system().wristBars();
@@ -3870,6 +3956,16 @@ void appendWristBars(game::GameHandler& game, ui::UIManager* ui, bool bodyShown,
 
     // Blue: the cast, or the framed spell's readiness.
     constexpr glm::vec3 kBlue(0.05f, 0.35f, 1.0f);
+    if (xr::combat::layout() != xr::combat::Layout::Off) {
+        const auto wrist = [&](bool left, xr::combat::Gauge g, glm::vec3 colour) {
+            if (g.phase == xr::combat::Phase::Hidden) return;
+            if (g.phase == xr::combat::Phase::Blocked) colour = glm::vec3(0.6f, 0.4f, 0.1f);
+            ring(left, g.arc(), colour, g.ready() ? 1.6f : 0.75f);
+        };
+        wrist(true, combatDisplay.spell, kBlue);
+        wrist(false, combatDisplay.weapon, glm::vec3(1.0f, 0.1f, 0.05f));
+        return;
+    }
     if (casting) {
         const float progress = game.getCastProgress();
         ring(true, game.isChanneling() ? 1.0f - progress : progress, kBlue, 1.8f);
@@ -4273,6 +4369,11 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
             }
         }
         glm::vec3 eyes;
+        if (xr::combat::layout() != xr::combat::Layout::Off) {
+            const bool weaponOut = appearanceComposer_ && !appearanceComposer_->isWeaponsSheathed() &&
+                !gameHandler->getInventory().getEquipSlot(game::EquipSlot::MAIN_HAND).empty();
+            combatDisplay = readCombatDisplay(*gameHandler, uiManager.get(), weaponOut);
+        }
         if (xr::system().combatAllowed())
             appendWristBars(*gameHandler, uiManager.get(), renderer->vrEyesInBody(eyes),
                             gameHandler->getActiveCharacter() &&
@@ -5494,18 +5595,6 @@ void Application::render() {
                         const double t = ImGui::GetTime() - start;
                         auto* engine = addonManager_->getLuaEngine();
                         if (!step && t > 0.3) {
-                            if (const auto* tab = widgets.findByName("ChatFrame1Tab"); tab && tab->visible) {
-                                const float x = (tab->left + tab->rectW * 0.5f) * widgets.uiScale();
-                                const float y = (tab->bottom + tab->rectH * 0.5f) * widgets.uiScale();
-                                const auto hit = widgets.hitTest(x / widgets.uiScale(), y / widgets.uiScale());
-                                if (xr::chatPart(widgets, hit)) {
-                                    engine->dispatchMouse(x, io.DisplaySize.y - y, io.DisplaySize.y, {true, false, false});
-                                    const bool blocked = !engine->mouseOverFrameXml() && !engine->holdsMousePress();
-                                    engine->dispatchMouse(x, io.DisplaySize.y - y, io.DisplaySize.y, {});
-                                    LOG_INFO("VR chat probe: tab press blocked=", blocked,
-                                             " no focus=", !engine->editBoxHasFocus());
-                                }
-                            }
                             gameHandler->runInterfaceCommand("GameMenuFrame:Show()");
                             ++step;
                         } else if (step == 1 && t > 1.9) {
@@ -5520,6 +5609,34 @@ void Application::render() {
                             ++step;
                         } else if (step == 3 && t > 3.8) {
                             LOG_INFO("VR chat probe: closed=", !engine->editBoxHasFocus());
+                            ++step;
+                        } else if (step == 4 && t > 4.5) {
+                            // Make the test deterministic even when the tab fades or the
+                            // chat is click-through. Restore its flags before the next draw.
+                            for (const auto* name : {"ChatFrame1Tab", "ChatFrame1", "ChatFrameMenuButton"}) {
+                                auto* w = widgets.findByName(name);
+                                if (!w || !w->visible || w->rectW <= 0 || w->rectH <= 0) continue;
+                                const auto id = w->id;
+                                const bool mouse = w->mouseEnabled, wheel = w->wheelEnabled;
+                                const float u = w->left + w->rectW * 0.5f, v = w->bottom + w->rectH * 0.5f;
+                                w->mouseEnabled = w->wheelEnabled = true;
+                                const bool hit = xr::chatPart(widgets, widgets.hitTest(u, v));
+                                if (hit) {
+                                    const float x = u * widgets.uiScale(), y = io.DisplaySize.y - v * widgets.uiScale();
+                                    engine->dispatchMouse(x, y, io.DisplaySize.y, {true, false, false});
+                                    const bool blocked = !engine->mouseOverFrameXml();
+                                    engine->dispatchMouse(x, y, io.DisplaySize.y, {});
+                                    const bool scrolled = engine->dispatchMouseWheel(x, v * widgets.uiScale(), 1);
+                                    LOG_INFO("VR chat probe: press blocked=", blocked && !engine->holdsMousePress(),
+                                             " no focus=", !engine->editBoxHasFocus(), " wheel blocked=", !scrolled,
+                                             " widget=", name);
+                                }
+                                if (auto* same = widgets.get(id)) {
+                                    same->mouseEnabled = mouse;
+                                    same->wheelEnabled = wheel;
+                                }
+                                if (hit) break;
+                            }
                             ++step;
                         }
                         menu = widgets.get(menuId);
@@ -5763,6 +5880,10 @@ void Application::render() {
 
         // Only now is the draw data closed.
     #ifdef WOWEE_VR
+    if (state == AppState::IN_GAME && xr::system().stereoFrame() &&
+        xr::combat::layout() != xr::combat::Layout::Off) {
+        xr::combat::render(combatDisplay, ImGui::GetTime());
+    }
     xr::system().drawFrameRate();
     xr::system().drawPointer();
 #endif
