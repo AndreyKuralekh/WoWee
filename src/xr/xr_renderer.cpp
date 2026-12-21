@@ -547,6 +547,8 @@ void Renderer::vrBeginViews() {
                 // Palms facing, as round a controller: the backs of the hands out.
                 wrist = glm::rotate(glm::mat4(1.0f), glm::radians(hand == 0 ? 90.0f : -90.0f), glm::vec3(0, 0, 1));
                 wrist[3] = glm::vec4(hand == 0 ? -0.2f : 0.2f, -0.3f, -0.2f, 1.0f);
+                static const bool stopProbe = core::envFlagEnabled("WOWEE_VR_STOP_PROBE", false);
+                if (stopProbe) wrist[3].z = -0.34f;
                 // Repeatable roll and reach exercise for the offline capture pipeline only.
                 static const bool sweep = core::envFlagEnabled("WOWEE_VR_WRIST_SWEEP");
                 if (sweep) {

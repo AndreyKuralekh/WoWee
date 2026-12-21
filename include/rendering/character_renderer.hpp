@@ -360,6 +360,7 @@ private:
         ArmInput armInput[2] = {ArmInput::Lost, ArmInput::Lost};
         std::unique_ptr<ReachRig> reachRig;
         bool armsOnly = false;  // see setInstanceArmsOnly
+        unsigned stopProbeFrame = 0;  // fake wrists only, zero outside the probe
         glm::vec3 armReachAt[2] = {glm::vec3(0.0f), glm::vec3(0.0f)};
         glm::mat3 armReachTurn[2] = {glm::mat3(1.0f), glm::mat3(1.0f)};
         bool armFingers[2] = {false, false};

@@ -2519,16 +2519,40 @@ void CharacterRenderer::calculateBoneMatrices(CharacterInstance& instance) {
 
     const bool armsOwnSequences = (instance.armSequenceIndex[0] >= 0 || instance.armSequenceIndex[1] >= 0) &&
                                   instance.boneArm.size() == numBones;
+    int bodySequence = instance.currentSequenceIndex;
+    float bodyTime = instance.animationTime;
 #ifdef WOWEE_VR
     const bool reaching = instance.armReach[0] || instance.armReach[1];
     if (reaching) instance.boneLocals.resize(numBones);
+    // Pose just the local avatar. No movement input, packets or changes to
+    // animation controller state. Stop at four phases of the same run cycle.
+    static const bool stopProbe = core::envFlagEnabled("WOWEE_VR_STOP_PROBE", false) &&
+                                  core::envFlagEnabled("WOWEE_VR_FAKE", false);
+    if (stopProbe && instance.armReach[0] && instance.armReach[1] &&
+        instance.armInput[0] == ArmInput::Fake && instance.armInput[1] == ArmInput::Fake &&
+        instance.stopProbeFrame < 241) {
+        const unsigned frame = instance.stopProbeFrame++;
+        const unsigned step = frame % 60;
+        const bool run = step >= 12 && step < 42;
+        for (size_t i = 0; frame < 240 && i < model.sequences.size(); ++i) {
+            const auto& seq = model.sequences[i];
+            if (seq.id != (run ? anim::RUN : anim::STAND) || seq.variationIndex || !seq.duration) continue;
+            bodySequence = static_cast<int>(i);
+            const float ms = run ? (step - 12) * (1000.0f / 30) + (frame / 60) * (seq.duration * 0.25f)
+                                 : (step >= 42 ? step - 42 : step + 18) * (1000.0f / 30);
+            bodyTime = std::fmod(ms, static_cast<float>(seq.duration));
+            if (step == 41 || step == 42)
+                LOG_INFO("VR stop pose: ", frame, " anim=", seq.id, " ms=", bodyTime);
+            break;
+        }
+    }
 #endif
 
     for (size_t i = 0; i < numBones; i++) {
         const auto& bone = model.bones[i];
 
-        int sequence = instance.currentSequenceIndex;
-        float time = instance.animationTime;
+        int sequence = bodySequence;
+        float time = bodyTime;
         const int arm = armsOwnSequences ? instance.boneArm[i] : -1;
         if (arm >= 0 && instance.armSequenceIndex[arm] >= 0) {
             sequence = instance.armSequenceIndex[arm];
@@ -4496,6 +4520,30 @@ void CharacterRenderer::nudgeInstance(uint32_t instanceId, const glm::vec3& by) 
     instance.position += by;
     instance.moveStart += by;
     instance.moveEnd += by;
+    // vrBeginViews has cleared armReach for the next frame, but the source
+    // and targets of the pose just computed are still available.
+    if (instance.stopProbeFrame && instance.stopProbeFrame <= 240 && instance.reachRig &&
+        instance.armInput[0] == ArmInput::Fake && instance.armInput[1] == ArmInput::Fake) {
+        // Compare the actual hand pivots after placement to the input targets.
+        // Work with differences to avoid rounding at large world coordinates.
+        const glm::mat3 linear(getModelMatrix(instance));
+        const auto& bones = instance.cachedModel->data.bones;
+        auto pivot = [&](int i) {
+            return glm::vec3(instance.boneMatrices[i] * glm::vec4(bones[i].pivot, 1.0f));
+        };
+        for (int side = 0; side < 2; ++side) {
+            const auto& rig = instance.reachRig->arms[side];
+            if (rig.hand < 0 || rig.fore < 0) continue;
+            const glm::vec3 hand = pivot(rig.hand);
+            const glm::vec3 error = by + linear * (hand - instance.armReachAt[side]);
+            const float length = glm::distance(bones[rig.hand].pivot, bones[rig.fore].pivot);
+            if (length < 1e-4f) continue;
+            LOG_INFO("VR stop sample: ", instance.stopProbeFrame - 1, " side=", side,
+                     " shift=", glm::length(by), " error=", glm::length(error),
+                     " forward=", glm::dot(error, glm::normalize(linear[0])),
+                     " stretch=", glm::distance(hand, pivot(rig.fore)) / length);
+        }
+    }
     // The weapons were placed from it as the bones were posed.
     const glm::mat4 shift = glm::translate(glm::mat4(1.0f), by);
     for (const auto& wa : instance.weaponAttachments) {
