@@ -31,6 +31,7 @@
 #include <filesystem>
 #ifdef WOWEE_VR
 #include "xr/xr_system.hpp"
+#include "xr/xr_chat_gate.hpp"
 #endif
 
 extern "C" {
@@ -9752,6 +9753,10 @@ void LuaEngine::setEditFocus(uint32_t wid) {
     // out. "AutoComplete.lua:135: C stack overflow" every time the player
     // clicked away from the chat box, taking the rest of the handler with it.
     const uint32_t previous = focusedWid_;
+#ifdef WOWEE_VR
+    if (xr::protectChat() && xr::chatPart(widgets_, previous) != xr::chatPart(widgets_, wid))
+        LOG_INFO("VR chat: ", xr::chatPart(widgets_, wid) ? "editing" : "read only");
+#endif
     focusedWid_ = wid;
     if (previous != 0) {
         if (auto* old = widgets_.get(previous)) {
@@ -10492,6 +10497,9 @@ bool LuaEngine::dispatchMouseWheel(float x, float y, float delta) {
     // Taken even when this event made no whole notch: it is still the
     // interface's travel, and the camera must not zoom on it.
     uint32_t wid = widgets_.hitTestWheel(x, y);
+#ifdef WOWEE_VR
+    if (xr::chatLocked(widgets_, focusedWid_) && xr::chatPart(widgets_, wid)) return false;
+#endif
     while (wid != 0) {
         const auto* w = widgets_.get(wid);
         if (!w) break;
@@ -10679,7 +10687,11 @@ void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons butt
     // go through its other half, and when the two were written separately the
     // hyperlink hit test missed by the scale factor and the screen height.
     ui::mouseToTreeSpace(x, y, screenH, widgets_.uiScale());
-    const uint32_t hit = widgets_.hitTest(x, y);
+    uint32_t hit = widgets_.hitTest(x, y);
+#ifdef WOWEE_VR
+    const bool chatLocked = xr::chatLocked(widgets_, focusedWid_);
+    if (chatLocked && xr::chatPart(widgets_, hit)) hit = 0;
+#endif
     lastMouseHit_ = hit;
     // Kept so IsMouseOver can answer from a frame's own rect. Hover alone is
     // not enough: it names the mouse-enabled frame that was hit, and a
@@ -11083,7 +11095,11 @@ void LuaEngine::dispatchMouse(float x, float y, float screenH, MouseButtons butt
             // there.
             bool tookLink = false;
             if (!draggingThisButton) {
-                if (const ui::LinkRect* hitLink = widgets_.linkAt(x, y)) {
+                const ui::LinkRect* hitLink = widgets_.linkAt(x, y);
+#ifdef WOWEE_VR
+                if (hitLink && chatLocked && xr::chatPart(widgets_, hitLink->widget)) hitLink = nullptr;
+#endif
+                if (hitLink) {
                     const uint32_t owner = ui::findScriptOwner(
                         widgets_, hitLink->widget, [this](uint32_t w) {
                             return frameHasScript(w, "OnHyperlinkClick");

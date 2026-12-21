@@ -27,6 +27,7 @@
 #ifdef WOWEE_VR
 #include "xr/xr_server.hpp"
 #include "xr/xr_system.hpp"
+#include "xr/xr_chat_gate.hpp"
 #include "xr/frame_waits.hpp"
 #include "audio/player_voice_manager.hpp"
 #endif
@@ -5476,6 +5477,79 @@ void Application::render() {
             {
                 auto& widgets = addonManager_->getLuaEngine()->widgets();
                 const ImGuiIO& io = ImGui::GetIO();
+                if (gameHandler && state == AppState::IN_GAME && xr::protectChat()) {
+                    static uint32_t menuId = 0;
+                    const auto* menu = widgets.get(menuId);
+                    if (!menu || menu->name != "GameMenuFrame") {
+                        menu = widgets.findByName("GameMenuFrame");
+                        menuId = menu ? menu->id : 0;
+                    }
+                    const auto openChat = [&] {
+                        gameHandler->runInterfaceCommand("GameMenuFrame:Hide() ChatFrame_OpenChat(\"\")");
+                    };
+                    static const bool probe = envFlagEnabled("WOWEE_VR_UI_PROBE") && std::getenv("WOWEE_VR_WRIST_CAPTURE");
+                    if (probe && xr::system().fakeHeadset() && menu && gameHandler->isInWorld()) {
+                        static const double start = ImGui::GetTime();
+                        static int step = 0;
+                        const double t = ImGui::GetTime() - start;
+                        auto* engine = addonManager_->getLuaEngine();
+                        if (!step && t > 0.3) {
+                            if (const auto* tab = widgets.findByName("ChatFrame1Tab"); tab && tab->visible) {
+                                const float x = (tab->left + tab->rectW * 0.5f) * widgets.uiScale();
+                                const float y = (tab->bottom + tab->rectH * 0.5f) * widgets.uiScale();
+                                const auto hit = widgets.hitTest(x / widgets.uiScale(), y / widgets.uiScale());
+                                if (xr::chatPart(widgets, hit)) {
+                                    engine->dispatchMouse(x, io.DisplaySize.y - y, io.DisplaySize.y, {true, false, false});
+                                    const bool blocked = !engine->mouseOverFrameXml() && !engine->holdsMousePress();
+                                    engine->dispatchMouse(x, io.DisplaySize.y - y, io.DisplaySize.y, {});
+                                    LOG_INFO("VR chat probe: tab press blocked=", blocked,
+                                             " no focus=", !engine->editBoxHasFocus());
+                                }
+                            }
+                            gameHandler->runInterfaceCommand("GameMenuFrame:Show()");
+                            ++step;
+                        } else if (step == 1 && t > 1.9) {
+                            const auto* tab = widgets.findByName("ChatFrame1Tab");
+                            LOG_INFO("VR chat probe: menu=", menu->visible, " tab protected=",
+                                     tab && xr::chatPart(widgets, tab->id) && !engine->editBoxHasFocus());
+                            openChat();
+                            ++step;
+                        } else if (step == 2 && t > 3.4) {
+                            LOG_INFO("VR chat probe: explicit focus=", engine->editBoxHasFocus());
+                            engine->dispatchKey(27, false);
+                            ++step;
+                        } else if (step == 3 && t > 3.8) {
+                            LOG_INFO("VR chat probe: closed=", !engine->editBoxHasFocus());
+                            ++step;
+                        }
+                        menu = widgets.get(menuId);
+                    }
+                    static const bool logged = [] { LOG_INFO("VR chat: pointer guard active"); return true; }();
+                    (void)logged;
+                    if (menu && menu->visible && menu->rectW > 0 && menu->rectH > 0) {
+                        const float scale = widgets.uiScale();
+                        const float width = std::max(150.0f, menu->rectW * scale * 0.78f);
+                        const float x = (menu->left + menu->rectW * 0.5f) * scale;
+                        const float y = std::min(io.DisplaySize.y - 58.0f, io.DisplaySize.y - menu->bottom * scale + 8);
+                        ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always, ImVec2(0.5f, 0));
+                        ImGui::SetNextWindowSize(ImVec2(width, 52));
+                        const bool visible = ImGui::Begin("##VRChatCommand", nullptr, ImGuiWindowFlags_NoDecoration |
+                            ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
+                        // Button activates on release. FrameXML already processed this frame's pointer.
+                        ImGui::PushStyleColor(ImGuiCol_Button, IM_COL32(108, 13, 9, 255));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, IM_COL32(172, 37, 14, 255));
+                        ImGui::PushStyleColor(ImGuiCol_ButtonActive, IM_COL32(80, 8, 5, 255));
+                        ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(181, 141, 75, 255));
+                        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f);
+                        const char* locale = std::getenv("WOWEE_LOCALE");
+                        const bool russian = locale && std::string_view(locale) == "ruRU";
+                        const bool open = visible && ImGui::Button(russian ? "Чат" : "Chat", ImVec2(-1, -1));
+                        ImGui::PopStyleVar();
+                        ImGui::PopStyleColor(4);
+                        ImGui::End();
+                        if (open) openChat();
+                    }
+                }
                 // The headset shows the action bar and the target frame again
                 // on the wrist, cut out of the interface's own picture: it is
                 // told where they are. The bar is every visible button of the
