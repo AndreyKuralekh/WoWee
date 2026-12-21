@@ -378,6 +378,7 @@ public:
     /// the right stick walks and the left turns, and every button is on the
     /// opposite hand - what the settings call the left trigger is the right.
     void setLeftHanded(bool leftHanded) { leftHanded_ = leftHanded; }
+    [[nodiscard]] bool rightHandPoints() const { return !leftHanded_; }
 
     /// Whether the grip of the hand that points, squeezed with that hand over
     /// the shoulder or down at the far hip - where weapons are sheathed -

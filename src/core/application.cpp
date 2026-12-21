@@ -4089,13 +4089,42 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         const bool uiWantsKeyboard = ImGui::GetIO().WantCaptureKeyboard ||
                                      ui::interfaceTakingTypedInput();
         auto& input = Input::getInstance();
-        bool toggleSheath = !uiWantsKeyboard && input.isKeyJustPressed(SDL_SCANCODE_Z);
+        const bool keyboardToggle = !uiWantsKeyboard && input.isKeyJustPressed(SDL_SCANCODE_Z);
+        bool toggleSheath = keyboardToggle;
+        bool playReach = true;
 #ifdef WOWEE_VR
-        // Or a reach to where the weapons hang, and the grip.
-        if (xr::system().takeSheathToggle()) toggleSheath = true;
+        auto& headset = xr::system();
+        bool grip = headset.takeSheathToggle();
+        static const bool directGrip = core::envFlagEnabled("WOWEE_VR_DIRECT_GRIP", false);
+        static const bool probe = directGrip && core::envFlagEnabled("WOWEE_VR_GRIP_PROBE", false)
+                                  && core::envFlagEnabled("WOWEE_VR_WRIST_CAPTURE", false);
+        bool control = false;
+        // Offline A/B: alternate pairs of legacy and direct draws with
+        // stationary hands. Inject only after the gesture recognition step.
+        if (probe && headset.fakeHeadset() && renderer && renderer->vrInCharacterEyes() &&
+            appearanceComposer_ && !keyboardToggle && !grip) {
+            using Clock = std::chrono::steady_clock;
+            static auto next = Clock::now() + std::chrono::seconds(2);
+            static unsigned step = 0;
+            if (step < 8 && Clock::now() >= next) {
+                control = (step++ % 4) < 2;
+                grip = true;
+                next = Clock::now() + std::chrono::seconds(2);
+            }
+        }
+        if (grip) {
+            toggleSheath = true;
+            // The player has already reached behind their shoulder. Playing
+            // SHEATHE again moves the parent of the opposite shoulder too.
+            if (directGrip && !control && !keyboardToggle && headset.rightHandPoints() &&
+                renderer && renderer->vrInCharacterEyes() && headset.firstPerson() && headset.showBody()) {
+                playReach = false;
+            }
+            if (directGrip) LOG_INFO("VR grip sheath: ", playReach ? "animated" : "direct");
+        }
 #endif
         if (toggleSheath && appearanceComposer_) {
-            if (renderer && renderer->getAnimationController()) {
+            if (playReach && renderer && renderer->getAnimationController()) {
                 renderer->getAnimationController()->playWeaponSheathAnimation(
                     appearanceComposer_->sheathSpot(game::EquipSlot::MAIN_HAND),
                     appearanceComposer_->sheathSpot(game::EquipSlot::OFF_HAND));
