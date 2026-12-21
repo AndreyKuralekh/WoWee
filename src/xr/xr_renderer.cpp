@@ -569,8 +569,8 @@ void Renderer::vrBeginViews() {
                 if (sweep) {
                     static const auto start = std::chrono::steady_clock::now();
                     const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
-                    static const bool across = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", false)
-                                            && core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", false);
+                    static const bool across = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", true)
+                                            && core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", true);
                     if (across) {
                         // Turn the knuckles towards each other with the backs up.
                         const float side = hand == 0 ? -1.0f : 1.0f;

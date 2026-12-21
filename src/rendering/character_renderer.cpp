@@ -2823,9 +2823,9 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         if (a < 1e-4f || b < 1e-4f) continue;
         const glm::vec3 baseShoulder(m[upper] * glm::vec4(pU, 1.0f));
         glm::vec3 shoulder = baseShoulder, collarVector(0.0f);
-        static const bool mobileElbow = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", false);
-        static const bool stabilize = core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", false);
-        static const bool quietElbow = core::envFlagEnabled("WOWEE_VR_QUIET_ELBOW", false);
+        static const bool mobileElbow = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", true);
+        static const bool stabilize = core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", true);
+        static const bool quietElbow = core::envFlagEnabled("WOWEE_VR_QUIET_ELBOW", true);
         static const bool mobileShoulder = core::envFlagEnabled("WOWEE_VR_MOBILE_SHOULDER", false);
         const double now = mobileElbow ?
             std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0.0;
