@@ -3,6 +3,7 @@
 #include "xr/xr_hands.hpp"
 
 #include "core/logger.hpp"
+#include "core/env_flag.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_pipeline.hpp"
 #include "rendering/vk_shader.hpp"
@@ -82,10 +83,10 @@ public:
         data_.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
         if (data_.size() < 28 || std::memcmp(data_.data(), "glTF", 4) != 0) return false;
         const uint32_t jsonLength = u32(12);
-        if (u32(16) != 0x4E4F534Au || 20 + jsonLength + 8 > data_.size()) return false;  // "JSON"
+        if (u32(16) != 0x4E4F534Au || jsonLength > data_.size() - 28) return false;  // "JSON"
         json_ = nlohmann::json::parse(data_.begin() + 20, data_.begin() + 20 + jsonLength, nullptr, false);
         if (json_.is_discarded()) return false;
-        const size_t binHeader = 20 + jsonLength;
+        const size_t binHeader = 20uLL + jsonLength;
         const uint32_t binLength = u32(binHeader);
         if (u32(binHeader + 4) != 0x004E4942u || binHeader + 8 + binLength > data_.size()) return false;  // "BIN"
         bin_ = data_.data() + binHeader + 8;
@@ -99,7 +100,7 @@ public:
     /// outside the buffer or has a type not read here.
     template <typename T>
     bool read(uint32_t accessor, std::vector<T>& out, uint32_t& components) const {
-        const auto& a = json_["accessors"].at(accessor);
+        const auto& a = json_.at("accessors").at(accessor);
         const std::string type = a.value("type", "");
         components = type == "SCALAR" ? 1 : type == "VEC2" ? 2 : type == "VEC3" ? 3 : type == "VEC4" ? 4
                    : type == "MAT4"   ? 16 : 0;
@@ -109,10 +110,15 @@ public:
                                      : componentType == 5121 || componentType == 5120 ? 1 : 0;
         const uint32_t count = a.value("count", 0u);
         if (!components || !componentSize || !a.contains("bufferView")) return false;
-        const auto& view = json_["bufferViews"].at(a["bufferView"].get<uint32_t>());
-        const size_t base = view.value("byteOffset", size_t{0}) + a.value("byteOffset", size_t{0});
+        const auto& view = json_.at("bufferViews").at(a.at("bufferView").get<uint32_t>());
+        const size_t start = view.value("byteOffset", size_t{0});
+        const size_t size = view.at("byteLength").get<size_t>();
+        const size_t offset = a.value("byteOffset", size_t{0});
+        const size_t base = start + offset;
         const size_t stride = view.value("byteStride", size_t{components * componentSize});
-        if (count == 0 || base + stride * (count - 1) + components * componentSize > binLength_) return false;
+        const size_t width = components * componentSize;
+        if (!count || stride < width || start > binLength_ || size > binLength_ - start ||
+            offset > size || width > size - offset || count - 1 > (size - offset - width) / stride) return false;
         out.resize(static_cast<size_t>(count) * components);
         for (uint32_t i = 0; i < count; ++i) {
             const uint8_t* element = bin_ + base + stride * i;
@@ -335,6 +341,88 @@ bool HandRenderer::loadMesh(uint32_t hand, const char* path) {
     return true;
 }
 
+bool HandRenderer::createCuff(VkRenderPass pass) {
+    // The static, single-node GLB exported by tools/blender/cuff.py. Bake its
+    // material slots into the vertex stream so the entire cuff takes one draw.
+    struct Vertex {
+        glm::vec3 position, normal;
+        glm::vec4 pigment;
+        float u;
+    };
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+    Glb glb;
+    if (!glb.load("assets/vr/northstar.glb")) return false;
+    try {
+        const auto& doc = glb.json();
+        const auto& primitives = doc.at("meshes").at(0).at("primitives");
+        if (primitives.size() != 7 || doc.at("nodes").size() != 1) return false;
+        unsigned gauges = 0;
+        for (const auto& primitive : primitives) {
+            if (primitive.value("mode", 4) != 4) return false;
+            const auto& material = doc.at("materials").at(primitive.at("material").get<size_t>());
+            const auto& color = material.at("pbrMetallicRoughness").at("baseColorFactor");
+            const auto& name = material.at("name");
+            const unsigned meter = name == "Health" ? 1u : name == "Mana" ? 2u : 0u;
+            gauges |= meter;
+            const glm::vec4 pigment(color.at(0).get<float>(), color.at(1).get<float>(),
+                                    color.at(2).get<float>(), float(meter));
+            const auto& attr = primitive.at("attributes");
+            std::vector<float> pos, normal, uv;
+            std::vector<uint32_t> tris;
+            uint32_t size = 0;
+            const uint32_t index = primitive.at("indices").get<uint32_t>();
+            const auto type = doc.at("accessors").at(index).at("componentType").get<unsigned>();
+            if ((type != 5123 && type != 5125) || !glb.read(index, tris, size) || size != 1 || tris.size()%3 ||
+                !glb.read(attr.at("POSITION").get<uint32_t>(), pos, size) || size != 3 ||
+                !glb.read(attr.at("NORMAL").get<uint32_t>(), normal, size) || size != 3 ||
+                !glb.read(attr.at("TEXCOORD_0").get<uint32_t>(), uv, size) || size != 2 ||
+                normal.size() != pos.size() || uv.size()/2 != pos.size()/3) return false;
+            const uint32_t base = static_cast<uint32_t>(vertices.size());
+            for (uint32_t i : tris) {
+                if (i >= pos.size()/3) return false;
+                indices.push_back(base + i);
+            }
+            for (size_t i = 0; i < pos.size()/3; ++i)
+                vertices.push_back({glm::make_vec3(&pos[3*i]), glm::make_vec3(&normal[3*i]), pigment, uv[2*i]});
+        }
+        if (gauges != 3 || indices.size() != 2788 * 3) return false;
+    } catch (const nlohmann::json::exception&) {
+        return false;
+    }
+    const VkDevice device = ctx_->getDevice();
+    rendering::VkShaderModule vert, frag;
+    if (!vert.loadFromFile(device, "assets/shaders/vr_cuff.vert.spv") ||
+        !frag.loadFromFile(device, "assets/shaders/vr_cuff.frag.spv")) return false;
+    auto upload = [&](rendering::AllocatedBuffer& buffer, auto& data, VkBufferUsageFlags usage) {
+        const size_t bytes = data.size() * sizeof(data.front());
+        buffer = rendering::createBuffer(ctx_->getAllocator(), bytes, usage, VMA_MEMORY_USAGE_CPU_TO_GPU);
+        if (!buffer.info.pMappedData) return false;
+        std::memcpy(buffer.info.pMappedData, data.data(), bytes);
+        return vmaFlushAllocation(ctx_->getAllocator(), buffer.allocation, 0, bytes) == VK_SUCCESS;
+    };
+    if (!upload(cuffVertices_, vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
+        !upload(cuffIndices_, indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
+    cuffCount_ = static_cast<uint32_t>(indices.size());
+    const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    cuffPipeline_ = rendering::PipelineBuilder()
+        .setShaders(vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
+        .setVertexInput({binding}, {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, normal)},
+            {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(Vertex, pigment)},
+            {3, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, u)}})
+        .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+        .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
+        .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setColorBlendAttachment(rendering::PipelineBuilder::blendDisabled())
+        .setMultisample(VK_SAMPLE_COUNT_1_BIT)
+        .setLayout(layout_).setRenderPass(pass)
+        .setDynamicStates(rendering::viewportAndScissorDynamic())
+        .build(device, ctx_->getPipelineCache());
+    return cuffReady();
+}
+
 bool HandRenderer::create(rendering::VkContext* ctx, VkRenderPass pass) {
     destroy();
     if (!ctx || pass == VK_NULL_HANDLE) return false;
@@ -466,6 +554,8 @@ bool HandRenderer::create(rendering::VkContext* ctx, VkRenderPass pass) {
         return false;
     }
     LOG_INFO("VR hands: ", mesh_[0].indexCount / 3, " and ", mesh_[1].indexCount / 3, " triangles");
+    if (core::envFlagEnabled("WOWEE_VR_CUFF", false) && !createCuff(pass))
+        LOG_WARNING("VR cuff: unavailable, check Northstar GLB and shaders");
     return true;
 }
 
@@ -488,6 +578,13 @@ void HandRenderer::destroy() {
         if (mesh.indices.buffer) rendering::destroyBuffer(allocator, mesh.indices);
         mesh = {};
     }
+    if (cuffPipeline_) vkDestroyPipeline(device, cuffPipeline_, nullptr);
+    cuffPipeline_ = VK_NULL_HANDLE;
+    if (cuffVertices_.buffer) rendering::destroyBuffer(allocator, cuffVertices_);
+    if (cuffIndices_.buffer) rendering::destroyBuffer(allocator, cuffIndices_);
+    cuffVertices_ = {};
+    cuffIndices_ = {};
+    cuffCount_ = 0;
     if (pipeline_) vkDestroyPipeline(device, pipeline_, nullptr);
     if (maskPipeline_) vkDestroyPipeline(device, maskPipeline_, nullptr);
     maskPipeline_ = VK_NULL_HANDLE;
@@ -544,8 +641,22 @@ bool HandRenderer::prepare(uint32_t frame, const HandPoses& poses, const glm::ve
 }
 
 void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& projection,
-                          const glm::mat4& fromTracking) const {
+                          const glm::mat4& fromTracking, const Cuff* cuff) const {
     if (!ready() || frame >= kFrames) return;
+    if (cuff) {
+        if (!cuffReady()) return;
+        // With avatar arms this is world-to-eye. Keep world depth and alpha,
+        // bypassing the controller hand mask and its separate compositor layer.
+        const HandPush push{projection * (fromTracking * cuff->model), glm::vec4(cuff->levels, 0, 0)};
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cuffPipeline_);
+        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(push), &push);
+        const VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(cmd, 0, 1, &cuffVertices_.buffer, &offset);
+        vkCmdBindIndexBuffer(cmd, cuffIndices_.buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, cuffCount_, 1, 0, 0, 0);
+        return;
+    }
     const glm::mat4 viewProjection = projection * fromTracking;
     const glm::vec3 eyePosition(glm::inverse(fromTracking)[3]);
 
@@ -569,7 +680,8 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
 
 VkCommandBuffer HandRenderer::recordSecondary(uint32_t frame, uint32_t eye, VkRenderPass pass,
                                               VkFramebuffer framebuffer, VkExtent2D extent,
-                                              const glm::mat4& projection, const glm::mat4& fromTracking) {
+                                              const glm::mat4& projection, const glm::mat4& fromTracking,
+                                              const Cuff* cuff) {
     if (!ready() || frame >= kFrames || eye >= kEyeCount) return VK_NULL_HANDLE;
     VkCommandBuffer cmd = secondary_[eye][frame];
     VkCommandBufferInheritanceInfo inheritance{};
@@ -587,7 +699,7 @@ VkCommandBuffer HandRenderer::recordSecondary(uint32_t frame, uint32_t eye, VkRe
     const VkRect2D scissor{{0, 0}, extent};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    record(cmd, frame, projection, fromTracking);
+    record(cmd, frame, projection, fromTracking, cuff);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return VK_NULL_HANDLE;
     return cmd;
 }

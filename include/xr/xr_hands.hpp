@@ -61,6 +61,11 @@ public:
     bool create(rendering::VkContext* ctx, VkRenderPass pass);
     void destroy();
     [[nodiscard]] bool ready() const { return pipeline_ != VK_NULL_HANDLE; }
+    struct Cuff {
+        glm::mat4 model{1.0f};
+        glm::vec2 levels{0.0f};
+    };
+    [[nodiscard]] bool cuffReady() const { return cuffPipeline_ != VK_NULL_HANDLE; }
 
     /// What both eyes of this frame slot draw: the hands' joints and the light
     /// they are seen in. False when there is nothing to draw.
@@ -71,13 +76,13 @@ public:
     /// alpha cleared, then the hands, which leave alpha 1 where they are seen.
     /// `projection` and `fromTracking` are the eye's (see EyeView).
     void record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& projection,
-                const glm::mat4& fromTracking) const;
+                const glm::mat4& fromTracking, const Cuff* cuff = nullptr) const;
 
     /// The same into a secondary buffer of its own, for a pass that takes only
     /// secondaries. Null when there is nothing to draw.
     VkCommandBuffer recordSecondary(uint32_t frame, uint32_t eye, VkRenderPass pass, VkFramebuffer framebuffer,
                                     VkExtent2D extent, const glm::mat4& projection,
-                                    const glm::mat4& fromTracking);
+                                    const glm::mat4& fromTracking, const Cuff* cuff = nullptr);
 
 private:
     static constexpr uint32_t kModelJoints = 25;
@@ -95,6 +100,11 @@ private:
         std::array<float, kHandJointCount> boneLength{};
     };
     bool loadMesh(uint32_t hand, const char* path);
+    bool createCuff(VkRenderPass pass);
+    rendering::AllocatedBuffer cuffVertices_{};
+    rendering::AllocatedBuffer cuffIndices_{};
+    uint32_t cuffCount_ = 0;
+    VkPipeline cuffPipeline_ = VK_NULL_HANDLE;
 
     rendering::VkContext* ctx_ = nullptr;
     Mesh mesh_[2];

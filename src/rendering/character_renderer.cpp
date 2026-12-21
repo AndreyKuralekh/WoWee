@@ -4625,6 +4625,39 @@ void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInp
     instance.armReachTurn[arm] = glm::transpose(turnOf(model)) * wristTurn;
 }
 
+bool CharacterRenderer::leftCuffTransform(uint32_t instanceId, glm::mat4& out) const {
+    auto it = instances.find(instanceId);
+    if (it == instances.end()) return false;
+    const auto& instance = it->second;
+    if (!instance.cachedModel || !instance.reachRig || !instance.reachRig->twistEnabled ||
+        instance.hasOverrideModelMatrix || instance.armInput[0] == ArmInput::Lost ||
+        !instance.activeGeosets.count(401)) return false;
+    for (auto g : instance.activeGeosets)
+        if (g / 100 == 4 && g != 401) return false;
+    const auto& twist = instance.reachRig->twist[0];
+    if (!twist.params[0].w) return false;
+    const auto ids = xr::kTwistBones[0];
+    const auto& bones = instance.cachedModel->data.bones;
+    const glm::vec3 rest = bones[ids.hand].pivot - bones[ids.fore].pivot;
+    const glm::vec3 elbow(twist.params[2]), axis(twist.params[3]);
+    const glm::mat3 base(twist.base[0]);
+    const float length = glm::length(base * rest);
+    constexpr float metre = 1.0f / 0.9144f;
+    constexpr float inset = 0.061f * metre;
+    if (!(length > inset)) return false;
+    // Same moving cross-section and 20 degree thumb bias as fit_cuff.py.
+    const float phase = glm::clamp((length - inset) / (.96f * length), 0.f, 1.f);
+    const float roll = twist.params[2].w * phase + glm::radians(20.f);
+    const glm::vec3 palm = base * glm::cross(rest, glm::vec3(1, 0, 0));
+    const glm::vec3 up = glm::mat3(glm::rotate(glm::mat4(1), roll, axis)) * glm::normalize(palm);
+    const glm::vec3 right = glm::normalize(glm::cross(axis, up));
+    // glTF +Y is the face normal; -Z points along the arm towards the wrist.
+    const glm::mat4 local(glm::vec4(right * metre, 0), glm::vec4(glm::cross(right, axis) * metre, 0),
+                          glm::vec4(-axis * metre, 0), glm::vec4(elbow + axis * (length - inset), 1));
+    out = getModelMatrix(instance) * local;
+    return true;
+}
+
 bool CharacterRenderer::getInstanceKeyBoneWorld(uint32_t instanceId, int32_t keyBoneId, glm::vec3& out) const {
     auto it = instances.find(instanceId);
     if (it == instances.end() || !it->second.cachedModel) return false;

@@ -159,6 +159,8 @@ public:
     /// Where a key bone's pivot is in the world, as the instance stands now
     /// and as its bones were last posed. False if it has no such bone.
     bool getInstanceKeyBoneWorld(uint32_t instanceId, int32_t keyBoneId, glm::vec3& out) const;
+    /// GLB metres to the settled left forearm, only on the fitted glove and rig.
+    bool leftCuffTransform(uint32_t instanceId, glm::mat4& out) const;
     /// Has an arm (0 left, 1 right) reach for a wrist in the world, turned as
     /// an OpenXR wrist joint is - -Z to the fingers, +Y the back of the hand -
     /// instead of playing its animation. Taken against where the instance

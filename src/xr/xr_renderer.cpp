@@ -9,6 +9,8 @@
 
 #include "core/logger.hpp"
 #include "core/env_flag.hpp"
+#include "game/game_handler.hpp"
+#include "game/entity.hpp"
 #include "xr/frame_trace.hpp"
 #ifdef _WIN32
 #include "../rendering/vr_sync_trace.hpp"
@@ -89,6 +91,11 @@ struct Renderer::VrEyes {
     // The player's hands, drawn at the end of each eye's pass.
     xr::HandRenderer hands;
     bool handsThisFrame = false;
+    xr::HandRenderer::Cuff cuff;
+    bool cuffVisible = false;
+    bool cuffReported = false;
+    int cuffStep = -1;
+    std::chrono::steady_clock::time_point cuffStart{};
 
     xr::StereoViews views;
     bool viewsValid = false;
@@ -549,6 +556,14 @@ void Renderer::vrBeginViews() {
                 wrist[3] = glm::vec4(hand == 0 ? -0.2f : 0.2f, -0.3f, -0.2f, 1.0f);
                 static const bool stopProbe = core::envFlagEnabled("WOWEE_VR_STOP_PROBE", false);
                 if (stopProbe) wrist[3].z = -0.34f;
+                static const bool cuffProbe = core::envFlagEnabled("WOWEE_VR_CUFF_PROBE", false);
+                if (hand == 0 && cuffProbe && vrEyes_->hands.cuffReady()) {
+                    // Hold out the left wrist and turn the palm up for the eye dumps.
+                    const float roll = vrEyes_->cuffStep == 3 ? 135.0f : 180.0f;
+                    wrist = glm::rotate(glm::mat4(1), glm::radians(-48.0f), glm::vec3(0, 1, 0));
+                    wrist = glm::rotate(wrist, glm::radians(roll), glm::vec3(0, 0, 1));
+                    wrist[3] = glm::vec4(-.035f, -.255f, -.285f, 1);
+                }
                 // Repeatable roll and reach exercise for the offline capture pipeline only.
                 static const bool sweep = core::envFlagEnabled("WOWEE_VR_WRIST_SWEEP");
                 if (sweep) {
@@ -1138,13 +1153,15 @@ void Renderer::vrBuildFogForEye(uint32_t eye) {
 // The hands, last in an eye's pass, against the depth the world left: into a
 // buffer of their own where the pass takes only secondaries, or straight in.
 void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
-    if (!vrEyes_->handsThisFrame) return;
+    if (!vrEyes_->handsThisFrame && !vrEyes_->cuffVisible) return;
     const uint32_t frame = vkCtx->getCurrentFrame();
     const xr::EyeView& view = vrEyes_->views.eye[eye];
+    const auto* cuff = vrEyes_->cuffVisible ? &vrEyes_->cuff : nullptr;
+    const auto& from = cuff ? view.view : view.fromTracking;
     if (secondaryOnly) {
         const VkCommandBuffer hands =
             vrEyes_->hands.recordSecondary(frame, eye, vkCtx->getImGuiRenderPass(), vrEyes_->framebuffer[eye],
-                                           vrEyes_->extent, view.projection, view.fromTracking);
+                                           vrEyes_->extent, view.projection, from, cuff);
         if (hands != VK_NULL_HANDLE) vkCmdExecuteCommands(currentCmd, 1, &hands);
         return;
     }
@@ -1156,7 +1173,7 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
     VkRect2D scissor{};
     scissor.extent = vrEyes_->extent;
     vkCmdSetScissor(currentCmd, 0, 1, &scissor);
-    vrEyes_->hands.record(currentCmd, frame, view.projection, view.fromTracking);
+    vrEyes_->hands.record(currentCmd, frame, view.projection, from, cuff);
 }
 
 // The world, once per eye, before the window's own pass opens.
@@ -1279,6 +1296,45 @@ void Renderer::vrRenderEyes() {
         vrEyes_->hands.prepare(frame, xr::system().handsInWorld(), glm::vec3(currentFrameData.lightDir),
                                glm::vec3(currentFrameData.lightColor), glm::vec3(currentFrameData.ambientColor),
                                xr::system().handTone());
+
+    // Avatar and controller hands are mutually exclusive. Read the same unit
+    // fields as UnitHealth and UnitPower("player", 0) once for both eyes.
+    vrEyes_->cuffVisible = false;
+    auto& cuff = vrEyes_->cuff;
+    if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[0] && vrGameHandler_ &&
+        characterRenderer && !(animationController_ && (animationController_->isMounted() ||
+                                                        animationController_->isTaxiFlight())) &&
+        characterRenderer->leftCuffTransform(characterInstanceId, cuff.model)) {
+        const auto player = std::dynamic_pointer_cast<game::Unit>(
+            vrGameHandler_->getEntityManager().getEntity(vrGameHandler_->getPlayerGuid()));
+        if (player && player->getMaxHealth()) {
+            const auto fraction = [](uint32_t current, uint32_t maximum) {
+                return maximum ? glm::clamp(float(current) / float(maximum), 0.f, 1.f) : 0.f;
+            };
+            cuff.levels = {fraction(player->getHealth(), player->getMaxHealth()),
+                           fraction(player->getPowerByType(0), player->getMaxPowerByType(0))};
+            vrEyes_->cuffVisible = true;
+            if (!vrEyes_->cuffReported) {
+                LOG_INFO("VR cuff: active, left 401, health=", cuff.levels.x, " mana=", cuff.levels.y);
+                vrEyes_->cuffReported = true;
+                vrEyes_->cuffStart = std::chrono::steady_clock::now();
+            }
+            static const bool probe = core::envFlagEnabled("WOWEE_VR_CUFF_PROBE", false);
+            if (probe && xr::system().fakeHeadset()) {
+                const float elapsed = std::chrono::duration<float>(
+                    std::chrono::steady_clock::now() - vrEyes_->cuffStart).count();
+                const int step = elapsed < 10 ? int(elapsed / 2.f) : 5;
+                if (step == 1) cuff.levels = {.60f, .40f};
+                if (step == 2) cuff.levels = {.17f, .83f};
+                if (step == 3) cuff.levels = {1.f, 0.f};
+                if (step == 4) cuff.levels = {0.f, 1.f};
+                if (step != vrEyes_->cuffStep) {
+                    vrEyes_->cuffStep = step;
+                    LOG_INFO("VR cuff probe: ", step, " health=", cuff.levels.x, " mana=", cuff.levels.y);
+                }
+            }
+        }
+    }
 
     // Surface and volume controls are independent. A disabled fog mask
     // still permits masked surfaces. Preserve the original halo indices.
