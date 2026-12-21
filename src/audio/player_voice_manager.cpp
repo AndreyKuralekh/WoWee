@@ -135,7 +135,7 @@ constexpr PlayerErrorSpeech kAllSpeechTypes[] = {
 bool PlayerVoiceManager::initialize(pipeline::AssetManager* assets) {
 #ifdef WOWEE_VR
     drainVoice();
-    asyncVoice_ = core::envFlagEnabled("WOWEE_VR") && core::envFlagEnabled("WOWEE_VR_ASYNC_VOICE");
+    asyncVoice_ = core::envFlagEnabled("WOWEE_VR") && core::envFlagEnabled("WOWEE_VR_ASYNC_VOICE", true);
     if (asyncVoice_) LOG_INFO("VR error voice: asynchronous reads enabled");
 #endif
     assetManager_ = assets;
