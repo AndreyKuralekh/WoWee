@@ -4198,7 +4198,7 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
 #ifdef WOWEE_VR
         auto& headset = xr::system();
         bool grip = headset.takeSheathToggle();
-        static const bool directGrip = core::envFlagEnabled("WOWEE_VR_DIRECT_GRIP", false);
+        static const bool directGrip = core::envFlagEnabled("WOWEE_VR_DIRECT_GRIP", true);
         static const bool probe = directGrip && core::envFlagEnabled("WOWEE_VR_GRIP_PROBE", false)
                                   && core::envFlagEnabled("WOWEE_VR_WRIST_CAPTURE", false);
         bool control = false;

@@ -2757,7 +2757,7 @@ CharacterRenderer::ReachRig::ReachRig(const pipeline::M2Model& model) : posed(mo
         LOG_INFO("VR body: ", arm == 0 ? "left" : "right", " arm bones ", rig.upper, " ",
                  rig.fore, " ", hand, ", ", found, " finger key bones under the hand");
     }
-    if (!core::envFlagEnabled("WOWEE_VR_WRIST_TWIST", false)) return;
+    if (!core::envFlagEnabled("WOWEE_VR_WRIST_TWIST", true)) return;
     // The prototype is calibrated for the captured HumanFemale HD rig only.
     if (n != 219 || model.vertices.size() != 17157) return;
     for (int arm = 0; arm < 2; ++arm) {

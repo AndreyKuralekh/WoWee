@@ -719,7 +719,7 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
     // The arms reach for the player's own hands.
     // Seated, the eyes are lower (vrSeatedEyeDrop_), and the wrists are held from them.
     const glm::vec3 eyes = characterPosition + glm::vec3(0.0f, 0.0f, cameraController->followedEyeHeight() - vrSeatedEyeDrop_);
-    static const bool anchor = core::envFlagEnabled("WOWEE_VR_ANCHOR_WRISTS", false);
+    static const bool anchor = core::envFlagEnabled("WOWEE_VR_ANCHOR_WRISTS", true);
     const CharacterRenderer::ArmPlacement placement{neckTarget, vrBodyOffset_};
     for (int hand = 0; hand < 2; ++hand) {
         using Input = CharacterRenderer::ArmInput;
