@@ -8,6 +8,7 @@
 // on the buttons.
 
 #include "xr/xr_system.hpp"
+#include "xr/xr_wrist_capture.hpp"
 
 #include "core/logger.hpp"
 
@@ -156,6 +157,16 @@ void XrSystem::locateHands(XrTime time) {
             hands_->loggedSource[hand] = true;
         }
     }
+}
+
+void XrSystem::recordBodyFrame(XrTime time, const XrPosef* head) {
+    std::array<BodyWrist, 2> wrists{};
+    for (int i = 0; i < 2; ++i) {
+        if (!hands_ || !hands_->located[i]) continue;
+        wrists[i].joint = &hands_->joints[i][XR_HAND_JOINT_WRIST_EXT];
+        wrists[i].source = hands_->fromController[i] ? "controller" : "tracked";
+    }
+    bodyCapture_.sample(wristCaptureFrame(time), localSpace_, time, head, wrists);
 }
 
 void XrSystem::placeHands(const glm::mat4& trackingToWorld) {

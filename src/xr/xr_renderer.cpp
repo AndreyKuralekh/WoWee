@@ -9,6 +9,8 @@
 
 #include "core/logger.hpp"
 #include "core/env_flag.hpp"
+#include "game/game_handler.hpp"
+#include "game/entity.hpp"
 #include "xr/frame_trace.hpp"
 #ifdef _WIN32
 #include "../rendering/vr_sync_trace.hpp"
@@ -29,6 +31,7 @@
 #include "rendering/vk_utils.hpp"
 #include "xr/xr_glow.hpp"
 #include "xr/xr_hands.hpp"
+#include "xr/xr_wrist_capture.hpp"
 #include "xr/xr_system.hpp"
 
 #include <SDL3/SDL.h>
@@ -88,6 +91,11 @@ struct Renderer::VrEyes {
     // The player's hands, drawn at the end of each eye's pass.
     xr::HandRenderer hands;
     bool handsThisFrame = false;
+    xr::HandRenderer::Cuff cuff;
+    bool cuffVisible = false;
+    bool cuffReported = false;
+    int cuffStep = -1;
+    std::chrono::steady_clock::time_point cuffStart{};
 
     xr::StereoViews views;
     bool viewsValid = false;
@@ -326,8 +334,8 @@ void Renderer::vrBeginViews() {
     if (characterRenderer && characterInstanceId) {
         characterRenderer->setInstanceHeadless(characterInstanceId, false);
         if (vrBodyShown_) {
-            characterRenderer->setInstanceArmReach(characterInstanceId, 0, false);
-            characterRenderer->setInstanceArmReach(characterInstanceId, 1, false);
+            characterRenderer->setInstanceArmReach(characterInstanceId, 0, CharacterRenderer::ArmInput::ClearFrame);
+            characterRenderer->setInstanceArmReach(characterInstanceId, 1, CharacterRenderer::ArmInput::ClearFrame);
         }
     }
     vrBodyShown_ = false;
@@ -539,12 +547,44 @@ void Renderer::vrBeginViews() {
         for (int hand = 0; hand < 2; ++hand) {
             glm::mat4 wrist(1.0f);
             constexpr uint32_t kWristJoint = 1;
+            xr::wristCaptureInput(hand, hands.tracked[hand], hands.fake, hands.onController[hand]);
             if (hands.tracked[hand]) {
                 wrist = hands.joint[hand][kWristJoint];
             } else if (hands.fake) {
                 // Palms facing, as round a controller: the backs of the hands out.
                 wrist = glm::rotate(glm::mat4(1.0f), glm::radians(hand == 0 ? 90.0f : -90.0f), glm::vec3(0, 0, 1));
                 wrist[3] = glm::vec4(hand == 0 ? -0.2f : 0.2f, -0.3f, -0.2f, 1.0f);
+                static const bool stopProbe = core::envFlagEnabled("WOWEE_VR_STOP_PROBE", false);
+                if (stopProbe) wrist[3].z = -0.34f;
+                static const bool cuffProbe = core::envFlagEnabled("WOWEE_VR_CUFF_PROBE", false);
+                if (hand == 0 && cuffProbe && vrEyes_->hands.cuffReady()) {
+                    // Hold out the left wrist and turn the palm up for the eye dumps.
+                    const float roll = vrEyes_->cuffStep == 3 ? 135.0f : 180.0f;
+                    wrist = glm::rotate(glm::mat4(1), glm::radians(-48.0f), glm::vec3(0, 1, 0));
+                    wrist = glm::rotate(wrist, glm::radians(roll), glm::vec3(0, 0, 1));
+                    wrist[3] = glm::vec4(-.035f, -.255f, -.285f, 1);
+                }
+                // Repeatable roll and reach exercise for the offline capture pipeline only.
+                static const bool sweep = core::envFlagEnabled("WOWEE_VR_WRIST_SWEEP");
+                if (sweep) {
+                    static const auto start = std::chrono::steady_clock::now();
+                    const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - start).count();
+                    static const bool across = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", true)
+                                            && core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", true);
+                    if (across) {
+                        // Turn the knuckles towards each other with the backs up.
+                        const float side = hand == 0 ? -1.0f : 1.0f;
+                        const float yaw = glm::radians(95.0f + 25.0f * std::sin(t * 1.5f));
+                        wrist = glm::rotate(glm::mat4(1.0f), side * yaw, glm::vec3(0, 1, 0));
+                        // Leave room for elbow swivel instead of stretching to full reach.
+                        const float spread = 0.09f - 0.045f * std::sin(t * 1.5f);
+                        wrist[3] = glm::vec4(side * spread, -0.295f, -0.21f, 1.0f);
+                    } else {
+                        const float roll = glm::radians(140.0f) * std::sin(t * 0.8f);
+                        wrist = glm::rotate(wrist, hand == 0 ? roll : -roll, glm::vec3(0, 0, 1));
+                        wrist[3].z -= 0.22f * (1.0f - std::cos(t * 0.55f));
+                    }
+                }
             } else {
                 vrWristSeen_[hand] = false;
                 continue;
@@ -671,24 +711,32 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
     characterRenderer->setInstanceRotation(characterInstanceId,
                                            glm::vec3(0.0f, 0.0f, glm::radians(cameraController->getYaw() - torsoYawDeg)));
     // The instance was stood on the character for this frame just before.
-    glm::vec2 by(0.0f);
-    if (!vrBodyShift(by)) return;
-    vrBodyOffset_ = vrBodyOffsetWithin(by);
+    glm::vec2 by(0.0f), neckTarget(0.0f);
+    if (!vrBodyShift(by, &neckTarget)) return;
+    vrBodyOffset_ = CharacterRenderer::ArmPlacement::within(by);
     characterRenderer->setInstancePosition(characterInstanceId, characterPosition + glm::vec3(vrBodyOffset_, 0.0f));
 
     // The arms reach for the player's own hands.
     // Seated, the eyes are lower (vrSeatedEyeDrop_), and the wrists are held from them.
     const glm::vec3 eyes = characterPosition + glm::vec3(0.0f, 0.0f, cameraController->followedEyeHeight() - vrSeatedEyeDrop_);
+    static const bool anchor = core::envFlagEnabled("WOWEE_VR_ANCHOR_WRISTS", true);
+    const CharacterRenderer::ArmPlacement placement{neckTarget, vrBodyOffset_};
     for (int hand = 0; hand < 2; ++hand) {
-        characterRenderer->setInstanceArmReach(characterInstanceId, hand, vrWristSeen_[hand],
+        using Input = CharacterRenderer::ArmInput;
+        const auto& hands = xr::system().handsInWorld();
+        const Input input = !vrWristSeen_[hand] ? Input::Lost :
+                            !hands.tracked[hand] ? Input::Fake :
+                            hands.onController[hand] ? Input::Controller : Input::Tracked;
+        characterRenderer->setInstanceArmReach(characterInstanceId, hand, input,
                                                eyes + vrWristOffset_[hand], vrWristTurn_[hand], vrFingerBend_[hand],
-                                               vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr);
+                                               vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr,
+                                               anchor ? &placement : nullptr);
     }
 }
 
 // How far the body has to move from where it stands now for its neck to be
 // behind the eyes.
-bool Renderer::vrBodyShift(glm::vec2& by) const {
+bool Renderer::vrBodyShift(glm::vec2& by, glm::vec2* neckTarget) const {
     constexpr int32_t kKeyBoneHead = 6;
     glm::vec3 neck(0.0f);
     if (!characterRenderer->getInstanceKeyBoneWorld(characterInstanceId, kKeyBoneHead, neck)) return false;
@@ -697,6 +745,7 @@ bool Renderer::vrBodyShift(glm::vec2& by) const {
     constexpr float kEyesForward = 0.09f;  // of the eye height
     const glm::vec2 wanted = glm::vec2(characterPosition) + vrHeadOffset_ -
                              vrHeadForward_ * (kEyesForward * cameraController->followedEyeHeight());
+    if (neckTarget) *neckTarget = wanted;
     by = wanted - glm::vec2(neck);
     return true;
 }
@@ -704,7 +753,7 @@ bool Renderer::vrBodyShift(glm::vec2& by) const {
 // The body's offset from the character, kept within a yard: a head further
 // off has gone through a wall or been recentred badly, and the body stays
 // with the character.
-glm::vec2 Renderer::vrBodyOffsetWithin(glm::vec2 offset) {
+glm::vec2 CharacterRenderer::ArmPlacement::within(glm::vec2 offset) {
     constexpr float kFurthest = 1.0f;
     const float away = glm::length(offset);
     return away > kFurthest ? offset * (kFurthest / away) : offset;
@@ -729,7 +778,7 @@ void Renderer::vrSettleBody() {
     }
     glm::vec2 by(0.0f);
     if (!vrBodyShift(by)) return;
-    const glm::vec2 offset = vrBodyOffsetWithin(vrBodyOffset_ + by);
+    const glm::vec2 offset = CharacterRenderer::ArmPlacement::within(vrBodyOffset_ + by);
     characterRenderer->nudgeInstance(characterInstanceId, glm::vec3(offset - vrBodyOffset_, 0.0f));
     vrBodyOffset_ = offset;
 }
@@ -1104,13 +1153,15 @@ void Renderer::vrBuildFogForEye(uint32_t eye) {
 // The hands, last in an eye's pass, against the depth the world left: into a
 // buffer of their own where the pass takes only secondaries, or straight in.
 void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
-    if (!vrEyes_->handsThisFrame) return;
+    if (!vrEyes_->handsThisFrame && !vrEyes_->cuffVisible) return;
     const uint32_t frame = vkCtx->getCurrentFrame();
     const xr::EyeView& view = vrEyes_->views.eye[eye];
+    const auto* cuff = vrEyes_->cuffVisible ? &vrEyes_->cuff : nullptr;
+    const auto& from = cuff ? view.view : view.fromTracking;
     if (secondaryOnly) {
         const VkCommandBuffer hands =
             vrEyes_->hands.recordSecondary(frame, eye, vkCtx->getImGuiRenderPass(), vrEyes_->framebuffer[eye],
-                                           vrEyes_->extent, view.projection, view.fromTracking);
+                                           vrEyes_->extent, view.projection, from, cuff);
         if (hands != VK_NULL_HANDLE) vkCmdExecuteCommands(currentCmd, 1, &hands);
         return;
     }
@@ -1122,7 +1173,7 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
     VkRect2D scissor{};
     scissor.extent = vrEyes_->extent;
     vkCmdSetScissor(currentCmd, 0, 1, &scissor);
-    vrEyes_->hands.record(currentCmd, frame, view.projection, view.fromTracking);
+    vrEyes_->hands.record(currentCmd, frame, view.projection, from, cuff);
 }
 
 // The world, once per eye, before the window's own pass opens.
@@ -1245,6 +1296,45 @@ void Renderer::vrRenderEyes() {
         vrEyes_->hands.prepare(frame, xr::system().handsInWorld(), glm::vec3(currentFrameData.lightDir),
                                glm::vec3(currentFrameData.lightColor), glm::vec3(currentFrameData.ambientColor),
                                xr::system().handTone());
+
+    // Avatar and controller hands are mutually exclusive. Read the same unit
+    // fields as UnitHealth and UnitPower("player", 0) once for both eyes.
+    vrEyes_->cuffVisible = false;
+    auto& cuff = vrEyes_->cuff;
+    if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[0] && vrGameHandler_ &&
+        characterRenderer && !(animationController_ && (animationController_->isMounted() ||
+                                                        animationController_->isTaxiFlight())) &&
+        characterRenderer->leftCuffTransform(characterInstanceId, cuff.model)) {
+        const auto player = std::dynamic_pointer_cast<game::Unit>(
+            vrGameHandler_->getEntityManager().getEntity(vrGameHandler_->getPlayerGuid()));
+        if (player && player->getMaxHealth()) {
+            const auto fraction = [](uint32_t current, uint32_t maximum) {
+                return maximum ? glm::clamp(float(current) / float(maximum), 0.f, 1.f) : 0.f;
+            };
+            cuff.levels = {fraction(player->getHealth(), player->getMaxHealth()),
+                           fraction(player->getPowerByType(0), player->getMaxPowerByType(0))};
+            vrEyes_->cuffVisible = true;
+            if (!vrEyes_->cuffReported) {
+                LOG_INFO("VR cuff: active, left 401, health=", cuff.levels.x, " mana=", cuff.levels.y);
+                vrEyes_->cuffReported = true;
+                vrEyes_->cuffStart = std::chrono::steady_clock::now();
+            }
+            static const bool probe = core::envFlagEnabled("WOWEE_VR_CUFF_PROBE", false);
+            if (probe && xr::system().fakeHeadset()) {
+                const float elapsed = std::chrono::duration<float>(
+                    std::chrono::steady_clock::now() - vrEyes_->cuffStart).count();
+                const int step = elapsed < 10 ? int(elapsed / 2.f) : 5;
+                if (step == 1) cuff.levels = {.60f, .40f};
+                if (step == 2) cuff.levels = {.17f, .83f};
+                if (step == 3) cuff.levels = {1.f, 0.f};
+                if (step == 4) cuff.levels = {0.f, 1.f};
+                if (step != vrEyes_->cuffStep) {
+                    vrEyes_->cuffStep = step;
+                    LOG_INFO("VR cuff probe: ", step, " health=", cuff.levels.x, " mana=", cuff.levels.y);
+                }
+            }
+        }
+    }
 
     // Surface and volume controls are independent. A disabled fog mask
     // still permits masked surfaces. Preserve the original halo indices.

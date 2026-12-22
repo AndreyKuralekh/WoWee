@@ -25,6 +25,9 @@
 #include "rendering/renderer.hpp"
 #include "rendering/spell_visual_system.hpp"
 #include "audio/audio_coordinator.hpp"
+#ifdef WOWEE_VR
+#include "audio/player_voice_manager.hpp"
+#endif
 #include "audio/activity_sound_manager.hpp"
 #include "audio/combat_sound_manager.hpp"
 #include "audio/spell_sound_manager.hpp"
@@ -709,6 +712,16 @@ void GameHandler::updateTimers(float deltaTime) {
 }
 
 void GameHandler::update(float deltaTime) {
+#ifdef WOWEE_VR
+    if (auto* audio = services_.audioCoordinator) {
+        if (auto* voice = audio->getPlayerVoiceManager(); voice && voice->hasPendingVoice()) {
+            const auto* ch = isInWorld() ? getActiveCharacter() : nullptr;
+            // Race zero cancels a response left over from a previous session.
+            voice->updateVoice(ch ? static_cast<uint8_t>(ch->race) : 0,
+                               ch ? static_cast<uint8_t>(toServerGender(ch->gender)) : 0);
+        }
+    }
+#endif
     // The char-create callback used to be deferred to here, out of the packet
     // handler and so out of any render pass. It is not any more: the
     // SMSG_CHAR_CREATE handler calls charCreateCallback_ itself, and nothing

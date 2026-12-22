@@ -1,0 +1,32 @@
+// Last 8 mat4 slots, two xr::TwistPalette records on the opt-in HD avatar.
+// The regular bone palette stays intact for fingers, attachments and other draws.
+bool applyWristTwist(vec3 rest, uvec4 indices, vec4 weights, inout vec3 pos, inout mat3 jac) {
+    for (uint slot = MAX_BONES - 8u; slot < MAX_BONES; slot += 4u) {
+        mat4 info = bones[slot];
+        if (info[0].w == 0.0) continue;
+        uvec3 ids = uvec3(info[0].xyz);
+        vec3 w = vec3(0.0);
+        for (int i = 0; i < 4; ++i)
+            w += vec3(equal(ids, uvec3(indices[i]))) * weights[i];
+        float amount = w.x + w.y + w.z;
+        if (amount == 0.0) continue;
+
+        mat4 original = bones[ids.x]*w.x + bones[ids.y]*w.y + bones[ids.z]*w.z;
+        mat4 base = bones[slot+1u]*w.x + bones[slot+2u]*w.y + bones[slot+3u]*w.z;
+        float phase = dot(info[1], vec4(rest, 1.0));
+        float angle = info[2].w * clamp(phase, 0.0, 1.0);
+        vec3 axis = info[3].xyz;
+        float c = cos(angle), s = sin(angle);
+        mat3 skew = mat3(0, axis.z, -axis.y, -axis.z, 0, axis.x, axis.y, -axis.x, 0);
+        mat3 turn = mat3(c) + s*skew + (1.0-c)*outerProduct(axis, axis);
+        vec3 pivot = info[2].xyz * amount;
+        vec3 radial = turn * ((base * vec4(rest, 1.0)).xyz - pivot);
+        pos += pivot + radial - (original * vec4(rest, 1.0)).xyz;
+        jac += turn * mat3(base) - mat3(original);
+        // The twist varies along the arm. Include its derivative for lighting.
+        if (phase > 0.0 && phase < 1.0)
+            jac += outerProduct(cross(axis, radial), info[1].xyz * info[2].w);
+        return true; // No shared left/right influences on the verified rig.
+    }
+    return false;
+}

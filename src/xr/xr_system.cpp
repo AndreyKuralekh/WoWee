@@ -214,6 +214,12 @@ bool XrSystem::createInstance() {
     if (traceTime) enabled.push_back(clockExtension);
 #endif
 
+    const auto baseCount = enabled.size();
+    bodyExtension_ = BodyCapture::requested() && runtimeOffers(XR_FB_BODY_TRACKING_EXTENSION_NAME);
+    fidelityExtension_ = bodyExtension_ && runtimeOffers(XR_META_BODY_TRACKING_FIDELITY_EXTENSION_NAME);
+    if (bodyExtension_) enabled.push_back(XR_FB_BODY_TRACKING_EXTENSION_NAME);
+    if (fidelityExtension_) enabled.push_back(XR_META_BODY_TRACKING_FIDELITY_EXTENSION_NAME);
+
     XrInstanceCreateInfo createInfo{};
     createInfo.type = XR_TYPE_INSTANCE_CREATE_INFO;
     createInfo.next = platform::instanceCreateInfoNext();
@@ -228,6 +234,14 @@ bool XrSystem::createInstance() {
     createInfo.enabledExtensionNames = enabled.data();
 
     result = xrCreateInstance(&createInfo, &instance_);
+    if (XR_FAILED(result) && bodyExtension_) {
+        LOG_WARNING("VR body capture: optional extensions rejected, retrying original instance, result=",
+                    static_cast<int>(result));
+        instance_ = XR_NULL_HANDLE;
+        bodyExtension_ = fidelityExtension_ = false;
+        createInfo.enabledExtensionCount = static_cast<uint32_t>(baseCount);
+        result = xrCreateInstance(&createInfo, &instance_);
+    }
     if (XR_FAILED(result)) {
         instance_ = XR_NULL_HANDLE;
         LOG_WARNING("VR: xrCreateInstance failed: ", resultName(result));

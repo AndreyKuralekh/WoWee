@@ -31,6 +31,7 @@
  */
 
 #include "xr/xr_controls.hpp"
+#include "xr/xr_body_capture.hpp"
 #include "xr/xr_hands.hpp"
 #include <glm/glm.hpp>
 #include <openxr/openxr.h>
@@ -377,6 +378,7 @@ public:
     /// the right stick walks and the left turns, and every button is on the
     /// opposite hand - what the settings call the left trigger is the right.
     void setLeftHanded(bool leftHanded) { leftHanded_ = leftHanded; }
+    [[nodiscard]] bool rightHandPoints() const { return !leftHanded_; }
 
     /// Whether the grip of the hand that points, squeezed with that hand over
     /// the shoulder or down at the far hip - where weapons are sheathed -
@@ -624,6 +626,7 @@ private:
     void createHandTrackers();
     void destroyHandTrackers();
     void locateHands(XrTime time);
+    void recordBodyFrame(XrTime time, const XrPosef* head);
     void placeHands(const glm::mat4& trackingToWorld);
     void beginSession();
     void endSession();
@@ -710,6 +713,9 @@ private:
     std::chrono::steady_clock::time_point windowsMoved_{};
     struct HandData;
     HandData* hands_ = nullptr;  // null without hand tracking
+    BodyCapture bodyCapture_;
+    bool bodyExtension_ = false;
+    bool fidelityExtension_ = false;
     HandPoses handsInWorld_;
     /// Yards of the world to a metre of the room.
     [[nodiscard]] float yardsPerMetre() const { return 1.0f / (0.9144f * worldScale_); }

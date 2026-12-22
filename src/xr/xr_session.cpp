@@ -161,6 +161,7 @@ bool XrSystem::createSession(rendering::VkContext& ctx) {
     if (!createEyeSwapchains()) return giveUp("the eye swapchains could not be created");
     if (!createActions()) destroyActions();
     createHandTrackers();
+    bodyCapture_.open(instance_, systemId_, session_, bodyExtension_, fidelityExtension_, false);
 
     LOG_WARNING("VR: session created");
     return true;
@@ -216,6 +217,7 @@ void XrSystem::destroySession() {
         endSession();
     }
     destroyEyeSwapchains();
+    bodyCapture_.close();
     destroyHandTrackers();
     destroyActions();
     if (localSpace_ != XR_NULL_HANDLE) xrDestroySpace(localSpace_);

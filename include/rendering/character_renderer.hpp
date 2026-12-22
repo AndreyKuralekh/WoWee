@@ -4,6 +4,11 @@
 #include "rendering/shadow_params.hpp"
 #include "rendering/room_light.hpp"
 #include "rendering/spawn_fade.hpp"
+#ifdef WOWEE_VR
+#include "xr/xr_elbow.hpp"
+#include "xr/xr_shoulder.hpp"
+#include "xr/xr_wrist_twist.hpp"
+#endif
 
 #include "pipeline/m2_loader.hpp"
 #include "pipeline/blp_loader.hpp"
@@ -154,6 +159,8 @@ public:
     /// Where a key bone's pivot is in the world, as the instance stands now
     /// and as its bones were last posed. False if it has no such bone.
     bool getInstanceKeyBoneWorld(uint32_t instanceId, int32_t keyBoneId, glm::vec3& out) const;
+    /// GLB metres to the settled left forearm, only on the fitted glove and rig.
+    bool leftCuffTransform(uint32_t instanceId, glm::mat4& out) const;
     /// Has an arm (0 left, 1 right) reach for a wrist in the world, turned as
     /// an OpenXR wrist joint is - -Z to the fingers, +Y the back of the hand -
     /// instead of playing its animation. Taken against where the instance
@@ -164,9 +171,15 @@ public:
     /// `thumbAim`, where there is one, is two directions in the wrist's own
     /// axes - the thumb's metacarpal and proximal phalanx - which the thumb's
     /// two bones are turned to instead of being bent.
-    void setInstanceArmReach(uint32_t instanceId, int arm, bool reach, const glm::vec3& wrist = glm::vec3(0.0f),
+    enum class ArmInput { ClearFrame, Lost, Controller, Tracked, Fake };
+    struct ArmPlacement {
+        glm::vec2 neckTarget{0.0f};  // horizontal world position, same head sample as the wrists
+        glm::vec2 bodyOffset{0.0f};  // applied before animation
+        static glm::vec2 within(glm::vec2 offset);
+    };
+    void setInstanceArmReach(uint32_t instanceId, int arm, ArmInput input, const glm::vec3& wrist = glm::vec3(0.0f),
                              const glm::mat3& wristTurn = glm::mat3(1.0f), const float* fingerBend = nullptr,
-                             const glm::vec3* thumbAim = nullptr);
+                             const glm::vec3* thumbAim = nullptr, const ArmPlacement* placement = nullptr);
     /// Draws only the instance's forearms and hands, and of what hangs from
     /// it only what the hands hold; it casts no shadow meanwhile.
     void setInstanceArmsOnly(uint32_t instanceId, bool armsOnly);
@@ -309,6 +322,10 @@ private:
     // for the lifetime of the instance, while the wrist targets change.
     struct ReachRig {
         explicit ReachRig(const pipeline::M2Model& model);
+        int head = -1;
+        bool uploadTwist(void* mapped) const;
+        bool twistEnabled = false;
+        xr::TwistPalette twist[2];
         struct Arm {
             int upper = -1, fore = -1, hand = -1;
             int first[5] = {-1, -1, -1, -1, -1};
@@ -316,6 +333,10 @@ private:
             int thumbTip = -1;
             int fingerCount = 0;
             glm::mat3 wristBasis{1.0f};
+            xr::ElbowState swivel;
+            int clavicle = -1;
+            xr::ShoulderState shoulder;
+            xr::TwistHistory roll;
             std::vector<int> descendants;
         } arms[2];
         std::vector<uint8_t> posed;
@@ -344,8 +365,12 @@ private:
         bool headless = false;  // see setInstanceHeadless
         // See setInstanceArmReach; the wrist in the model's own space.
         bool armReach[2] = {false, false};
+        ArmInput armInput[2] = {ArmInput::Lost, ArmInput::Lost};
         std::unique_ptr<ReachRig> reachRig;
         bool armsOnly = false;  // see setInstanceArmsOnly
+        unsigned stopProbeFrame = 0;  // fake wrists only, zero outside the probe
+        bool anchorWrists = false;
+        ArmPlacement armPlacement;
         glm::vec3 armReachAt[2] = {glm::vec3(0.0f), glm::vec3(0.0f)};
         glm::mat3 armReachTurn[2] = {glm::mat3(1.0f), glm::mat3(1.0f)};
         bool armFingers[2] = {false, false};

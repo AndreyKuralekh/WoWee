@@ -68,6 +68,7 @@
 #include <unordered_set>
 #ifdef WOWEE_VR
 #include "xr/xr_system.hpp"
+#include "xr/xr_chat_gate.hpp"
 #endif
 
 namespace {
@@ -1874,7 +1875,12 @@ void GameScreen::processTargetInput(game::GameHandler& gameHandler) {
             const float screenH = services_.window
                 ? static_cast<float>(services_.window->getHeight()) : 0.0f;
             ui::mouseToTreeSpace(lx, ly, screenH, widgets.uiScale());
-            if (widgets.linkAt(lx, ly)) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            const auto* link = widgets.linkAt(lx, ly);
+#ifdef WOWEE_VR
+            if (link && xr::protectChat() && !engine->editBoxHasFocus() &&
+                xr::chatPart(widgets, link->widget)) link = nullptr;
+#endif
+            if (link) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
     }
 

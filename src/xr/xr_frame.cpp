@@ -2,6 +2,7 @@
 // stereo frame is copied into, and the panel the window is shown on.
 
 #include "xr/xr_system.hpp"
+#include "core/env_flag.hpp"
 
 #include "core/logger.hpp"
 #include "xr/frame_waits.hpp"
@@ -500,6 +501,7 @@ void XrSystem::endSession() {
 // frame and look at both halves of it in the window.
 void XrSystem::startFake() {
     fake_ = true;
+    bodyCapture_.open(XR_NULL_HANDLE, XR_NULL_SYSTEM_ID, XR_NULL_HANDLE, false, false, true);
     frame_ = std::make_unique<FrameData>();
     eyeWidth_ = 1344;
     eyeHeight_ = 1440;
@@ -827,6 +829,7 @@ void XrSystem::beginFrame() {
             return v && *v ? static_cast<float>(std::atof(v)) : 0.0f;
         }();
         updateCrouch(drop);
+        if (bodyCapture_.recording()) recordBodyFrame(0, nullptr);
         return;
     }
     if (instance_ == XR_NULL_HANDLE) return;
@@ -910,6 +913,14 @@ void XrSystem::beginFrame() {
     }
     xr::markBegin(xr::BeginPart::Locate);
     locateHands(f.displayTime);
+    if (bodyCapture_.recording()) {
+        XrPosef head = f.views[0].pose;
+        const auto& right = f.views[1].pose.position;
+        head.position.x = (head.position.x + right.x) * 0.5f;
+        head.position.y = (head.position.y + right.y) * 0.5f;
+        head.position.z = (head.position.z + right.z) * 0.5f;
+        recordBodyFrame(f.displayTime, &head);
+    }
     xr::markBegin(xr::BeginPart::Hands);
 
     // The pointer is the system's, and the system's is not in the picture;
@@ -1068,7 +1079,7 @@ void XrSystem::recordFakePreview(VkCommandBuffer cmd, VkImage windowImage, VkExt
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
     }
     // The eyes only: the window is being written here, and has no panel of its own.
-    if (f.dumpsLeft > 0) recordDump(cmd, VK_NULL_HANDLE, {});
+    if (f.dumpsLeft > 0 && !core::envFlagEnabled("WOWEE_VR_UI_PROBE")) recordDump(cmd, VK_NULL_HANDLE, {});
     transition(cmd, windowImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 }
 
@@ -1260,6 +1271,14 @@ void XrSystem::drawFrameRate() {
 // panel is its sRGB twin of the same size.
 void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D windowExtent) {
     const bool drawnLarge = frame_ && std::exchange(frame_->interfaceDrawn, false);
+    // The fake window contains the side-by-side preview and the shared UI.
+    // Capture it after ImGui, alongside the two uncomposited eyes.
+    if (fake_ && frame_ && frame_->begun && frame_->dumpsLeft > 0 &&
+        frame_->eyesCopied == (1u << kEyeCount) - 1u && core::envFlagEnabled("WOWEE_VR_UI_PROBE")) {
+        transition(cmd, windowImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        recordDump(cmd, windowImage, windowExtent);
+        transition(cmd, windowImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    }
     if (fake_ || !frame_ || !frame_->begun || !frame_->shouldRender) return;
     FrameData& f = *frame_;
     if (f.beam.acquired && !f.beamFilling) {

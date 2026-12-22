@@ -16,6 +16,9 @@
  */
 #include <atomic>
 #include "rendering/character_renderer.hpp"
+#ifdef WOWEE_VR
+#include "xr/xr_wrist_capture.hpp"
+#endif
 #include "rendering/m2_renderer.hpp"
 #include "rendering/pom_quality.hpp"
 #include "rendering/shadow_params.hpp"
@@ -2516,16 +2519,40 @@ void CharacterRenderer::calculateBoneMatrices(CharacterInstance& instance) {
 
     const bool armsOwnSequences = (instance.armSequenceIndex[0] >= 0 || instance.armSequenceIndex[1] >= 0) &&
                                   instance.boneArm.size() == numBones;
+    int bodySequence = instance.currentSequenceIndex;
+    float bodyTime = instance.animationTime;
 #ifdef WOWEE_VR
     const bool reaching = instance.armReach[0] || instance.armReach[1];
     if (reaching) instance.boneLocals.resize(numBones);
+    // Pose just the local avatar. No movement input, packets or changes to
+    // animation controller state. Stop at four phases of the same run cycle.
+    static const bool stopProbe = core::envFlagEnabled("WOWEE_VR_STOP_PROBE", false) &&
+                                  core::envFlagEnabled("WOWEE_VR_FAKE", false);
+    if (stopProbe && instance.armReach[0] && instance.armReach[1] &&
+        instance.armInput[0] == ArmInput::Fake && instance.armInput[1] == ArmInput::Fake &&
+        instance.stopProbeFrame < 241) {
+        const unsigned frame = instance.stopProbeFrame++;
+        const unsigned step = frame % 60;
+        const bool run = step >= 12 && step < 42;
+        for (size_t i = 0; frame < 240 && i < model.sequences.size(); ++i) {
+            const auto& seq = model.sequences[i];
+            if (seq.id != (run ? anim::RUN : anim::STAND) || seq.variationIndex || !seq.duration) continue;
+            bodySequence = static_cast<int>(i);
+            const float ms = run ? (step - 12) * (1000.0f / 30) + (frame / 60) * (seq.duration * 0.25f)
+                                 : (step >= 42 ? step - 42 : step + 18) * (1000.0f / 30);
+            bodyTime = std::fmod(ms, static_cast<float>(seq.duration));
+            if (step == 41 || step == 42)
+                LOG_INFO("VR stop pose: ", frame, " anim=", seq.id, " ms=", bodyTime);
+            break;
+        }
+    }
 #endif
 
     for (size_t i = 0; i < numBones; i++) {
         const auto& bone = model.bones[i];
 
-        int sequence = instance.currentSequenceIndex;
-        float time = instance.animationTime;
+        int sequence = bodySequence;
+        float time = bodyTime;
         const int arm = armsOwnSequences ? instance.boneArm[i] : -1;
         if (arm >= 0 && instance.armSequenceIndex[arm] >= 0) {
             sequence = instance.armSequenceIndex[arm];
@@ -2596,6 +2623,9 @@ void CharacterRenderer::calculateBoneMatrices(CharacterInstance& instance) {
     // same fault. tools/bounded_log_check.py reports it.
     if (diagFrames < 3) diagFrames++;
 #ifdef WOWEE_VR
+    if (instance.reachRig) {
+        for (auto& t : instance.reachRig->twist) t.params = glm::mat4(0.0f);
+    }
     if (reaching) reachArms(instance);
 #endif
 }
@@ -2661,6 +2691,9 @@ bool findArm(const pipeline::M2Model& model, int arm, int& upper, int& fore, int
 CharacterRenderer::ReachRig::ReachRig(const pipeline::M2Model& model) : posed(model.bones.size()) {
     const auto& bones = model.bones;
     const int n = static_cast<int>(bones.size());
+    for (int i = 0; i < n; ++i) {
+        if (bones[i].keyBoneId == kKeyBoneHead) { head = i; break; }
+    }
     const auto firstChild = [&](int parent) {
         if (parent >= 0) {
             for (int i = parent + 1; i < n; ++i)
@@ -2672,6 +2705,15 @@ CharacterRenderer::ReachRig::ReachRig(const pipeline::M2Model& model) : posed(mo
     for (int arm = 0; arm < 2; ++arm) {
         auto& rig = arms[arm];
         if (!findArm(model, arm, rig.upper, rig.fore, rig.hand)) continue;
+        // Only rotate a dedicated left/right shoulder key bone. Never move
+        // a shared spine parent or leave an unrelated branch behind.
+        const int parentBone = bones[rig.upper].parentBone;
+        if (parentBone >= 0 && parentBone < rig.upper && bones[parentBone].keyBoneId == 2 + arm &&
+            std::count_if(bones.begin(), bones.end(), [parentBone](const auto& b) {
+                return b.parentBone == parentBone;
+            }) == 1) {
+            rig.clavicle = parentBone;
+        }
         const int hand = rig.hand;
         glm::vec3 fingers(0.0f);
         int found = 0;
@@ -2715,6 +2757,28 @@ CharacterRenderer::ReachRig::ReachRig(const pipeline::M2Model& model) : posed(mo
         LOG_INFO("VR body: ", arm == 0 ? "left" : "right", " arm bones ", rig.upper, " ",
                  rig.fore, " ", hand, ", ", found, " finger key bones under the hand");
     }
+    if (!core::envFlagEnabled("WOWEE_VR_WRIST_TWIST", true)) return;
+    // The prototype is calibrated for the captured HumanFemale HD rig only.
+    if (n != 219 || model.vertices.size() != 17157) return;
+    for (int arm = 0; arm < 2; ++arm) {
+        const auto& rig = arms[arm];
+        const auto ids = xr::kTwistBones[arm];
+        if (rig.upper != ids.upper || rig.fore != ids.fore || rig.hand != ids.hand ||
+            bones[ids.half].parentBone != ids.fore || bones[ids.end].parentBone != ids.fore) return;
+        const auto& e = bones[ids.fore].pivot;
+        const auto& w = bones[ids.hand].pivot;
+        if (glm::length(bones[ids.half].pivot - .5f * (e + w)) > 1e-5f ||
+            glm::length(bones[ids.end].pivot - w) > 1e-5f) return;
+    }
+    twistEnabled = true;
+    LOG_INFO("VR wrist twist: matched HumanFemale rig");
+}
+
+bool CharacterRenderer::ReachRig::uploadTwist(void* mapped) const {
+    static_assert(xr::kTwistFirst + 8 == MAX_BONES);
+    if (!mapped || !twistEnabled || !(twist[0].params[0].w || twist[1].params[0].w)) return false;
+    std::memcpy(static_cast<char*>(mapped) + xr::kTwistFirst * sizeof(glm::mat4), twist, sizeof(twist));
+    return true;
 }
 
 // Each reaching arm posed after its animation: the upper arm and the forearm
@@ -2732,17 +2796,56 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
     if (static_cast<int>(instance.boneLocals.size()) != n || bones.size() != m.size()) return;
     if (!instance.reachRig) instance.reachRig = std::make_unique<ReachRig>(instance.cachedModel->data);
     auto& posed = instance.reachRig->posed;
+    // vrSettleBody will translate the whole posed model to put its animated
+    // neck behind the eyes. Anticipate only the animation part, keeping the
+    // same head sample as the targets. Never accumulate this on armReachAt.
+    glm::vec3 shift(0.0f);
+    const int head = instance.reachRig->head;
+    if (instance.anchorWrists && head >= 0 && !instance.hasOverrideModelMatrix) {
+        const auto& placement = instance.armPlacement;
+        const glm::mat4 model = getModelMatrix(instance);
+        const glm::vec2 neck(model * m[head] * glm::vec4(bones[head].pivot, 1.0f));
+        const glm::vec2 by = placement.neckTarget - neck;
+        const glm::vec2 after = ArmPlacement::within(placement.bodyOffset + by);
+        shift = glm::inverse(glm::mat3(model)) * glm::vec3(after - placement.bodyOffset, 0.0f);
+        static const bool logged = [] { LOG_INFO("VR wrist anchor: active"); return true; }();
+        (void)logged;
+    }
     for (int arm = 0; arm < 2; ++arm) {
         if (!instance.armReach[arm]) continue;
-        const auto& rig = instance.reachRig->arms[arm];
+        const glm::vec3 target = instance.armReachAt[arm] - shift;
+        auto& rig = instance.reachRig->arms[arm];
         const int upper = rig.upper, fore = rig.fore, hand = rig.hand;
         if (upper < 0 || fore < 0 || hand < 0) continue;
 
         const glm::vec3 pU = bones[upper].pivot, pF = bones[fore].pivot, pH = bones[hand].pivot;
         const float a = glm::length(pF - pU), b = glm::length(pH - pF);
         if (a < 1e-4f || b < 1e-4f) continue;
-        const glm::vec3 shoulder(m[upper] * glm::vec4(pU, 1.0f));
-        const glm::vec3 toWrist = instance.armReachAt[arm] - shoulder;
+        const glm::vec3 baseShoulder(m[upper] * glm::vec4(pU, 1.0f));
+        glm::vec3 shoulder = baseShoulder, collarVector(0.0f);
+        static const bool mobileElbow = core::envFlagEnabled("WOWEE_VR_MOBILE_ELBOW", true);
+        static const bool stabilize = core::envFlagEnabled("WOWEE_VR_STABLE_ELBOW", true);
+        static const bool quietElbow = core::envFlagEnabled("WOWEE_VR_QUIET_ELBOW", true);
+        static const bool mobileShoulder = core::envFlagEnabled("WOWEE_VR_MOBILE_SHOULDER", false);
+        const double now = mobileElbow ?
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0.0;
+        if (rig.clavicle >= 0) {
+            auto& matrix = m[rig.clavicle];
+            const glm::vec3 pivot = bones[rig.clavicle].pivot;
+            const glm::vec3 root(matrix * glm::vec4(pivot, 1.0f));
+            collarVector = baseShoulder - root;
+            if (mobileElbow && stabilize && mobileShoulder) {
+                const bool starting = rig.shoulder.time < 0.0;
+                const glm::mat3 turn = xr::shoulderTurn(rig.shoulder, now, arm, collarVector,
+                    target - baseShoulder, a + b, instance.armReachTurn[arm]);
+                if (rig.shoulder.time >= 0.0) {
+                    if (starting) LOG_INFO("VR arm: mobile shoulder active, side ", arm, ", bone ", rig.clavicle);
+                    shoulder += turn * collarVector - collarVector;
+                    matrix = boneAt(root, turn, glm::mat3(matrix), pivot);
+                }
+            }
+        }
+        const glm::vec3 toWrist = target - shoulder;
         const float d = glm::length(toWrist);
         if (d < 1e-4f) continue;
         const glm::vec3 along = toWrist / d;
@@ -2759,8 +2862,18 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
         const glm::vec3 pole = glm::normalize(glm::vec3(-0.35f, arm == 0 ? 0.6f : -0.6f, -1.0f));
         glm::vec3 bend = pole - along * glm::dot(pole, along);
         bend = glm::length(bend) > 1e-4f ? glm::normalize(bend) : glm::vec3(0.0f, 0.0f, -1.0f);
-        const glm::vec3 elbow = shoulder + along * (upperLength * cosine) + bend * (upperLength * sine);
+        glm::vec3 elbow = shoulder + along * (upperLength * cosine) + bend * (upperLength * sine);
         const glm::vec3 wrist = shoulder + along * reach;
+        if (mobileElbow) {
+            if (rig.swivel.time < 0.0) {
+                LOG_INFO("VR arm: mobile elbow active, side ", arm);
+                if (stabilize) LOG_INFO("VR arm: stabilized elbow active, side ", arm);
+                if (stabilize && quietElbow && arm == 0) LOG_INFO("VR arm: quiet elbow active, side ", arm);
+            }
+            elbow = xr::solveElbow(rig.swivel, now, arm, shoulder, wrist, pole,
+                                   upperLength * cosine, upperLength * sine, instance.armReachTurn[arm],
+                                   stabilize, quietElbow);
+        }
 
         const glm::vec3 upperRest = (pF - pU) / a, foreRest = (pH - pF) / b;
         const glm::mat3 upperNow = turnOf(m[upper]), foreNow = turnOf(m[fore]);
@@ -2880,6 +2993,20 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
             const glm::mat4& from = parent == upper ? upperPlain : parent == fore ? forePlain : m[parent];
             m[i] = from * instance.boneLocals[i];
         }
+        if (instance.reachRig->twistEnabled) {
+            const double time = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const bool first = rig.roll.time < 0;
+            if (xr::makeTwistPalette(instance.reachRig->twist[arm], rig.roll, time,
+                    xr::kTwistBones[arm], pF, pH, elbow, stretch, upperTurn, foreTurn, handTurn,
+                    m.data(), instance.boneLocals.data()) && first) {
+                LOG_INFO("VR wrist twist: active, side ", arm);
+            }
+        }
+        xr::captureWristPose({arm, upper, fore, hand, stretch, shoulder, elbow, wrist,
+                              target, foreTurn, handTurn, instance.armReachTurn[arm],
+                              instance.cachedModel->data, instance.activeGeosets, rig.descendants,
+                              m, instance.boneLocals, baseShoulder, collarVector, rig.clavicle});
     }
 }
 #endif
@@ -3122,7 +3249,12 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             : getModelMatrix(instance);
 
         // Push the model matrix and the room it stands in
-        const CharPush charPush{modelMat, instance.roomAmbient, instance.roomDirect, instance.roomToLight};
+        CharPush charPush{modelMat, instance.roomAmbient, instance.roomDirect, instance.roomToLight};
+        charPush.roomToLight.w = 0;
+#ifdef WOWEE_VR
+        if (instance.reachRig && instance.reachRig->uploadTwist(instance.boneMapped[frameIndex]))
+            charPush.roomToLight.w = 1;
+#endif
         vkCmdPushConstants(cmd, pipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                            0, sizeof(CharPush), &charPush);
 
@@ -3957,6 +4089,10 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
         currentTexSet = shadowParams_.set;
 
         ShadowPush push{.lightSpaceModel = lightSpaceMatrix * modelMat};
+#ifdef WOWEE_VR
+        if (inst.reachRig && inst.reachRig->uploadTwist(inst.boneMapped[frameIndex]))
+            push.sway.x = 1;
+#endif
         vkCmdPushConstants(cmd, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
                            0, sizeof(ShadowPush), &push);
 
@@ -4406,6 +4542,30 @@ void CharacterRenderer::nudgeInstance(uint32_t instanceId, const glm::vec3& by) 
     instance.position += by;
     instance.moveStart += by;
     instance.moveEnd += by;
+    // vrBeginViews has cleared armReach for the next frame, but the source
+    // and targets of the pose just computed are still available.
+    if (instance.stopProbeFrame && instance.stopProbeFrame <= 240 && instance.reachRig &&
+        instance.armInput[0] == ArmInput::Fake && instance.armInput[1] == ArmInput::Fake) {
+        // Compare the actual hand pivots after placement to the input targets.
+        // Work with differences to avoid rounding at large world coordinates.
+        const glm::mat3 linear(getModelMatrix(instance));
+        const auto& bones = instance.cachedModel->data.bones;
+        auto pivot = [&](int i) {
+            return glm::vec3(instance.boneMatrices[i] * glm::vec4(bones[i].pivot, 1.0f));
+        };
+        for (int side = 0; side < 2; ++side) {
+            const auto& rig = instance.reachRig->arms[side];
+            if (rig.hand < 0 || rig.fore < 0) continue;
+            const glm::vec3 hand = pivot(rig.hand);
+            const glm::vec3 error = by + linear * (hand - instance.armReachAt[side]);
+            const float length = glm::distance(bones[rig.hand].pivot, bones[rig.fore].pivot);
+            if (length < 1e-4f) continue;
+            LOG_INFO("VR stop sample: ", instance.stopProbeFrame - 1, " side=", side,
+                     " shift=", glm::length(by), " error=", glm::length(error),
+                     " forward=", glm::dot(error, glm::normalize(linear[0])),
+                     " stretch=", glm::distance(hand, pivot(rig.fore)) / length);
+        }
+    }
     // The weapons were placed from it as the bones were posed.
     const glm::mat4 shift = glm::translate(glm::mat4(1.0f), by);
     for (const auto& wa : instance.weaponAttachments) {
@@ -4435,15 +4595,28 @@ void CharacterRenderer::setInstanceArmsOnly(uint32_t instanceId, bool armsOnly) 
     }
 }
 
-void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, bool reach, const glm::vec3& wrist,
+void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInput input, const glm::vec3& wrist,
                                              const glm::mat3& wristTurn, const float* fingerBend,
-                                             const glm::vec3* thumbAim) {
+                                             const glm::vec3* thumbAim, const ArmPlacement* placement) {
     auto it = instances.find(instanceId);
     if (it == instances.end() || arm < 0 || arm > 1) return;
     CharacterInstance& instance = it->second;
+    // The unconditional reset before each frame is not a tracking loss.
+    if (input != ArmInput::ClearFrame && instance.armInput[arm] != input) {
+        if (instance.reachRig) {
+            instance.reachRig->arms[arm].swivel = {};
+            instance.reachRig->arms[arm].shoulder = {};
+            instance.reachRig->arms[arm].roll = {};
+            instance.reachRig->twist[arm].params = glm::mat4(0.0f);
+        }
+        instance.armInput[arm] = input;
+    }
+    const bool reach = input != ArmInput::ClearFrame && input != ArmInput::Lost;
     instance.armReach[arm] = reach;
     instance.armFingers[arm] = reach && fingerBend;
     if (!reach) return;
+    instance.anchorWrists = placement != nullptr;
+    if (placement) instance.armPlacement = *placement;
     if (fingerBend) std::copy(fingerBend, fingerBend + 10, instance.armFingerBend[arm]);
     instance.armThumbAimed[arm] = thumbAim != nullptr;
     if (thumbAim) {
@@ -4453,6 +4626,39 @@ void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, bool r
     const glm::mat4 model = instance.hasOverrideModelMatrix ? instance.overrideModelMatrix : getModelMatrix(instance);
     instance.armReachAt[arm] = glm::vec3(glm::inverse(model) * glm::vec4(wrist, 1.0f));
     instance.armReachTurn[arm] = glm::transpose(turnOf(model)) * wristTurn;
+}
+
+bool CharacterRenderer::leftCuffTransform(uint32_t instanceId, glm::mat4& out) const {
+    auto it = instances.find(instanceId);
+    if (it == instances.end()) return false;
+    const auto& instance = it->second;
+    if (!instance.cachedModel || !instance.reachRig || !instance.reachRig->twistEnabled ||
+        instance.hasOverrideModelMatrix || instance.armInput[0] == ArmInput::Lost ||
+        !instance.activeGeosets.count(401)) return false;
+    for (auto g : instance.activeGeosets)
+        if (g / 100 == 4 && g != 401) return false;
+    const auto& twist = instance.reachRig->twist[0];
+    if (!twist.params[0].w) return false;
+    const auto ids = xr::kTwistBones[0];
+    const auto& bones = instance.cachedModel->data.bones;
+    const glm::vec3 rest = bones[ids.hand].pivot - bones[ids.fore].pivot;
+    const glm::vec3 elbow(twist.params[2]), axis(twist.params[3]);
+    const glm::mat3 base(twist.base[0]);
+    const float length = glm::length(base * rest);
+    constexpr float metre = 1.0f / 0.9144f;
+    constexpr float inset = 0.061f * metre;
+    if (!(length > inset)) return false;
+    // Same moving cross-section and 20 degree thumb bias as fit_cuff.py.
+    const float phase = glm::clamp((length - inset) / (.96f * length), 0.f, 1.f);
+    const float roll = twist.params[2].w * phase + glm::radians(20.f);
+    const glm::vec3 palm = base * glm::cross(rest, glm::vec3(1, 0, 0));
+    const glm::vec3 up = glm::mat3(glm::rotate(glm::mat4(1), roll, axis)) * glm::normalize(palm);
+    const glm::vec3 right = glm::normalize(glm::cross(axis, up));
+    // glTF +Y is the face normal; -Z points along the arm towards the wrist.
+    const glm::mat4 local(glm::vec4(right * metre, 0), glm::vec4(glm::cross(right, axis) * metre, 0),
+                          glm::vec4(-axis * metre, 0), glm::vec4(elbow + axis * (length - inset), 1));
+    out = getModelMatrix(instance) * local;
+    return true;
 }
 
 bool CharacterRenderer::getInstanceKeyBoneWorld(uint32_t instanceId, int32_t keyBoneId, glm::vec3& out) const {

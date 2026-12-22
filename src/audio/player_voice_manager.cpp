@@ -2,6 +2,9 @@
 #include "audio/audio_engine.hpp"
 #include "pipeline/asset_manager.hpp"
 #include "core/logger.hpp"
+#ifdef WOWEE_VR
+#include "core/env_flag.hpp"
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -82,6 +85,13 @@ const char* speechToken(PlayerErrorSpeech type) {
     return nullptr;
 }
 
+std::string speechPrefix(const RaceVoiceInfo& info, uint8_t gender) {
+    const char* name = gender == 1 ? "Female" : "Male";
+    std::string dir = std::string("Sound\\Character\\") + info.folder + "\\";
+    if (info.dirPrefix) dir += std::string(info.dirPrefix) + name + "ErrorMessages\\";
+    return dir + info.filePrefix + name + "_err_";
+}
+
 constexpr PlayerErrorSpeech kAllSpeechTypes[] = {
     PlayerErrorSpeech::NO_MANA,
     PlayerErrorSpeech::NO_RAGE,
@@ -123,11 +133,19 @@ constexpr PlayerErrorSpeech kAllSpeechTypes[] = {
 } // namespace
 
 bool PlayerVoiceManager::initialize(pipeline::AssetManager* assets) {
+#ifdef WOWEE_VR
+    drainVoice();
+    asyncVoice_ = core::envFlagEnabled("WOWEE_VR") && core::envFlagEnabled("WOWEE_VR_ASYNC_VOICE", true);
+    if (asyncVoice_) LOG_INFO("VR error voice: asynchronous reads enabled");
+#endif
     assetManager_ = assets;
     return assetManager_ != nullptr;
 }
 
 void PlayerVoiceManager::shutdown() {
+#ifdef WOWEE_VR
+    drainVoice();
+#endif
     library_.clear();
     loadedRace_ = -1;
     loadedGender_ = -1;
@@ -148,16 +166,10 @@ void PlayerVoiceManager::ensureLibrary(uint8_t raceId, uint8_t gender) {
     const RaceVoiceInfo* info = raceVoiceInfo(raceId);
     if (!info || !assetManager_) return;
 
-    const char* genderStr = (gender == 1) ? "Female" : "Male";
-
-    std::string dir = std::string("Sound\\Character\\") + info->folder + "\\";
-    if (info->dirPrefix) {
-        dir += std::string(info->dirPrefix) + genderStr + "ErrorMessages\\";
-    }
-
+    const auto prefix = speechPrefix(*info, gender);
     size_t totalSamples = 0;
     for (PlayerErrorSpeech type : kAllSpeechTypes) {
-        const std::string base = dir + info->filePrefix + genderStr + "_err_" + speechToken(type);
+        const std::string base = prefix + speechToken(type);
         auto& samples = library_[static_cast<uint8_t>(type)];
         // Variant numbering is sparse (e.g. 02, 04, 06) - probe each slot individually
         for (int n = 1; n <= 8; ++n) {
@@ -189,6 +201,18 @@ void PlayerVoiceManager::playError(PlayerErrorSpeech type, uint8_t raceId, uint8
         if (elapsed < PLAY_COOLDOWN) return;
     }
 
+#ifdef WOWEE_VR
+    if (asyncVoice_) {
+        const auto* info = raceVoiceInfo(raceId);
+        const auto* token = speechToken(type);
+        if (info && token && !errorVoice_.pending()) {
+            errorVoice_.request(*assetManager_, speechPrefix(*info, gender) + token, raceId, gender, rng_);
+            if (core::envFlagEnabled("WOWEE_VR_DEBUG"))
+                LOG_INFO("VR error voice: queued ", token, " in ", errorVoice_.elapsedMs(), " ms");
+        }
+        return;
+    }
+#endif
     ensureLibrary(raceId, gender);
 
     auto it = library_.find(static_cast<uint8_t>(type));
@@ -202,6 +226,19 @@ void PlayerVoiceManager::playError(PlayerErrorSpeech type, uint8_t raceId, uint8
         lastPlayTime_ = now;
     }
 }
+
+#ifdef WOWEE_VR
+void PlayerVoiceManager::updateVoice(uint8_t raceId, uint8_t gender) {
+    auto data = errorVoice_.poll(raceId, gender);
+    if (data.empty() || !enabled_ || !AudioEngine::instance().isInitialized()) return;
+    const double delay = errorVoice_.elapsedMs();
+    const bool played = AudioEngine::instance().playSound2D(data, volumeScale_, 1.0f);
+    if (played) lastPlayTime_ = std::chrono::steady_clock::now();
+    if (core::envFlagEnabled("WOWEE_VR_DEBUG"))
+        LOG_INFO("VR error voice: played=", played, " bytes=", data.size(), " queue to poll ", delay,
+                 " ms, play ", errorVoice_.elapsedMs() - delay, " ms");
+}
+#endif
 
 } // namespace audio
 } // namespace wowee
