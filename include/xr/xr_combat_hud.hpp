@@ -17,7 +17,7 @@ enum class Layout { Off, Arcs, Runes };
 inline Layout layout() {
     static const auto value = [] {
         const char* key = std::getenv("WOWEE_VR_COMBAT_HUD");
-        const std::string_view mode = key ? key : "";
+        const std::string_view mode = key && *key ? key : "A";
         if (mode == "A") return Layout::Arcs;
         if (mode == "B") return Layout::Runes;
         return Layout::Off;

@@ -7,7 +7,7 @@
 namespace wowee::xr {
 
 inline bool protectChat() {
-    static const bool enabled = core::envFlagEnabled("WOWEE_VR_CHAT_READONLY");
+    static const bool enabled = core::envFlagEnabled("WOWEE_VR_CHAT_READONLY", true);
     return enabled && (system().sessionRunning() || system().fakeHeadset());
 }
 
