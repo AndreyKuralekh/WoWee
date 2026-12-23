@@ -38,5 +38,36 @@ int main() {
     assert(!s.update(cast(0.5f, false), 10, 2, 1));
     assert(!s.update(lock, 10, 2, 1.01));  // interrupted and locked
     assert(!s.update(ready, 11, 2, 1.02)); // new action
+    // Layout C: the ribbon shows the true share, only the phase says ready.
+    assert(parseLayout("") == Layout::Arcs && parseLayout("A") == Layout::Arcs);
+    assert(parseLayout("B") == Layout::Runes && parseLayout("C") == Layout::Crescents);
+    assert(parseLayout("0") == Layout::Off && parseLayout("c") == Layout::Off);
+    const float almost = std::nextafter(1.0f, 0.0f);
+    for (float input : {0.0f, 0.75f, 0.95f, 0.99f, almost}) {
+        assert(swing(input, true).share() == input && !swing(input, true).ready());
+        assert(percent(swing(input, true).share()) < 100);
+    }
+    assert(percent(0.999f) == 99 && percent(1) == 100);
+    assert(lock.share() == 1 && !lock.ready() && ready.share() == 1);
+    assert(resource(0, 100) == 0 && resource(5, 0) < 0 && resource(200, 100) == 1);
+    // First sight, and the same action back after hiding: no flash.
+    Signal fresh;
+    assert(!fresh.update(ready, 10, 1, 0));
+    assert(!fresh.update(swing(0.99f, true), 10, 1, 1));
+    assert(!fresh.update(Gauge{}, 10, 1, 1.1));
+    assert(!fresh.update(ready, 10, 1, 1.2));
+    assert(!fresh.update(swing(almost, true), 10, 1, 2));
+    assert(fresh.update(ready, 10, 1, 2.1) && !fresh.update(ready, 10, 1, 2.27));
+    Fade fade;
+    assert(fade.update(true, 10) == 1 && fade.update(false, 0.1f) < 1 && fade.update(false, 10) == 0);
+    // Mirrored brackets, bulging outwards, filled from below along the length.
+    const auto leftArc = Crescent::make(230, 490, 590, -1), rightArc = Crescent::make(1690, 490, 590, 1);
+    const auto near = [](float a, float b) { return std::abs(a - b) < 0.05f; };
+    assert(near(leftArc.at(0.5f).x, 230) && near(leftArc.at(0).y, 785) && near(leftArc.at(1).y, 195));
+    assert(leftArc.at(0).x > 230 && leftArc.at(0.5f, 5).x < 230);
+    for (float t = 0; t < 1; t += 0.1f) {
+        assert(near(leftArc.at(t).x + rightArc.at(t).x, 1920) && near(leftArc.at(t).y, rightArc.at(t).y));
+        assert(leftArc.at(t + 0.1f).y < leftArc.at(t).y);
+    }
     std::cout << "VR combat indicator checks passed\n";
 }

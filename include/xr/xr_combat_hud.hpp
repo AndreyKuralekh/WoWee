@@ -8,19 +8,13 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
-#include <string_view>
 
 namespace wowee::xr::combat {
-
-enum class Layout { Off, Arcs, Runes };
 
 inline Layout layout() {
     static const auto value = [] {
         const char* key = std::getenv("WOWEE_VR_COMBAT_HUD");
-        const std::string_view mode = key && *key ? key : "A";
-        if (mode == "A") return Layout::Arcs;
-        if (mode == "B") return Layout::Runes;
-        return Layout::Off;
+        return parseLayout(key ? key : "");
     }();
     return value;
 }
@@ -31,6 +25,8 @@ struct Display {
     uint64_t target = 0;
     uint32_t spellId = 0;
     Gauge spell, weapon;
+    // The player's own, layout C. Negative: not known, or not this resource.
+    float mana = -1, vitality = -1;
 };
 
 inline const char* label(Phase p) {
@@ -52,9 +48,11 @@ inline Display sample(double time) {
     d.health = 0.71f;
     d.target = 1;
     d.spellId = 133;
+    d.mana = 0.90f;
+    d.vitality = 0.60f;
     if (time < 3.5) {
-        d.spell = cast(0.72f, false);
-        d.weapon = swing(0.63f, true);
+        d.spell = cast(0.75f, false);
+        d.weapon = swing(0.30f, true);
     } else if (time < 6.2) {
         const float value = time < 4.8 ? 0.95f : 0.99f;
         d.spell = d.weapon = {Phase::Waiting, value};
@@ -65,9 +63,14 @@ inline Display sample(double time) {
     } else if (time < 10.3) {
         d.spell = cast(0.63f, true);
         d.weapon = swing(1, true);
-    } else {
+    } else if (time < 11.7 || time > 13.0) {
         d.spell = {Phase::Blocked, 1};
         d.weapon = swing(0.45f, true);
+    } else {  // the target lost in the middle of a fight
+        d.target = 0;
+        d.name.clear();
+        d.health = -1;
+        d.mana = 0;
     }
     return d;
 }
@@ -121,20 +124,21 @@ inline void drawGauge(ImDrawList& dl, ImVec2 centre, float s, Gauge gauge, bool 
     }
 }
 
-inline void render(const Display& d, double now) {
-    const Layout mode = layout();
+struct Flash { bool spell = false, weapon = false; };
+
+// Once per frame, whichever layout draws.
+inline Flash updateSignals(const Display& d, double now) {
     static Signal left, right;
     const bool changed = left.previous != d.spell.phase || right.previous != d.weapon.phase ||
                          left.target != d.target || left.action != d.spellId;
     const bool star = left.update(d.spell, d.spellId, d.target, now);
     const bool blade = right.update(d.weapon, 0, d.target, now);
-    if (changed) LOG_INFO("VR combat: ", mode == Layout::Arcs ? "A" : "B",
+    if (changed) LOG_INFO("VR combat: ", layoutName(layout()),
                           " spell=", label(d.spell.phase), " weapon=", label(d.weapon.phase));
-    const auto size = ImGui::GetIO().DisplaySize;
-    const float s = std::min(size.x / 1920.0f, size.y / 1020.0f);
-    if (s <= 0) return;
-    const float x = size.x * 0.5f, y = size.y * 0.102f;
-    ImDrawList& dl = *ImGui::GetForegroundDrawList();
+    return {star, blade};
+}
+
+inline void drawTarget(ImDrawList& dl, const Display& d, float x, float y, float s) {
     if (d.target) {
         const float half = 164*s;
         const ImVec2 lo(x-half,y-16*s), hi(x+half,y+16*s);
@@ -157,6 +161,18 @@ inline void render(const Display& d, double now) {
         if (d.health >= 0) std::snprintf(percent,sizeof(percent),"%d%%",static_cast<int>(std::ceil(d.health*100)));
         text(ImVec2(hi.x-61*s,y-10*s),percent);
     }
+}
+
+// Layouts A and B, over the whole interface.
+inline void render(const Display& d, double now) {
+    const Layout mode = layout();
+    const auto [star, blade] = updateSignals(d, now);
+    const auto size = ImGui::GetIO().DisplaySize;
+    const float s = std::min(size.x / 1920.0f, size.y / 1020.0f);
+    if (s <= 0) return;
+    const float x = size.x * 0.5f, y = size.y * 0.102f;
+    ImDrawList& dl = *ImGui::GetForegroundDrawList();
+    drawTarget(dl, d, x, y, s);
     const float row = d.target ? y+57*s : y;
     const float offset = (mode == Layout::Arcs ? 76.0f : 48.0f)*s;
     drawGauge(dl,ImVec2(x-offset,row),s,d.spell,false,star,mode);

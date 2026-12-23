@@ -28,6 +28,7 @@
 #include "xr/xr_server.hpp"
 #include "xr/xr_system.hpp"
 #include "xr/xr_chat_gate.hpp"
+#include "xr/xr_combat_crescents.hpp"
 #include "xr/xr_combat_hud.hpp"
 #include "xr/frame_waits.hpp"
 #include "audio/player_voice_manager.hpp"
@@ -3848,8 +3849,18 @@ xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui
                                                         static_cast<float>(target->getMaxHealth()), 0.0f, 1.0f);
     }
     const bool casting = game.isCasting() && !game.isRestoring();
-    if (!self || !vr.combatAllowed() ||
-        (!d.target && !casting && !game.isInCombat() && !game.isAutoAttacking() && !game.getStrikeTarget())) return d;
+    bool active = d.target || casting || game.isInCombat() || game.isAutoAttacking() || game.getStrikeTarget();
+    if (self && layout() == Layout::Crescents) {
+        // The server's word as well: isInCombat() knows only the player's own
+        // swings and those who hit them.
+        active |= (self->getUnitFlags() & game::UNIT_FLAG_IN_COMBAT) != 0;
+        if (active && !game.isPlayerDead() && !game.isPlayerGhost()) {
+            d.vitality = resource(self->getHealth(), self->getMaxHealth());
+            // Rage, energy and the rest would lie in mana's blue.
+            if (self->getPowerType() == 0) d.mana = resource(self->getPowerByType(0), self->getMaxPowerByType(0));
+        }
+    }
+    if (!self || !vr.combatAllowed() || !active) return d;
     const auto distance = [&](const game::Unit& u) {
         const auto& p = game.movementInfoRef();
         return glm::distance(glm::vec3(p.x, p.y, p.z), glm::vec3(u.getLatestX(), u.getLatestY(), u.getLatestZ()));
@@ -5565,6 +5576,13 @@ void Application::render() {
         //
         // The same guard the layout runs under, so the two never disagree
         // about whether there is an interface to draw.
+#ifdef WOWEE_VR
+        // Under the interface: a bag or a book opened there covers them.
+        if (state == AppState::IN_GAME && xr::system().stereoFrame() &&
+            xr::combat::layout() == xr::combat::Layout::Crescents) {
+            xr::combat::renderCrescents(combatDisplay, ImGui::GetTime());
+        }
+#endif
         if (drawWidgets && addonManager_ && addonManager_->getLuaEngine() && renderer) {
             runRenderStage("frameXml->draw", [&] {
                 const ImGuiIO& uiIo = ImGui::GetIO();
@@ -5881,7 +5899,8 @@ void Application::render() {
         // Only now is the draw data closed.
     #ifdef WOWEE_VR
     if (state == AppState::IN_GAME && xr::system().stereoFrame() &&
-        xr::combat::layout() != xr::combat::Layout::Off) {
+        xr::combat::layout() != xr::combat::Layout::Off &&
+        xr::combat::layout() != xr::combat::Layout::Crescents) {
         xr::combat::render(combatDisplay, ImGui::GetTime());
     }
     xr::system().drawFrameRate();
