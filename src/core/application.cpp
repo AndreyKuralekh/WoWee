@@ -3901,7 +3901,8 @@ xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui
                 const auto aim = game.getSpellImplicitTargetA(id);
                 const bool enemy = game::spellclass::requiresHostileTarget(aim);
                 const bool ally = game::spellclass::requiresFriendlyTarget(aim);
-                bool allowed = game.getKnownSpells().count(id) && !game.isSpellPassive(id) &&
+                const bool alive = self->getHealth() > 0 && !game.isPlayerDead() && !game.isPlayerGhost();
+                bool allowed = alive && game.getKnownSpells().count(id) && !game.isSpellPassive(id) &&
                     (data.manaCost == 0 || self->getPowerByType(data.powerType) >= data.manaCost);
                 const bool canHelp = target && (guid == game.getPlayerGuid() || friendly(*target));
                 const bool fallback = ally && !canHelp && game.isAutoSelfCast();
