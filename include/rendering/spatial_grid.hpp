@@ -128,10 +128,15 @@ inline void refileBounds(SpatialGrid& grid,
 ///
 /// `seen` is the caller's scratch set, passed in because both callers hold a
 /// thread_local one: these queries run on the camera's async threads.
+///
+/// `repeatsHarmless`: the caller gets the same answer from an instance offered
+/// twice, and is spared the set. A cell of a furnished town holds hundreds of
+/// instances, and hashing them all was most of a floor query's time.
+template <typename OnId>
 inline void gatherIds(const SpatialGrid& grid, const glm::vec3& queryMin,
                       const glm::vec3& queryMax, std::unordered_set<uint32_t>& seen,
-                      const std::function<void(uint32_t)>& onId) {
-    seen.clear();
+                      OnId&& onId, bool repeatsHarmless = false) {
+    if (!repeatsHarmless) seen.clear();
     const GridCell minCell = toSpatialCell(queryMin);
     const GridCell maxCell = toSpatialCell(queryMax);
     for (int z = minCell.z; z <= maxCell.z; z++) {
@@ -140,7 +145,7 @@ inline void gatherIds(const SpatialGrid& grid, const glm::vec3& queryMin,
                 auto it = grid.find(GridCell{.x = x, .y = y, .z = z});
                 if (it == grid.end()) continue;
                 for (uint32_t id : it->second) {
-                    if (!seen.insert(id).second) continue;
+                    if (!repeatsHarmless && !seen.insert(id).second) continue;
                     onId(id);
                 }
             }

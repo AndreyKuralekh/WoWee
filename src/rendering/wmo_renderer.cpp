@@ -3512,7 +3512,8 @@ static bool rayAABBRange(const glm::vec3& origin, const glm::vec3& dir,
 /// chances to look in the wrong place.
 template <typename Group>
 static bool trianglesAlongRay(const Group& group, const glm::vec3& localOrigin,
-                              const glm::vec3& localDir, std::vector<uint32_t>& out) {
+                              const glm::vec3& localDir, std::vector<uint32_t>& out,
+                              float pad = 1.0f) {
     float tEnter = 0.0f, tExit = 0.0f;
     if (!rayAABBRange(localOrigin, localDir, group.boundingBoxMin,
                       group.boundingBoxMax, tEnter, tExit)) {
@@ -3520,10 +3521,10 @@ static bool trianglesAlongRay(const Group& group, const glm::vec3& localOrigin,
     }
     const glm::vec3 enter = localOrigin + localDir * tEnter;
     const glm::vec3 exit = localOrigin + localDir * tExit;
-    group.getTrianglesInRange(std::min(enter.x, exit.x) - 1.0f,
-                              std::min(enter.y, exit.y) - 1.0f,
-                              std::max(enter.x, exit.x) + 1.0f,
-                              std::max(enter.y, exit.y) + 1.0f, out);
+    group.getTrianglesInRange(std::min(enter.x, exit.x) - pad,
+                              std::min(enter.y, exit.y) - pad,
+                              std::max(enter.x, exit.x) + pad,
+                              std::max(enter.y, exit.y) + pad, out);
     return true;
 }
 
@@ -3836,7 +3837,7 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
         //
         // Darkshore's bridges are the placements with pitch. They are also the
         // ones you fall through.
-        if (!trianglesAlongRay(group, localOrigin, localDir, tl_triScratch)) return;
+        if (!trianglesAlongRay(group, localOrigin, localDir, tl_triScratch, kFloorRayPad)) return;
 
         for (uint32_t triStart : tl_triScratch) {
             const glm::vec3& v0 = verts[indices[triStart]];
@@ -3880,6 +3881,9 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
 
     // Fast path: current active interior group and its neighbors are usually
     // the right answer for player-floor queries while moving in cities/buildings.
+    // The full scan below leaves out what was tested here.
+    thread_local std::vector<uint32_t> testedGroups;
+    testedGroups.clear();
     if (activeGroup_.isValid() && activeGroup_.instanceIdx < instances.size()) {
         const auto& instance = instances[activeGroup_.instanceIdx];
         auto it = loadedModels.find(instance.modelId);
@@ -3903,6 +3907,7 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
                     return;
                 }
                 testGroupFloor(instance, model, group, localOrigin, localDir);
+                testedGroups.push_back(gi);
             };
 
             if (activeGroup_.groupIdx >= 0) {
@@ -3981,6 +3986,11 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
                     glZ - 4.0f > gMax.z) {
                     continue;
                 }
+            }
+            if (idx == activeGroup_.instanceIdx &&
+                std::find(testedGroups.begin(), testedGroups.end(), static_cast<uint32_t>(gi)) !=
+                    testedGroups.end()) {
+                continue;
             }
 
             const auto& group = model.groups[gi];

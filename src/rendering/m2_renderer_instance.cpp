@@ -843,7 +843,7 @@ void M2Renderer::rebuildSpatialIndex() {
 }
 
 void M2Renderer::gatherCandidates(const glm::vec3& queryMin, const glm::vec3& queryMax,
-                                  std::vector<size_t>& outIndices) const {
+                                  std::vector<size_t>& outIndices, bool repeatsHarmless) const {
     outIndices.clear();
 
     gatherIds(spatialGrid, queryMin, queryMax, tl_m2_candidateIdScratch,
@@ -852,7 +852,8 @@ void M2Renderer::gatherCandidates(const glm::vec3& queryMin, const glm::vec3& qu
                   if (idxIt != instanceIndexById.end()) {
                       outIndices.push_back(idxIt->second);
                   }
-              });
+              },
+              repeatsHarmless);
 
     // Safety fallback to preserve collision correctness if the spatial index
     // misses candidates (e.g. during streaming churn).
@@ -1292,7 +1293,8 @@ std::optional<float> M2Renderer::getFloorHeight(float glX, float glY, float glZ,
 
     glm::vec3 queryMin(glX - 2.0f, glY - 2.0f, glZ - 6.0f);
     glm::vec3 queryMax(glX + 2.0f, glY + 2.0f, glZ + 8.0f);
-    gatherCandidates(queryMin, queryMax, tl_m2_candidateScratch);
+    // The highest floor wins, and the same one twice is no higher.
+    gatherCandidates(queryMin, queryMax, tl_m2_candidateScratch, /*repeatsHarmless=*/true);
 
     for (size_t idx : tl_m2_candidateScratch) {
         const auto& instance = instances[idx];
@@ -1337,12 +1339,20 @@ std::optional<float> M2Renderer::getFloorHeight(float glX, float glY, float glZ,
             if (localRayLength <= 1e-5f) continue;
             const glm::vec3 localRayDir = localRayVector / localRayLength;
 
-            model.collision.getFloorTrisInRange(
-                std::min(localRayOrigin.x, localRayEnd.x) - 1.0f,
-                std::min(localRayOrigin.y, localRayEnd.y) - 1.0f,
-                std::max(localRayOrigin.x, localRayEnd.x) + 1.0f,
-                std::max(localRayOrigin.y, localRayEnd.y) + 1.0f,
-                tl_m2_collisionTriScratch);
+            const float rayMinX = std::min(localRayOrigin.x, localRayEnd.x) - kFloorRayPad;
+            const float rayMinY = std::min(localRayOrigin.y, localRayEnd.y) - kFloorRayPad;
+            const float rayMaxX = std::max(localRayOrigin.x, localRayEnd.x) + kFloorRayPad;
+            const float rayMaxY = std::max(localRayOrigin.y, localRayEnd.y) + kFloorRayPad;
+            // Beside the mesh there is nothing to hit, and the grid would not
+            // say so: it answers a query outside it with its border cells. In
+            // a furnished room that was every chair and mug around, whole.
+            const auto& mesh = model.collision;
+            if (rayMaxX < mesh.boundsMin.x || rayMinX > mesh.boundsMax.x ||
+                rayMaxY < mesh.boundsMin.y || rayMinY > mesh.boundsMax.y) {
+                tl_m2_collisionTriScratch.clear();
+            } else {
+                mesh.getFloorTrisInRange(rayMinX, rayMinY, rayMaxX, rayMaxY, tl_m2_collisionTriScratch);
+            }
 
             float bestWorldHitZ = -std::numeric_limits<float>::max();
             float bestHitNormalZ = 1.0f;

@@ -1397,7 +1397,8 @@ private:
     void clearAuxIndices();
     void appendAuxIndices(size_t index);
     void rebuildAuxIndices();
-    void gatherCandidates(const glm::vec3& queryMin, const glm::vec3& queryMax, std::vector<size_t>& outIndices) const;
+    void gatherCandidates(const glm::vec3& queryMin, const glm::vec3& queryMax, std::vector<size_t>& outIndices,
+                          bool repeatsHarmless = false) const;
 
     SpatialGrid spatialGrid;
     std::unordered_map<uint32_t, size_t> instanceIndexById;

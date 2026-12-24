@@ -61,6 +61,10 @@ inline float rayTriangleIntersect(const glm::vec3& origin, const glm::vec3& dir,
     return t > EPSILON ? t : -1.0f;  // behind the origin counts as a miss
 }
 
+/// How far round a floor ray its triangles are looked for. Only one the ray
+/// passes through can be the floor, so this covers rounding and nothing else.
+inline constexpr float kFloorRayPad = 0.05f;
+
 /// The sphere a collision query is restricted to, so that a query near the
 /// player does not walk every instance in the world.
 ///
