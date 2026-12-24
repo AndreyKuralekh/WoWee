@@ -2296,6 +2296,7 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
     otherPlayerMoveTimeMs_.clear();
     if (owner_.getSpellHandler()) owner_.getSpellHandler()->clearUnitCastStates();
     owner_.unitAurasCacheRef().clear();
+    if (owner_.getSpellHandler()) owner_.getSpellHandler()->clearUnitAurasCache();
     owner_.clearCombatText();
     owner_.getEntityManager().clear();
     owner_.clearHostileAttackers();

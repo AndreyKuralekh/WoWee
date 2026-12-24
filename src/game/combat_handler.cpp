@@ -1431,9 +1431,9 @@ void CombatHandler::setTarget(uint64_t guid) {
 
     owner_.setTargetGuidRaw(guid);
 
-    // Clear stale aura data from the previous target so the buff bar shows
-    // an empty state until the server sends SMSG_AURA_UPDATE_ALL for the new target.
-    if (owner_.getSpellHandler()) owner_.getSpellHandler()->clearTargetAuras();
+    // The previous target's auras go, and what is known of the new one's is
+    // shown: the server does not send them again for a selection.
+    if (owner_.getSpellHandler()) owner_.getSpellHandler()->seedTargetAuras(guid);
 
     // Clear previous target's cast bar on target change
     // (the new target's cast state is naturally fetched from spellHandler_->unitCastStates_ by GUID)
@@ -1445,7 +1445,9 @@ void CombatHandler::setTarget(uint64_t guid) {
     }
 
     if (guid != 0) {
-        LOG_INFO("Target set: 0x", std::hex, guid, std::dec);
+        size_t auras = 0;
+        for (const auto& aura : owner_.getTargetAuras()) auras += aura.isEmpty() ? 0 : 1;
+        LOG_INFO("Target set: 0x", std::hex, guid, std::dec, " auras=", auras);
     }
     owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
 
@@ -1478,6 +1480,7 @@ void CombatHandler::clearTarget() {
         // the current target see null (consistent with setTarget which updates
         // targetGuid before the event).
         owner_.setTargetGuidRaw(0);
+        if (owner_.getSpellHandler()) owner_.getSpellHandler()->seedTargetAuras(0);
         owner_.fireAddonEvent("PLAYER_TARGET_CHANGED", {});
     } else {
         owner_.setTargetGuidRaw(0);

@@ -166,8 +166,8 @@ public:
     void addKnownSpell(uint32_t spellId) { knownSpells_.insert(spellId); }
     [[nodiscard]] bool hasKnownSpell(uint32_t spellId) const { return knownSpells_.count(spellId) > 0; }
 
-    // Target aura mutation (formerly accessed via friend)
-    void clearTargetAuras() { for (auto& slot : targetAuras_) slot = AuraSlot{}; }
+    /// Show the auras already known of a unit just targeted, or none for 0.
+    void seedTargetAuras(uint64_t guid);
 
     // Player aura mutation (formerly accessed via friend)
     void resetPlayerAuras(size_t capacity) { playerAuras_.clear(); playerAuras_.resize(capacity); }

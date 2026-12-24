@@ -2543,6 +2543,18 @@ void SpellHandler::mirrorAurasByGuid(uint64_t guid, const std::vector<AuraSlot>&
     if (&cached != &auras) cached = auras;
 }
 
+/// The target's list, started from the by-guid copy.
+///
+/// The server sends a unit's whole list when the unit comes into view and
+/// single slots after that. Selecting it sends nothing, so an emptied list
+/// stayed empty until something changed - and then held that one slot, which
+/// mirrorAurasByGuid wrote over the full copy.
+void SpellHandler::seedTargetAuras(uint64_t guid) {
+    targetAuras_.clear();
+    if (guid == 0 || guid == owner_.getPlayerGuid()) return;
+    if (const auto it = unitAurasCache_.find(guid); it != unitAurasCache_.end()) targetAuras_ = it->second;
+}
+
 void SpellHandler::handleAuraUpdate(network::Packet& packet, bool isAll) {
     AuraUpdateData data;
     if (!owner_.getPacketParsers()->parseAuraUpdate(packet, data, isAll)) return;

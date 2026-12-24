@@ -222,6 +222,15 @@ void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& gui
         owner_.containerContentsRef().erase(guid);
         if (owner_.onlineItemsRef().erase(guid)) inventoryChanged = true;
 
+        // Auras lost out of sight are never reported, and a unit that comes
+        // back with none is not reported at all. A party member's stay: the
+        // party frame goes on showing them.
+        const auto& party = owner_.getPartyData().members;
+        if (owner_.getSpellHandler() &&
+            std::none_of(party.begin(), party.end(), [guid](const auto& m) { return m.guid == guid; })) {
+            owner_.getSpellHandler()->removeUnitAuraCache(guid);
+        }
+
         auto entity = entityManager.getEntity(guid);
         if (!entity) continue;
 
