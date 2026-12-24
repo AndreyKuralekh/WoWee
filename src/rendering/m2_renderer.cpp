@@ -550,8 +550,11 @@ uint32_t M2Renderer::gatherLocalLights(const glm::vec3& cameraPos,
             // Fires laid together in one grate - the Goldshire inn has four
             // Cozy Fires in one hearth - are one light, or four pools stacked
             // into a blind white one.
+            // Not a spell's flames, though they are named for fire as well: a
+            // cast's are on the hands, and in the headset the volume round them
+            // took in the eyes and was marched over the whole picture.
             const bool hearthLike = model->isBrazierOrFire && !model->isTorch && !model->isForge &&
-                                    !model->isLanternLike;
+                                    !model->isLanternLike && !model->followsEmitterEnabled;
             bool merged = false;
             for (size_t f = 0; f < fires.size(); ++f) {
                 if (glm::distance(glm::vec3(fires[f].posRadius), worldPos) < 2.5f) {
