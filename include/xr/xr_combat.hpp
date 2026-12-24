@@ -10,9 +10,9 @@ namespace wowee::xr::combat {
 enum class Layout { Off, Arcs, Runes, Crescents };
 
 inline Layout parseLayout(std::string_view mode) {
-    if (mode.empty() || mode == "A") return Layout::Arcs;
+    if (mode.empty() || mode == "C") return Layout::Crescents;
+    if (mode == "A") return Layout::Arcs;
     if (mode == "B") return Layout::Runes;
-    if (mode == "C") return Layout::Crescents;
     return Layout::Off;
 }
 

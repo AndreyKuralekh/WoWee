@@ -43,7 +43,7 @@ int main(int argc, char** argv) {
     assert(!s.update(lock, 10, 2, 1.01));  // interrupted and locked
     assert(!s.update(ready, 11, 2, 1.02)); // new action
     // Layout C: the ribbon shows the true share, only the phase says ready.
-    assert(parseLayout("") == Layout::Arcs && parseLayout("A") == Layout::Arcs);
+    assert(parseLayout("") == Layout::Crescents && parseLayout("A") == Layout::Arcs);
     assert(parseLayout("B") == Layout::Runes && parseLayout("C") == Layout::Crescents);
     assert(parseLayout("0") == Layout::Off && parseLayout("c") == Layout::Off);
     const float almost = std::nextafter(1.0f, 0.0f);
