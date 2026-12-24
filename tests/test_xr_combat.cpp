@@ -111,6 +111,18 @@ int main(int argc, char** argv) {
         // No player yet: an aura without a caster is nobody's own.
         assert(selectEffects({aura(1, 0x80, 0, -1, -1)}, 0, 1).shown[0].kind == Kind::Debuff);
     }
+    // A long name loses whole letters, Cyrillic ones too, and no space before the dots.
+    {
+        const auto letters = [](const std::string& text) {
+            float n = 0;
+            for (const char c : text) n += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+            return n;
+        };
+        assert(fitName("Волк", 4, letters) == "Волк");
+        assert(fitName("Лесной паук", 10, letters) == "Лесной...");
+        assert(fitName("Лесной паук", 7, letters) == "Лесн...");
+        assert(fitName("", 0, letters).empty() && fitName("Волк", 1, letters) == "...");
+    }
     // The art's list: whole as shipped, refused when a piece is missing or outside.
     if (argc > 1) {
         std::ifstream in(argv[1]);

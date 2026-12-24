@@ -1,13 +1,14 @@
 #pragma once
 
-// Which of a unit's auras fit on the target plate of combat layout C, and in
-// what order. Pure: the picture and the icons are elsewhere.
+// What fits on the target plate of combat layout C: how much of the name, which
+// of the unit's auras and in what order. Pure: the picture is elsewhere.
 
 #include "game/spell_defines.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace wowee::xr::combat {
@@ -60,6 +61,21 @@ inline Effects selectEffects(const std::vector<game::AuraSlot>& auras, uint64_t 
         }
     }
     return out;
+}
+
+/// The name, or as many whole letters of it as fit with an ellipsis. `width`
+/// measures a UTF-8 string.
+template <typename Measure>
+std::string fitName(const std::string& name, float room, const Measure& width) {
+    if (width(name) <= room) return name;
+    std::string cut = name;
+    while (!cut.empty()) {
+        while (cut.size() > 1 && (static_cast<unsigned char>(cut.back()) & 0xC0) == 0x80) cut.pop_back();
+        cut.pop_back();
+        while (!cut.empty() && cut.back() == ' ') cut.pop_back();
+        if (width(cut + "...") <= room) break;
+    }
+    return cut + "...";
 }
 
 }  // namespace wowee::xr::combat

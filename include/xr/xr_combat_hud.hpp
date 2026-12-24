@@ -68,6 +68,7 @@ inline Display sample(double time) {
         auras.insert(auras.end(), {aura(116, 0x80, 1, 3, 9000), aura(1160, 0x80, 2, 0, -1),
                                    aura(6673, 0, 2, 2, 30000), aura(19740, 0, 2, 0, -1)});
     }
+    if (time >= 6.2) d.name = "Осквернённый страж Сумеречного леса";
     if (time < 8.9) d.effects = selectEffects(auras, 1, static_cast<uint64_t>((time - 2.0) * 1000));
     if (time < 3.5) {
         d.spell = cast(0.75f, false);

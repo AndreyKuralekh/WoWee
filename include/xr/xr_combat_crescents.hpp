@@ -10,6 +10,7 @@
 #include "xr/xr_combat_art.hpp"
 #include "xr/xr_combat_hud.hpp"
 #include <array>
+#include <utility>
 #include <cfloat>
 #include <iterator>
 #include <string_view>
@@ -314,6 +315,66 @@ inline void drawArtRibbon(ImDrawList& dl, const CrescentArt& art, size_t index, 
     }
 }
 
+// The target's name and health in an aged brass frame, to go with the ribbons'
+// silver and bone. The same place and size as the plate of A and B.
+inline void drawPlate(ImDrawList& dl, const Display& d, float x, float y, float s) {
+    if (!d.target) return;
+    constexpr ImU32 ink = IM_COL32(14, 10, 10, 255), dark = IM_COL32(92, 62, 30, 255),
+                    brass = IM_COL32(178, 134, 72, 255), light = IM_COL32(240, 208, 140, 255);
+    const float half = 164 * s, tall = 16 * s;
+    const ImVec2 lo(x - half, y - tall), hi(x + half, y + tall);
+    // A pointed tip at each end, the frame's own lines running into it.
+    for (const float side : {-1.0f, 1.0f}) {
+        const float edge = x + side * half;
+        const auto at = [&](float out, float up) { return ImVec2(edge + side * out * s, y - up * s); };
+        const auto tip = [&](float grow, ImU32 colour) {
+            const ImVec2 points[] = {at(-4, 16 + grow), at(4, 11 + grow), at(24 + grow * 1.6f, 0),
+                                     at(4, -11 - grow), at(-4, -16 - grow)};
+            dl.AddConvexPolyFilled(points, 5, colour);
+        };
+        tip(4, ink);
+        tip(2, brass);
+        tip(-2, dark);
+        const auto gem = [&](float r, ImU32 colour) {
+            dl.AddQuadFilled(at(11 - r, 0), at(11, r), at(11 + r, 0), at(11, -r), colour);
+        };
+        gem(6.5f, ink);
+        gem(5, light);
+        gem(3, IM_COL32(150, 30, 24, 255));
+    }
+    const auto grown = [&](float by) {
+        return std::pair(ImVec2(lo.x - by * s, lo.y - by * s), ImVec2(hi.x + by * s, hi.y + by * s));
+    };
+    const auto [outLo, outHi] = grown(4);
+    const auto [rimLo, rimHi] = grown(3);
+    dl.AddRectFilled(outLo, outHi, ink, 3 * s);
+    dl.AddRectFilledMultiColor(rimLo, rimHi, light, light, dark, dark);
+    dl.AddRectFilled(lo, hi, IM_COL32(24, 15, 18, 255));
+    if (d.health > 0) {
+        const float end = lo.x + 2 * half * d.health;
+        constexpr ImU32 top = IM_COL32(196, 50, 30, 255), low = IM_COL32(92, 13, 14, 255);
+        dl.AddRectFilledMultiColor(lo, ImVec2(end, hi.y), top, top, low, low);
+        if (d.health < 1) dl.AddLine(ImVec2(end, lo.y), ImVec2(end, hi.y), IM_COL32(255, 190, 150, 255), 1.5f * s);
+    }
+    dl.AddRect(lo, hi, IM_COL32(0, 0, 0, 150), 0, 0, 1.5f * s);
+
+    const float fontSize = 20 * s;
+    ImFont* font = ImGui::GetFont();
+    const auto width = [&](const std::string& value) {
+        return font->CalcTextSizeA(fontSize, FLT_MAX, 0, value.c_str()).x;
+    };
+    const auto text = [&](float left, const std::string& value) {
+        const ImVec2 at(left, y - 10 * s);
+        dl.AddText(font, fontSize, ImVec2(at.x + 1.5f * s, at.y + 1.5f * s), IM_COL32_BLACK, value.c_str());
+        dl.AddText(font, fontSize, at, IM_COL32(255, 248, 220, 255), value.c_str());
+    };
+    char percent[16] = "?";
+    if (d.health >= 0) std::snprintf(percent, sizeof(percent), "%d%%", static_cast<int>(std::ceil(d.health * 100)));
+    const float right = hi.x - 10 * s - width(percent);
+    text(right, percent);
+    text(lo.x + 10 * s, fitName(d.name, right - 12 * s - (lo.x + 10 * s), width));
+}
+
 // One row under the plate. Whose effect it is shows in the frame's colour and
 // its shape: thick gold for the player's own, thin red for another's, green
 // with a peak on top for what helps the target.
@@ -492,8 +553,9 @@ inline void renderCrescents(const Display& d, double now, rendering::VkContext* 
                         withAlpha(kLooks[i].light, fades[i].alpha), fades[i].alpha, k);
         }
     }
-    drawTarget(panel, d, screen.x * 0.5f, screen.y * 0.102f, plate);
-    if (d.target) drawEffects(panel, d.effects, screen.x * 0.5f, screen.y * 0.102f + 30 * plate, plate);
+    static const bool plain = !core::envFlagEnabled("WOWEE_VR_COMBAT_HUD_ART", true);
+    (plain ? drawTarget : drawPlate)(panel, d, screen.x * 0.5f, screen.y * 0.102f, plate);
+    if (d.target) drawEffects(panel, d.effects, screen.x * 0.5f, screen.y * 0.102f + 34 * plate, plate);
 }
 
 } // namespace wowee::xr::combat
