@@ -3,6 +3,7 @@
 #include "core/env_flag.hpp"
 #include "core/logger.hpp"
 #include "xr/xr_combat.hpp"
+#include "xr/xr_combat_effects.hpp"
 #include "xr/xr_system.hpp"
 #include <imgui.h>
 #include <cmath>
@@ -27,6 +28,7 @@ struct Display {
     Gauge spell, weapon;
     // The player's own, layout C. Negative: not known, or not this resource.
     float mana = -1, vitality = -1;
+    Effects effects;  // the target's, layout C
 };
 
 inline const char* label(Phase p) {
@@ -50,6 +52,23 @@ inline Display sample(double time) {
     d.spellId = 133;
     d.mana = 0.90f;
     d.vitality = 0.60f;
+    // Fireball, Frostbolt, Rend, Demoralizing Shout, Fortitude, Battle Shout, Might.
+    const auto aura = [&](uint32_t spell, uint8_t flags, uint64_t caster, uint8_t count, int32_t ms) {
+        game::AuraSlot a;
+        a.spellId = spell;
+        a.flags = flags;
+        a.casterGuid = caster;
+        a.charges = count;
+        a.durationMs = a.maxDurationMs = ms;
+        return a;
+    };
+    std::vector<game::AuraSlot> auras = {aura(1243, 0, 2, 0, -1), aura(133, 0x80, 1, 0, 16000),
+                                         aura(772, 0x80, 2, 0, 12000)};
+    if (time < 6.2) {
+        auras.insert(auras.end(), {aura(116, 0x80, 1, 3, 9000), aura(1160, 0x80, 2, 0, -1),
+                                   aura(6673, 0, 2, 2, 30000), aura(19740, 0, 2, 0, -1)});
+    }
+    if (time < 8.9) d.effects = selectEffects(auras, 1, static_cast<uint64_t>((time - 2.0) * 1000));
     if (time < 3.5) {
         d.spell = cast(0.75f, false);
         d.weapon = swing(0.30f, true);
@@ -68,6 +87,7 @@ inline Display sample(double time) {
         d.weapon = swing(0.45f, true);
     } else {  // the target lost in the middle of a fight
         d.target = 0;
+        d.effects = {};
         d.name.clear();
         d.health = -1;
         d.mana = 0;

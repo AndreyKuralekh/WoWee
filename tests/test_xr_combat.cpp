@@ -1,6 +1,7 @@
 // Standalone C++20 regression tests for the VR indicators.
 #include "xr/xr_combat_art.hpp"
 #include "xr/xr_combat.hpp"
+#include "xr/xr_combat_effects.hpp"
 #include <cassert>
 #include <cmath>
 #include <fstream>
@@ -71,6 +72,44 @@ int main(int argc, char** argv) {
     for (float t = 0; t < 1; t += 0.1f) {
         assert(near(leftArc.at(t).x + rightArc.at(t).x, 1920) && near(leftArc.at(t).y, rightArc.at(t).y));
         assert(leftArc.at(t + 0.1f).y < leftArc.at(t).y);
+    }
+    // The target's effects: mine, other debuffs, buffs; slots in order within each.
+    {
+        constexpr uint64_t me = 7, other = 9;
+        const auto aura = [](uint32_t spell, uint8_t flags, uint64_t caster, int32_t ms, int32_t whole, uint8_t n = 0) {
+            wowee::game::AuraSlot a;
+            a.spellId = spell;
+            a.flags = flags;
+            a.casterGuid = caster;
+            a.durationMs = ms;
+            a.maxDurationMs = whole;
+            a.charges = n;
+            a.receivedAtMs = 1000;
+            return a;
+        };
+        using Kind = Effect::Kind;
+        std::vector<wowee::game::AuraSlot> auras = {aura(10, 0, other, -1, -1), aura(20, 0x80, other, 4000, 8000),
+                                                    {}, aura(20, 0x80, me, 8000, 8000, 3), aura(30, 0x80, me, -1, -1)};
+        const auto set = selectEffects(auras, me, 3000);
+        assert(set.count == 4 && set.more == 0);
+        // The same spell of two casters stays two effects.
+        assert(set.shown[0].spellId == 20 && set.shown[0].kind == Kind::Mine && set.shown[0].count == 3);
+        assert(near(set.shown[0].left, 0.75f) && set.shown[1].spellId == 30 && set.shown[1].left < 0);
+        assert(set.shown[2].spellId == 20 && set.shown[2].kind == Kind::Debuff && near(set.shown[2].left, 0.25f));
+        assert(set.shown[3].spellId == 10 && set.shown[3].kind == Kind::Buff && set.shown[3].left < 0);
+        // Run out: gone before the server says so. Renewed: the same place.
+        assert(selectEffects(auras, me, 5000).count == 3);
+        auras[3].receivedAtMs = 4000;
+        assert(selectEffects(auras, me, 4000).shown[0].left == 1 && selectEffects(auras, me, 4000).shown[0].spellId == 20);
+        // Too many: the player's own keep their places, the rest are counted.
+        for (uint32_t i = 0; i < 6; ++i) auras.insert(auras.begin(), aura(100 + i, 0, other, -1, -1));
+        const auto crowd = selectEffects(auras, me, 1500);
+        assert(crowd.count == Effects::kShown && crowd.more == 4 && crowd.shown[0].spellId == 20 &&
+               crowd.shown[1].spellId == 30 && crowd.shown[2].kind == Kind::Debuff && crowd.shown[3].spellId == 105);
+        // Another unit, or none known of it: nothing is left over.
+        assert(selectEffects({}, me, 1500).count == 0);
+        // No player yet: an aura without a caster is nobody's own.
+        assert(selectEffects({aura(1, 0x80, 0, -1, -1)}, 0, 1).shown[0].kind == Kind::Debuff);
     }
     // The art's list: whole as shipped, refused when a piece is missing or outside.
     if (argc > 1) {

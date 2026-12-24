@@ -29,6 +29,7 @@
 #include "xr/xr_system.hpp"
 #include "xr/xr_chat_gate.hpp"
 #include "xr/xr_combat_crescents.hpp"
+#include "xr/xr_effect_icons.hpp"
 #include "xr/xr_combat_hud.hpp"
 #include "xr/frame_waits.hpp"
 #include "audio/player_voice_manager.hpp"
@@ -3847,6 +3848,12 @@ xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui
         d.name = game::entityDisplayName(target);
         if (target->getMaxHealth()) d.health = std::clamp(static_cast<float>(target->getHealth()) /
                                                         static_cast<float>(target->getMaxHealth()), 0.0f, 1.0f);
+        if (layout() == Layout::Crescents && target->getHealth() > 0) {
+            // On the clock the auras were stamped with.
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            d.effects = selectEffects(game.getTargetAuras(), game.getPlayerGuid(), static_cast<uint64_t>(now));
+        }
     }
     const bool casting = game.isCasting() && !game.isRestoring();
     bool active = d.target || casting || game.isInCombat() || game.isAutoAttacking() || game.getStrikeTarget();
@@ -4384,6 +4391,9 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
             const bool weaponOut = appearanceComposer_ && !appearanceComposer_->isWeaponsSheathed() &&
                 !gameHandler->getInventory().getEquipSlot(game::EquipSlot::MAIN_HAND).empty();
             combatDisplay = readCombatDisplay(*gameHandler, uiManager.get(), weaponOut);
+            xr::combat::resolveIcons(combatDisplay.effects,
+                                     [this](uint32_t spell) { return gameHandler->getSpellIconPath(spell); },
+                                     assetManager.get(), window->getVkContext());
         }
         if (xr::system().combatAllowed())
             appendWristBars(*gameHandler, uiManager.get(), renderer->vrEyesInBody(eyes),

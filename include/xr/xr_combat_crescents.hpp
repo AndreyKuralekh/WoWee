@@ -10,6 +10,7 @@
 #include "xr/xr_combat_art.hpp"
 #include "xr/xr_combat_hud.hpp"
 #include <array>
+#include <cfloat>
 #include <iterator>
 #include <string_view>
 
@@ -313,6 +314,86 @@ inline void drawArtRibbon(ImDrawList& dl, const CrescentArt& art, size_t index, 
     }
 }
 
+// One row under the plate. Whose effect it is shows in the frame's colour and
+// its shape: thick gold for the player's own, thin red for another's, green
+// with a peak on top for what helps the target.
+inline void drawEffects(ImDrawList& dl, const Effects& effects, float x, float top, float s) {
+    if (effects.count == 0) return;
+    constexpr float kSize = 36, kGap = 7, kGroup = 18;
+    const auto gap = [&](size_t i) {
+        return effects.shown[i].kind == effects.shown[i - 1].kind ? kGap : kGroup;
+    };
+    char more[8] = "";
+    if (effects.more) std::snprintf(more, sizeof(more), "+%d", static_cast<int>(std::min<size_t>(effects.more, 99)));
+    const float fontSize = 20 * s;
+    ImFont* font = ImGui::GetFont();
+    const float tail = effects.more ? 10 * s + font->CalcTextSizeA(fontSize, FLT_MAX, 0, more).x : 0;
+    float width = kSize * s * static_cast<float>(effects.count) + tail;
+    for (size_t i = 1; i < effects.count; ++i) width += gap(i) * s;
+    const auto text = [&](ImVec2 at, const char* value) {
+        for (const ImVec2 off : {ImVec2(-1, 0), ImVec2(1, 0), ImVec2(0, -1), ImVec2(0, 1), ImVec2(1.5f, 1.5f)}) {
+            dl.AddText(font, fontSize, ImVec2(at.x + off.x * s, at.y + off.y * s), IM_COL32_BLACK, value);
+        }
+        dl.AddText(font, fontSize, at, IM_COL32(255, 248, 220, 255), value);
+    };
+    float left = x - width * 0.5f;
+    for (size_t i = 0; i < effects.count; ++i) {
+        const Effect& effect = effects.shown[i];
+        if (i) left += gap(i) * s;
+        const ImVec2 lo(left, top), hi(left + kSize * s, top + kSize * s);
+        const ImVec2 middle((lo.x + hi.x) * 0.5f, (lo.y + hi.y) * 0.5f);
+        const bool mine = effect.kind == Effect::Kind::Mine, buff = effect.kind == Effect::Kind::Buff;
+        const ImU32 colour = mine ? IM_COL32(255, 205, 92, 255) : buff ? IM_COL32(112, 214, 104, 255)
+                                                                       : IM_COL32(206, 66, 52, 255);
+        const float rim = (mine ? 3.0f : 2.0f) * s;
+        dl.AddRectFilled(ImVec2(lo.x - rim - s, lo.y - rim - s), ImVec2(hi.x + rim + s, hi.y + rim + s),
+                         IM_COL32(10, 8, 10, 230), 3 * s);
+        if (effect.texture) {
+            // The edge of an icon is its own painted border.
+            dl.AddImage(static_cast<ImTextureID>(effect.texture), lo, hi, ImVec2(0.07f, 0.07f), ImVec2(0.93f, 0.93f));
+        } else {
+            dl.AddRectFilled(lo, hi, IM_COL32(58, 52, 56, 255));
+            dl.AddCircle(middle, 7 * s, IM_COL32(150, 140, 140, 255), 20, 2 * s);
+        }
+        if (effect.left >= 0 && effect.left < 1) {
+            // The time that has gone is dark, clockwise from the top.
+            constexpr float kTurn = 6.28318531f;
+            constexpr int kSteps = 48;
+            const float gone = 1 - effect.left;
+            const int steps = std::max(1, static_cast<int>(std::ceil(gone * kSteps)));
+            dl.PushClipRect(lo, hi, true);
+            const ImVec2 white = ImGui::GetFontTexUvWhitePixel();
+            const ImU32 shade = IM_COL32(0, 0, 0, 165);
+            dl.PrimReserve(steps * 3, steps + 2);
+            const auto first = static_cast<ImDrawIdx>(dl._VtxCurrentIdx);
+            dl.PrimWriteVtx(middle, white, shade);
+            for (int k = 0; k <= steps; ++k) {
+                const float turn = kTurn * gone * static_cast<float>(k) / static_cast<float>(steps);
+                dl.PrimWriteVtx(ImVec2(middle.x + std::sin(turn) * kSize * s, middle.y - std::cos(turn) * kSize * s),
+                                white, shade);
+            }
+            for (int k = 0; k < steps; ++k) {
+                for (int index : {0, k + 1, k + 2}) dl.PrimWriteIdx(static_cast<ImDrawIdx>(first + index));
+            }
+            dl.PopClipRect();
+        }
+        dl.AddRect(ImVec2(lo.x - rim * 0.5f, lo.y - rim * 0.5f), ImVec2(hi.x + rim * 0.5f, hi.y + rim * 0.5f), colour,
+                   2 * s, 0, rim);
+        if (buff) {
+            dl.AddTriangleFilled(ImVec2(middle.x - 8 * s, lo.y - rim), ImVec2(middle.x, lo.y - rim - 7 * s),
+                                 ImVec2(middle.x + 8 * s, lo.y - rim), colour);
+        }
+        if (effect.count > 1) {
+            char count[8];
+            std::snprintf(count, sizeof(count), "%d", static_cast<int>(effect.count));
+            const float w = font->CalcTextSizeA(fontSize, FLT_MAX, 0, count).x;
+            text(ImVec2(hi.x - w - 1 * s, hi.y - fontSize + 2 * s), count);
+        }
+        left = hi.x;
+    }
+    if (effects.more) text(ImVec2(left + 10 * s, top + (kSize * s - fontSize) * 0.5f), more);
+}
+
 inline bool followsHead() {
     static const bool head = [] {
         const char* v = std::getenv("WOWEE_VR_COMBAT_HUD_FOLLOW");
@@ -412,6 +493,7 @@ inline void renderCrescents(const Display& d, double now, rendering::VkContext* 
         }
     }
     drawTarget(panel, d, screen.x * 0.5f, screen.y * 0.102f, plate);
+    if (d.target) drawEffects(panel, d.effects, screen.x * 0.5f, screen.y * 0.102f + 30 * plate, plate);
 }
 
 } // namespace wowee::xr::combat
