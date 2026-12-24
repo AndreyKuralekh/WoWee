@@ -4,8 +4,10 @@
 // the swing and health on the right - and the target's plate above.
 // The ribbons are fixed to the head, on a sheet of their own; the plate stays
 // on the panel. WOWEE_VR_COMBAT_HUD_FOLLOW=panel puts the ribbons there too.
+// WOWEE_VR_COMBAT_HUD_ART=0 draws them plain, without the frames and patterns.
 // Pictures only: nothing here takes a click or the pointer.
 
+#include "xr/xr_combat_art.hpp"
 #include "xr/xr_combat_hud.hpp"
 #include <array>
 #include <iterator>
@@ -126,6 +128,14 @@ inline void drawLock(ImDrawList& dl, ImVec2 c, float s, ImU32 colour) {
     dl.AddRectFilled(at(-10, -1), at(10, 13), colour, 2 * s);
 }
 
+inline void drawPercent(ImDrawList& dl, ImVec2 sign, float share, ImU32 colour, float alpha, float s) {
+    char text[8];
+    std::snprintf(text, sizeof(text), "%d%%", percent(share));
+    const ImVec2 at(sign.x - 16 * s, sign.y + 32 * s);
+    dl.AddText(ImGui::GetFont(), 20 * s, ImVec2(at.x + s, at.y + s), withAlpha(IM_COL32_BLACK, alpha), text);
+    dl.AddText(ImGui::GetFont(), 20 * s, at, colour, text);
+}
+
 struct RibbonLook {
     ImU32 fill, light;
     Glyph glyph;
@@ -133,7 +143,7 @@ struct RibbonLook {
 
 // `gauge` is null for a resource, and for any ribbon that is fading out.
 inline void drawRibbon(ImDrawList& dl, const Ribbon& r, const RibbonLook& look, float share, const Gauge* gauge,
-                       bool flash, float alpha, ImDrawList* numbers, float s) {
+                       bool flash, float alpha, float s) {
     if (alpha <= 0) return;
     constexpr ImU32 kInk = IM_COL32(6, 11, 18, 255);
     constexpr ImU32 kWhite = IM_COL32(241, 250, 255, 255);
@@ -195,12 +205,111 @@ inline void drawRibbon(ImDrawList& dl, const Ribbon& r, const RibbonLook& look, 
             }
         }
     }
-    if (numbers) {
-        char text[8];
-        std::snprintf(text, sizeof(text), "%d%%", percent(share));
-        const ImVec2 at(c.x - 16 * s, c.y + 32 * s);
-        numbers->AddText(ImGui::GetFont(), 20 * s, ImVec2(at.x + s, at.y + s), withAlpha(IM_COL32_BLACK, alpha), text);
-        numbers->AddText(ImGui::GetFont(), 20 * s, at, withAlpha(look.light, alpha), text);
+}
+
+// The drawn ribbon. The list's texture is the art's; whatever has no picture
+// of its own is coloured through the white spot in it.
+struct ArtBrush {
+    ImDrawList& dl;
+    const CrescentArt& art;
+    size_t index;
+    const Crescent& arc;
+    ImVec2 middle;  // where the pieces' corners are counted from
+    float s;
+    float alpha;
+
+    void piece(Part part, float strength = 1) const {
+        const Piece& p = art.map.at(index, part);
+        const ImVec2 a(middle.x + p.left * s, middle.y + p.top * s);
+        dl.PrimReserve(6, 4);
+        dl.PrimRectUV(a, ImVec2(a.x + p.width * s, a.y + p.height * s), ImVec2(p.u0, p.v0), ImVec2(p.u1, p.v1),
+                      withAlpha(IM_COL32_WHITE, alpha * strength));
+    }
+
+    struct Row {
+        float along;     // from the lower end, canvas units
+        float strength;
+    };
+    // A piece of the channel, `half` to each side of its middle line: a part of
+    // the picture, or a plain colour with soft sides.
+    void channel(const Row* rows, int count, float half, ImU32 colour, const Piece* picture) const {
+        if (count < 2) return;
+        constexpr float kSoft = 0.7f;
+        const float across[4] = {-half - kSoft, -half + kSoft, half - kSoft, half + kSoft};
+        const float length = 2 * arc.half * arc.radius / s;
+        dl.PrimReserve((count - 1) * 18, count * 4);
+        const auto first = static_cast<ImDrawIdx>(dl._VtxCurrentIdx);
+        for (int row = 0; row < count; ++row) {
+            for (int i = 0; i < 4; ++i) {
+                const Point at = arc.at(rows[row].along / length, across[i] * s);
+                ImVec2 uv(art.map.whiteU, art.map.whiteV);
+                if (picture) {
+                    uv.x = picture->u0 + ((at.x - middle.x) / s - picture->left) / picture->width *
+                                             (picture->u1 - picture->u0);
+                    uv.y = picture->v0 + ((at.y - middle.y) / s - picture->top) / picture->height *
+                                             (picture->v1 - picture->v0);
+                }
+                const bool side = !picture && (i == 0 || i == 3);
+                dl.PrimWriteVtx(ImVec2(at.x, at.y), uv, withAlpha(colour, side ? 0 : rows[row].strength * alpha));
+            }
+        }
+        for (int row = 0; row + 1 < count; ++row) {
+            for (int i = 0; i < 3; ++i) {
+                const int a = first + row * 4 + i;
+                for (int index_ : {a, a + 1, a + 5, a, a + 5, a + 4}) dl.PrimWriteIdx(static_cast<ImDrawIdx>(index_));
+            }
+        }
+    }
+};
+
+inline void drawArtRibbon(ImDrawList& dl, const CrescentArt& art, size_t index, const Crescent& arc, float width,
+                          const RibbonLook& look, float share, const Gauge* gauge, bool flash, float alpha,
+                          float s) {
+    if (alpha <= 0) return;
+    const bool blocked = gauge && gauge->phase == Phase::Blocked;
+    const bool ready = gauge && gauge->ready();
+    const ImVec2 middle(arc.centreX + arc.side * arc.radius, arc.centreY);
+    const ArtBrush brush{dl, art, index, arc, middle, s, alpha};
+    const float length = 2 * arc.half * arc.radius / s;
+    const float half = width * 0.5f - 2.5f;  // the channel inside the frame, as the art has it
+
+    if (ready) brush.piece(Part::Glow, flash ? 1.0f : 0.8f);
+    if (ready && flash) brush.piece(Part::Glow);
+    brush.piece(Part::Empty);
+    if (share > 0) {
+        const float level = std::min(share, 1.0f) * length;
+        const Piece& liquid = art.map.at(index, blocked ? Part::Locked : Part::Full);
+        std::array<ArtBrush::Row, Ribbon::kSegments + 8> rows{};
+        int count = 0;
+        const float top = share >= 1 ? length + 1.0f : level;
+        for (float along = -1; along < top - 0.6f; along += length / Ribbon::kSegments) {
+            rows[count++] = {along, 1};
+        }
+        rows[count++] = {top - 0.3f, 1};
+        rows[count++] = {top + 0.3f, 0};
+        brush.channel(rows.data(), count, half + 1, IM_COL32_WHITE, &liquid);
+        if (!blocked) {
+            const auto line = [&](float reach, float soft, ImU32 colour, float strength) {
+                ArtBrush::Row r[4] = {{level - reach - soft, 0}, {level - reach, strength},
+                                      {level + reach, strength}, {level + reach + soft, 0}};
+                for (auto& row : r) row.along = std::clamp(row.along, 0.0f, length);
+                brush.channel(r, 4, half, colour, nullptr);
+            };
+            ArtBrush::Row gleam[9];
+            for (int i = 0; i < 9; ++i) {
+                const float below = 28.0f * static_cast<float>(8 - i) / 8;
+                gleam[i] = {std::max(level - below, 0.0f), i == 0 ? 0 : 0.62f * std::exp(-below / 7.5f)};
+            }
+            brush.channel(gleam, 9, half, look.light, nullptr);
+            line(2.9f, 0.9f, IM_COL32(5, 5, 5, 255), 0.5f);
+            line(1.4f, 0.6f, IM_COL32(236, 246, 252, 255), 1);
+        }
+    }
+    brush.piece(Part::Frame);
+    if (gauge || index == 1 || index == 2) {
+        brush.piece(blocked ? Part::Lock : ready ? Part::Ready : Part::Wait);
+        // Up while a cast grows, down while a channel runs out.
+        if (gauge && gauge->casting()) brush.piece(gauge->phase == Phase::Casting ? Part::Up : Part::Down);
     }
 }
 
@@ -213,12 +322,16 @@ inline bool followsHead() {
 }
 
 // Drawn before the interface, so that its windows cover the ribbons.
-inline void renderCrescents(const Display& d, double now) {
+inline void renderCrescents(const Display& d, double now, rendering::VkContext* ctx) {
     static const float scale = static_cast<float>(core::envIntClamped("WOWEE_VR_COMBAT_HUD_SCALE", 100, 50, 130)) / 100;
     // Both pairs towards the middle, in percent of the panel's width.
     static const float inset = static_cast<float>(core::envIntClamped("WOWEE_VR_COMBAT_HUD_INSET", 0, -6, 12)) / 100;
     static const bool numbers = core::envFlagEnabled("WOWEE_VR_COMBAT_HUD_PERCENT");
+    static constexpr float kMiddle[4] = {0.12f, 0.17f, 0.17f, 0.12f};
+    static constexpr float kHeight[4] = {0.58f, 0.50f, 0.50f, 0.58f};
+    static constexpr float kWidth[4] = {45, 30, 30, 45};
     static std::array<Ribbon, 4> ribbons;
+    static std::array<Crescent, 4> drawn;  // the art keeps its shape on any window
     static std::array<Fade, 4> fades;
     static std::array<float, 4> last{};
     static ImVec2 placed;
@@ -237,14 +350,12 @@ inline void renderCrescents(const Display& d, double now) {
     if (placed.x != size.x || placed.y != size.y) {
         placed = size;
         const float y = size.y * 0.48f;
-        const auto put = [&](int i, float middle, float height, float width, float side) {
-            const float x = side < 0 ? middle + inset : 1 - middle - inset;
-            ribbons[i].place(Crescent::make(x * size.x, y, height * scale * size.y, side), width * scale * s);
-        };
-        put(0, 0.12f, 0.58f, 45, -1);
-        put(1, 0.17f, 0.50f, 30, -1);
-        put(2, 0.17f, 0.50f, 30, 1);
-        put(3, 0.12f, 0.58f, 45, 1);
+        for (size_t i = 0; i < ribbons.size(); ++i) {
+            const float side = i < 2 ? -1.0f : 1.0f;
+            const float x = i < 2 ? kMiddle[i] + inset : 1 - kMiddle[i] - inset;
+            ribbons[i].place(Crescent::make(x * size.x, y, kHeight[i] * scale * size.y, side), kWidth[i] * scale * s);
+            drawn[i] = Crescent::make(x * size.x, y, kHeight[i] * scale * 1020 * s, side);
+        }
         LOG_INFO("VR combat crescents: ", head ? "head " : "panel ", size.x, "x", size.y, " scale=", scale, " inset=", inset);
     }
 
@@ -257,14 +368,22 @@ inline void renderCrescents(const Display& d, double now) {
     const float values[4] = {d.mana, d.spell.share(), d.weapon.share(), d.vitality};
     const bool flashes[4] = {false, flash.spell, flash.weapon, false};
     ImDrawList& panel = *ImGui::GetBackgroundDrawList();
+    const CrescentArt* art = crescentArt(ctx);
+    const VkDescriptorSet texture = art ? art->texture : VK_NULL_HANDLE;
     const auto draw = [&](ImDrawList& dl) {
+        if (art) dl.PushTexture(reinterpret_cast<ImTextureID>(texture));
         for (size_t i = 0; i < ribbons.size(); ++i) {
             // Going, a ribbon keeps its last filling and says nothing of readiness.
             const bool shown = gauges[i] ? gauges[i]->phase != Phase::Hidden : values[i] >= 0;
-            // The figures are for checking, and stay on the panel: the sheet has no font.
-            drawRibbon(dl, ribbons[i], kLooks[i], last[i], shown ? gauges[i] : nullptr, flashes[i],
-                       fades[i].alpha, numbers ? &panel : nullptr, s * scale);
+            const Gauge* gauge = shown ? gauges[i] : nullptr;
+            if (art) {
+                drawArtRibbon(dl, *art, i, drawn[i], kWidth[i], kLooks[i], last[i], gauge, flashes[i],
+                              fades[i].alpha, s * scale);
+            } else {
+                drawRibbon(dl, ribbons[i], kLooks[i], last[i], gauge, flashes[i], fades[i].alpha, s * scale);
+            }
         }
+        if (art) dl.PopTexture();
     };
     for (size_t i = 0; i < ribbons.size(); ++i) {
         const bool shown = gauges[i] ? gauges[i]->phase != Phase::Hidden : values[i] >= 0;
@@ -277,11 +396,20 @@ inline void renderCrescents(const Display& d, double now) {
         // Colours alone reach the sheet, so no line may lean on a texture.
         sheet.Flags = ImDrawListFlags_AntiAliasedLines | ImDrawListFlags_AntiAliasedFill;
         draw(sheet);
-        if (sheet.IdxBuffer.Size > 0) system().setHeadPicture(sheet, size.x, size.y);
+        if (sheet.IdxBuffer.Size > 0) system().setHeadPicture(sheet, size.x, size.y, texture);
         // Without a headset the window shows both, one over the other.
         if (system().fakeHeadset()) draw(panel);
     } else {
         draw(panel);
+    }
+    if (numbers) {
+        // For checking only, and always on the panel: the sheet has no font.
+        for (size_t i = 0; i < ribbons.size(); ++i) {
+            const Point end = ribbons[i].arc.at(0);
+            const float k = s * scale;
+            drawPercent(panel, ImVec2(end.x - ribbons[i].arc.side * 6 * k, end.y + 34 * k), last[i],
+                        withAlpha(kLooks[i].light, fades[i].alpha), fades[i].alpha, k);
+        }
     }
     drawTarget(panel, d, screen.x * 0.5f, screen.y * 0.102f, plate);
 }

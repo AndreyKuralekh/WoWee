@@ -218,7 +218,8 @@ public:
     /// Triangles for a sheet fixed to the head, over the world and under the
     /// panel, the windows, the hands and the ray. For this frame only, in
     /// units of a canvas that covers the sheet; no pointer ever meets it.
-    void setHeadPicture(const ImDrawList& list, float width, float height);
+    /// `texture` as in HeadPicture::set.
+    void setHeadPicture(const ImDrawList& list, float width, float height, VkDescriptorSet texture);
 
     /// Whether there is such a sheet to draw on. Without it - a runtime that
     /// refuses the swapchain - the caller has the panel.

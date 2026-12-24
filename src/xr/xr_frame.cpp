@@ -1260,10 +1260,10 @@ bool XrSystem::headPictureUsable() const {
     return frame_ && !frame_->headRefused && !frame_->head.failed() && (fake_ || viewSpace_ != XR_NULL_HANDLE);
 }
 
-void XrSystem::setHeadPicture(const ImDrawList& list, float width, float height) {
+void XrSystem::setHeadPicture(const ImDrawList& list, float width, float height, VkDescriptorSet texture) {
     if (!headPictureUsable()) return;
     frame_->headWanted = true;
-    frame_->head.set(list, width, height);
+    frame_->head.set(list, width, height, texture);
 }
 
 void XrSystem::drawPointer() {

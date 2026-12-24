@@ -1,12 +1,15 @@
 // Standalone C++20 regression tests for the VR indicators.
+#include "xr/xr_combat_art.hpp"
 #include "xr/xr_combat.hpp"
 #include <cassert>
 #include <cmath>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 
 using namespace wowee::xr::combat;
 
-int main() {
+int main(int argc, char** argv) {
     for (float input : {0.95f, 0.99f, std::nextafter(1.0f, 0.0f)}) {
         assert(!swing(input, true).ready());
         assert(swing(input, true).arc() < 0.9f);
@@ -68,6 +71,25 @@ int main() {
     for (float t = 0; t < 1; t += 0.1f) {
         assert(near(leftArc.at(t).x + rightArc.at(t).x, 1920) && near(leftArc.at(t).y, rightArc.at(t).y));
         assert(leftArc.at(t + 0.1f).y < leftArc.at(t).y);
+    }
+    // The art's list: whole as shipped, refused when a piece is missing or outside.
+    if (argc > 1) {
+        std::ifstream in(argv[1]);
+        std::stringstream text;
+        text << in.rdbuf();
+        ArtMap art;
+        assert(art.read(text));
+        assert(art.at(0, Part::Full).present() && !art.at(0, Part::Ready).present() && art.at(2, Part::Lock).present());
+        // Counted from the bulge: the channel starts half a width outside it.
+        assert(art.at(0, Part::Full).left < -19 && art.at(0, Part::Full).left > -23);
+        const std::string whole = text.str();
+        const auto cut = whole.find("spell.lock ");
+        std::istringstream missing(whole.substr(0, cut) + whole.substr(whole.find('\n', cut) + 1));
+        assert(!art.read(missing));
+        std::istringstream outside(whole + "mana.full 2000 2 138 766 0 0\n");
+        assert(!art.read(outside));
+        std::istringstream nothing("");
+        assert(!art.read(nothing));
     }
     std::cout << "VR combat indicator checks passed\n";
 }

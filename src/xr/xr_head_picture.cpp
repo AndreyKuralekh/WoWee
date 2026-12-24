@@ -16,7 +16,8 @@ namespace wowee::xr {
 
 static_assert(rendering::MAX_FRAMES_IN_FLIGHT <= 2, "HeadPicture keeps buffers for two frames");
 
-void HeadPicture::set(const ImDrawList& list, float width, float height) {
+void HeadPicture::set(const ImDrawList& list, float width, float height, VkDescriptorSet texture) {
+    texture_ = texture;
     vertices_.clear();
     indices_.clear();
     if (width <= 0.0f || height <= 0.0f) return;
@@ -28,7 +29,7 @@ void HeadPicture::set(const ImDrawList& list, float width, float height) {
     }
     vertices_.reserve(static_cast<size_t>(list.VtxBuffer.Size));
     for (const ImDrawVert& v : list.VtxBuffer) {
-        vertices_.push_back({v.pos.x / width * 2.0f - 1.0f, v.pos.y / height * 2.0f - 1.0f, v.col});
+        vertices_.push_back({v.pos.x / width * 2.0f - 1.0f, v.pos.y / height * 2.0f - 1.0f, v.col, v.uv.x, v.uv.y});
     }
     indices_.assign(list.IdxBuffer.begin(), list.IdxBuffer.end());
 }
@@ -86,18 +87,28 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
     framebufferInfo.layers = 1;
     if (vkCreateFramebuffer(device, &framebufferInfo, nullptr, &framebuffer_) != VK_SUCCESS) return false;
 
-    layout_ = rendering::createPipelineLayout(device, {}, {});
-    rendering::VkShaderModule vert, frag;
+    // The layout the interface's textures are made for.
+    VkDescriptorSetLayoutBinding binding{};
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    setLayout_ = rendering::createDescriptorSetLayout(device, {binding});
+    if (!setLayout_) return false;
+    layout_ = rendering::createPipelineLayout(device, {setLayout_}, {});
+    rendering::VkShaderModule vert, frag, art;
     if (!layout_ || !vert.loadFromFile(device, "assets/shaders/vr_head.vert.spv") ||
-        !frag.loadFromFile(device, "assets/shaders/vr_head.frag.spv")) {
+        !frag.loadFromFile(device, "assets/shaders/vr_head.frag.spv") ||
+        !art.loadFromFile(device, "assets/shaders/vr_head_art.frag.spv")) {
         return false;
     }
-    pipeline_ = rendering::PipelineBuilder()
+    const auto build = [&](const rendering::VkShaderModule& shade) {
+        return rendering::PipelineBuilder()
                     .setShaders(vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
-                                frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
+                                shade.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
                     .setVertexInput({{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX}},
                                     {{0, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, x)},
-                                     {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, colour)}})
+                                     {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vertex, colour)},
+                                     {2, 0, VK_FORMAT_R32G32_SFLOAT, offsetof(Vertex, u)}})
                     .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
                     .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
                     .setNoDepthTest()
@@ -107,9 +118,13 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
                     .setRenderPass(pass_)
                     .setDynamicStates(rendering::viewportAndScissorDynamic())
                     .build(device, ctx.getPipelineCache());
+    };
+    pipeline_ = build(frag);
+    artPipeline_ = build(art);
     vert.destroy();
     frag.destroy();
-    if (!pipeline_) return false;
+    art.destroy();
+    if (!pipeline_ || !artPipeline_) return false;
 
     for (uint32_t i = 0; i < kFrames; ++i) {
         vertexBuffer_[i] = rendering::createBuffer(ctx.getAllocator(), kMaxVertices * sizeof(Vertex),
@@ -152,7 +167,10 @@ bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkForma
     const VkRect2D scissor{{0, 0}, kExtent};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, texture_ ? artPipeline_ : pipeline_);
+    if (texture_) {
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout_, 0, 1, &texture_, 0, nullptr);
+    }
     const VkDeviceSize zero = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame].buffer, &zero);
     vkCmdBindIndexBuffer(cmd, indexBuffer_[frame].buffer, 0, VK_INDEX_TYPE_UINT32);
@@ -171,11 +189,15 @@ void HeadPicture::destroy(rendering::VkContext& ctx) {
         }
     }
     if (pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline_, nullptr);
+    if (artPipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device, artPipeline_, nullptr);
+    if (setLayout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout_, nullptr);
     if (layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, layout_, nullptr);
     if (framebuffer_ != VK_NULL_HANDLE) vkDestroyFramebuffer(device, framebuffer_, nullptr);
     if (pass_ != VK_NULL_HANDLE) vkDestroyRenderPass(device, pass_, nullptr);
     if (image_.image != VK_NULL_HANDLE) rendering::destroyImage(device, ctx.getAllocator(), image_);
     pipeline_ = VK_NULL_HANDLE;
+    artPipeline_ = VK_NULL_HANDLE;
+    setLayout_ = VK_NULL_HANDLE;
     layout_ = VK_NULL_HANDLE;
     framebuffer_ = VK_NULL_HANDLE;
     pass_ = VK_NULL_HANDLE;

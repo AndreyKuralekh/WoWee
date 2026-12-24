@@ -1,6 +1,6 @@
 #pragma once
 
-// A picture of flat coloured triangles drawn once a frame into an image of its
+// A picture of coloured triangles drawn once a frame into an image of its
 // own, for a sheet that is fixed to the head. It is not part of the interface:
 // the panel, the windows cut out of it and the pointer know nothing of it.
 
@@ -23,8 +23,9 @@ namespace wowee::xr {
 class HeadPicture {
 public:
     /// The next frame's triangles, in units of a `width` by `height` canvas.
-    /// Only their colours count: textures and clip rectangles are ignored.
-    void set(const ImDrawList& list, float width, float height);
+    /// `texture` is a set of VkContext::uploadImGuiTexture for all of them, or
+    /// null when only their colours count. Clip rectangles are ignored.
+    void set(const ImDrawList& list, float width, float height, VkDescriptorSet texture);
     [[nodiscard]] bool pending() const { return !indices_.empty(); }
     void drop() { indices_.clear(); }
 
@@ -46,6 +47,7 @@ private:
     struct Vertex {
         float x, y;
         uint32_t colour;
+        float u, v;
     };
     bool create(rendering::VkContext& ctx, VkFormat format);
 
@@ -55,7 +57,10 @@ private:
     VkRenderPass pass_ = VK_NULL_HANDLE;
     VkFramebuffer framebuffer_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
-    VkPipeline pipeline_ = VK_NULL_HANDLE;
+    VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
+    VkPipeline pipeline_ = VK_NULL_HANDLE;  // colours alone
+    VkPipeline artPipeline_ = VK_NULL_HANDLE;
+    VkDescriptorSet texture_ = VK_NULL_HANDLE;
     std::array<rendering::AllocatedBuffer, kFrames> vertexBuffer_{};
     std::array<rendering::AllocatedBuffer, kFrames> indexBuffer_{};
     bool failed_ = false;

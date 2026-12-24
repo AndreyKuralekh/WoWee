@@ -1278,6 +1278,7 @@ if(WOWEE_VR)
         src/xr/xr_frame.cpp
         src/xr/xr_glow.cpp
         src/xr/xr_head_picture.cpp
+        src/xr/xr_combat_art.cpp
         src/xr/xr_hands.cpp
         src/xr/xr_hand_renderer.cpp
         src/xr/xr_controls.cpp

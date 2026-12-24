@@ -1,0 +1,30 @@
+# Written by tools/hud-art.py. name, place in the picture in pixels (x y w h), then its corner
+# from the ribbon's middle in units of the 1920x1020 canvas; a pixel is 0.8 of a unit.
+atlas 2048 1512
+mana.frame 2 2 196 850 -52.000 -318.400
+health.frame 200 2 199 850 -104.800 -318.400
+mana.empty 401 2 148 824 -21.600 -306.400
+health.empty 551 2 148 824 -96.800 -306.400
+mana.full 701 2 138 766 -21.600 -306.400
+health.full 841 2 138 766 -88.800 -306.400
+spell.frame 981 2 146 741 -21.600 -272.000
+attack.frame 1129 2 146 741 -95.200 -272.000
+spell.empty 1277 2 126 717 -13.600 -261.600
+attack.empty 1405 2 126 717 -87.200 -261.600
+spell.glow 1533 2 154 700 -32.800 -280.000
+attack.glow 1689 2 154 700 -90.400 -280.000
+spell.full 1845 2 107 654 -13.600 -261.600
+spell.locked 2 854 107 654 -13.600 -261.600
+attack.full 111 854 107 654 -72.000 -261.600
+attack.locked 220 854 107 654 -72.000 -261.600
+spell.ready 329 854 103 103 24.800 249.600
+attack.ready 434 854 103 103 -107.200 249.600
+spell.up 539 854 27 39 88.000 275.200
+spell.down 568 854 27 39 88.000 275.200
+attack.up 597 854 28 39 -109.600 275.200
+attack.down 627 854 28 39 -109.600 275.200
+spell.wait 657 854 36 38 51.200 276.000
+spell.lock 695 854 25 32 56.000 278.400
+attack.wait 722 854 33 32 -78.400 277.600
+attack.lock 757 854 25 32 -75.200 278.400
+white 784 854 6 6 0.000 0.000

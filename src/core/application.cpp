@@ -5580,7 +5580,7 @@ void Application::render() {
         // Under the interface: a bag or a book opened there covers them.
         if (state == AppState::IN_GAME && xr::system().stereoFrame() &&
             xr::combat::layout() == xr::combat::Layout::Crescents) {
-            xr::combat::renderCrescents(combatDisplay, ImGui::GetTime());
+            xr::combat::renderCrescents(combatDisplay, ImGui::GetTime(), window->getVkContext());
         }
 #endif
         if (drawWidgets && addonManager_ && addonManager_->getLuaEngine() && renderer) {
