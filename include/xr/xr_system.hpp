@@ -46,6 +46,7 @@
 #include <vector>
 
 struct SDL_Window;
+struct ImDrawList;
 
 namespace wowee::game {
 class GameHandler;
@@ -213,6 +214,15 @@ public:
     /// sheet the interface is shown on in the headset. `cmd` is outside any
     /// render pass and `windowImage` is in PRESENT_SRC layout.
     void recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D windowExtent);
+
+    /// Triangles for a sheet fixed to the head, over the world and under the
+    /// panel, the windows, the hands and the ray. For this frame only, in
+    /// units of a canvas that covers the sheet; no pointer ever meets it.
+    void setHeadPicture(const ImDrawList& list, float width, float height);
+
+    /// Whether there is such a sheet to draw on. Without it - a runtime that
+    /// refuses the swapchain - the caller has the panel.
+    [[nodiscard]] bool headPictureUsable() const;
 
     /// Fake headset only: the two eyes side by side into the window, before the
     /// interface is drawn over it. Same requirements as recordPanel.

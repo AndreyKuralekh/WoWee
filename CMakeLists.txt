@@ -1277,6 +1277,7 @@ if(WOWEE_VR)
     target_sources(wowee PRIVATE
         src/xr/xr_frame.cpp
         src/xr/xr_glow.cpp
+        src/xr/xr_head_picture.cpp
         src/xr/xr_hands.cpp
         src/xr/xr_hand_renderer.cpp
         src/xr/xr_controls.cpp

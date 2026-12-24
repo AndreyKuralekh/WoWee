@@ -2,11 +2,14 @@
 
 // Layout C: four ribbons round a free middle - mana and the spell on the left,
 // the swing and health on the right - and the target's plate above.
+// The ribbons are fixed to the head, on a sheet of their own; the plate stays
+// on the panel. WOWEE_VR_COMBAT_HUD_FOLLOW=panel puts the ribbons there too.
 // Pictures only: nothing here takes a click or the pointer.
 
 #include "xr/xr_combat_hud.hpp"
 #include <array>
 #include <iterator>
+#include <string_view>
 
 namespace wowee::xr::combat {
 
@@ -130,7 +133,7 @@ struct RibbonLook {
 
 // `gauge` is null for a resource, and for any ribbon that is fading out.
 inline void drawRibbon(ImDrawList& dl, const Ribbon& r, const RibbonLook& look, float share, const Gauge* gauge,
-                       bool flash, float alpha, bool numbers, float s) {
+                       bool flash, float alpha, ImDrawList* numbers, float s) {
     if (alpha <= 0) return;
     constexpr ImU32 kInk = IM_COL32(6, 11, 18, 255);
     constexpr ImU32 kWhite = IM_COL32(241, 250, 255, 255);
@@ -196,9 +199,17 @@ inline void drawRibbon(ImDrawList& dl, const Ribbon& r, const RibbonLook& look, 
         char text[8];
         std::snprintf(text, sizeof(text), "%d%%", percent(share));
         const ImVec2 at(c.x - 16 * s, c.y + 32 * s);
-        dl.AddText(ImGui::GetFont(), 20 * s, ImVec2(at.x + s, at.y + s), withAlpha(IM_COL32_BLACK, alpha), text);
-        dl.AddText(ImGui::GetFont(), 20 * s, at, withAlpha(look.light, alpha), text);
+        numbers->AddText(ImGui::GetFont(), 20 * s, ImVec2(at.x + s, at.y + s), withAlpha(IM_COL32_BLACK, alpha), text);
+        numbers->AddText(ImGui::GetFont(), 20 * s, at, withAlpha(look.light, alpha), text);
     }
+}
+
+inline bool followsHead() {
+    static const bool head = [] {
+        const char* v = std::getenv("WOWEE_VR_COMBAT_HUD_FOLLOW");
+        return std::string_view(v ? v : "") != "panel";
+    }();
+    return head && system().headPictureUsable();
 }
 
 // Drawn before the interface, so that its windows cover the ribbons.
@@ -216,9 +227,13 @@ inline void renderCrescents(const Display& d, double now) {
     const Flash flash = updateSignals(d, now);
     const auto dt = static_cast<float>(now - before);
     before = now;
-    const ImVec2 size = ImGui::GetIO().DisplaySize;
-    const float s = std::min(size.x / 1920.0f, size.y / 1020.0f);
-    if (s <= 0) return;
+    const ImVec2 screen = ImGui::GetIO().DisplaySize;
+    const float plate = std::min(screen.x / 1920.0f, screen.y / 1020.0f);
+    if (plate <= 0) return;
+    // On the head the picture does not depend on the window's size.
+    const bool head = followsHead();
+    const ImVec2 size = head ? ImVec2(1920, 1020) : screen;
+    const float s = head ? 1.0f : plate;
     if (placed.x != size.x || placed.y != size.y) {
         placed = size;
         const float y = size.y * 0.48f;
@@ -230,7 +245,7 @@ inline void renderCrescents(const Display& d, double now) {
         put(1, 0.17f, 0.50f, 30, -1);
         put(2, 0.17f, 0.50f, 30, 1);
         put(3, 0.12f, 0.58f, 45, 1);
-        LOG_INFO("VR combat crescents: panel ", size.x, "x", size.y, " scale=", scale, " inset=", inset);
+        LOG_INFO("VR combat crescents: ", head ? "head " : "panel ", size.x, "x", size.y, " scale=", scale, " inset=", inset);
     }
 
     static constexpr RibbonLook kLooks[4] = {
@@ -241,15 +256,34 @@ inline void renderCrescents(const Display& d, double now) {
     const Gauge* gauges[4] = {nullptr, &d.spell, &d.weapon, nullptr};
     const float values[4] = {d.mana, d.spell.share(), d.weapon.share(), d.vitality};
     const bool flashes[4] = {false, flash.spell, flash.weapon, false};
-    ImDrawList& dl = *ImGui::GetBackgroundDrawList();
+    ImDrawList& panel = *ImGui::GetBackgroundDrawList();
+    const auto draw = [&](ImDrawList& dl) {
+        for (size_t i = 0; i < ribbons.size(); ++i) {
+            // Going, a ribbon keeps its last filling and says nothing of readiness.
+            const bool shown = gauges[i] ? gauges[i]->phase != Phase::Hidden : values[i] >= 0;
+            // The figures are for checking, and stay on the panel: the sheet has no font.
+            drawRibbon(dl, ribbons[i], kLooks[i], last[i], shown ? gauges[i] : nullptr, flashes[i],
+                       fades[i].alpha, numbers ? &panel : nullptr, s * scale);
+        }
+    };
     for (size_t i = 0; i < ribbons.size(); ++i) {
         const bool shown = gauges[i] ? gauges[i]->phase != Phase::Hidden : values[i] >= 0;
         if (shown) last[i] = values[i];
-        // Going, a ribbon keeps its last filling and says nothing of readiness.
-        drawRibbon(dl, ribbons[i], kLooks[i], last[i], shown ? gauges[i] : nullptr, flashes[i],
-                   fades[i].update(shown, dt), numbers, s * scale);
+        fades[i].update(shown, dt);
     }
-    drawTarget(dl, d, size.x * 0.5f, size.y * 0.102f, s);
+    if (head) {
+        ImDrawList sheet(ImGui::GetDrawListSharedData());
+        sheet._ResetForNewFrame();  // a list of one's own starts without a command to draw into
+        // Colours alone reach the sheet, so no line may lean on a texture.
+        sheet.Flags = ImDrawListFlags_AntiAliasedLines | ImDrawListFlags_AntiAliasedFill;
+        draw(sheet);
+        if (sheet.IdxBuffer.Size > 0) system().setHeadPicture(sheet, size.x, size.y);
+        // Without a headset the window shows both, one over the other.
+        if (system().fakeHeadset()) draw(panel);
+    } else {
+        draw(panel);
+    }
+    drawTarget(panel, d, screen.x * 0.5f, screen.y * 0.102f, plate);
 }
 
 } // namespace wowee::xr::combat

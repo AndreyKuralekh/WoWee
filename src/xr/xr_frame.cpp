@@ -6,6 +6,7 @@
 
 #include "core/logger.hpp"
 #include "xr/frame_waits.hpp"
+#include "xr/xr_head_picture.hpp"
 #include "xr/begin_trace.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_utils.hpp"
@@ -198,6 +199,16 @@ void fillMipLevels(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, uint32
                      levels - 1, 1);
 }
 
+// The same bytes without the sRGB reading: what is display encoded already is
+// drawn and blended as it is, as the interface is.
+VkFormat plainFormat(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_B8G8R8A8_SRGB: return VK_FORMAT_B8G8R8A8_UNORM;
+        case VK_FORMAT_R8G8B8A8_SRGB: return VK_FORMAT_R8G8B8A8_UNORM;
+        default: return format;
+    }
+}
+
 bool sameExtent(const VkExtent2D& a, const VkExtent2D& b) {
     return a.width == b.width && a.height == b.height;
 }
@@ -293,6 +304,15 @@ struct XrSystem::FrameData {
     bool vignetteFilled = false;
     VkBuffer vignetteStaging = VK_NULL_HANDLE;
     VmaAllocation vignetteStagingAllocation = VK_NULL_HANDLE;
+
+    // The sheet fixed to the head (setHeadPicture). Its swapchain is made the
+    // first time something is drawn for it.
+    HeadPicture head;
+    EyeSwapchain headSheet;
+    bool headWanted = false;
+    bool headRefused = false;
+    bool headDrawn = false;   // this frame's picture is in head.image()
+    bool headCopied = false;  // and in the swapchain
 
     // WOWEE_VR_DUMP_FRAMES: pictures still to take, the ones this frame is
     // taking - copied into buffers by the frame's own commands and read back
@@ -467,6 +487,8 @@ void XrSystem::destroyEyeSwapchains() {
     if (frame_->vignetteStaging != VK_NULL_HANDLE && ctx_) {
         vmaDestroyBuffer(ctx_->getAllocator(), frame_->vignetteStaging, frame_->vignetteStagingAllocation);
     }
+    if (frame_->headSheet.handle != XR_NULL_HANDLE) xrDestroySwapchain(frame_->headSheet.handle);
+    if (ctx_) frame_->head.destroy(*ctx_);
     finishDump(false);
     for (std::thread& writer : frame_->dumpWriters) writer.join();
     frame_.reset();
@@ -790,6 +812,7 @@ void XrSystem::beginFrame() {
         f.shouldRender = true;
         f.eyesCopied = 0;
         f.handsCopied = 0;
+        f.headDrawn = false;
         // WOWEE_VR_FAKE_PITCH=degrees: the fake head looks down (negative) or
         // up - at the character's own body, say.
         static const float pitch = [] {
@@ -871,6 +894,8 @@ void XrSystem::beginFrame() {
     f.panelCopied = false;
     f.eyesCopied = 0;
     f.handsCopied = 0;
+    f.headDrawn = false;
+    f.headCopied = false;
     f.cpuStart = std::chrono::steady_clock::now();
     f.displayTime = frameState.predictedDisplayTime;
     f.displayPeriod = frameState.predictedDisplayPeriod;
@@ -988,6 +1013,13 @@ void XrSystem::beginFrame() {
     for (EyeSwapchain& hands : f.handEyes) {
         if (f.shouldRender && hands.handle != XR_NULL_HANDLE) acquireImage(hands);
     }
+    if (f.headWanted && !f.headRefused && f.headSheet.handle == XR_NULL_HANDLE &&
+        !createColorSwapchain(session_, f.eyeFormat, HeadPicture::kExtent.width, HeadPicture::kExtent.height,
+                              f.headSheet)) {
+        f.headRefused = true;
+        LOG_WARNING("VR: could not create the head sheet's swapchain - what it shows goes on the panel");
+    }
+    if (f.shouldRender && f.headSheet.handle != XR_NULL_HANDLE) acquireImage(f.headSheet);
     if (f.shouldRender && f.beam.handle != XR_NULL_HANDLE && !f.beamFilled) acquireImage(f.beam);
     if (f.shouldRender && f.vignette.handle != XR_NULL_HANDLE && !f.vignetteFilled) acquireImage(f.vignette);
     addTiming(Timing::XrImages, millisecondsSince(imagesStart));
@@ -1224,6 +1256,16 @@ void XrSystem::endInterfacePass(VkCommandBuffer cmd, VkImage windowImage, VkExte
     stretchInto(cmd, frame_->interfaceImage, frame_->interfaceExtent, windowImage, windowExtent);
 }
 
+bool XrSystem::headPictureUsable() const {
+    return frame_ && !frame_->headRefused && !frame_->head.failed() && (fake_ || viewSpace_ != XR_NULL_HANDLE);
+}
+
+void XrSystem::setHeadPicture(const ImDrawList& list, float width, float height) {
+    if (!headPictureUsable()) return;
+    frame_->headWanted = true;
+    frame_->head.set(list, width, height);
+}
+
 void XrSystem::drawPointer() {
     if (!running_ || !ImGui::GetCurrentContext()) return;
     const ImGuiIO& io = ImGui::GetIO();
@@ -1271,6 +1313,13 @@ void XrSystem::drawFrameRate() {
 // panel is its sRGB twin of the same size.
 void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D windowExtent) {
     const bool drawnLarge = frame_ && std::exchange(frame_->interfaceDrawn, false);
+    if (frame_ && ctx_) {
+        FrameData& f = *frame_;
+        if (f.begun && f.shouldRender && f.eyesCopied == (1u << kEyeCount) - 1u) {
+            f.headDrawn = f.head.record(*ctx_, cmd, plainFormat(fake_ ? ctx_->getSwapchainFormat() : f.eyeFormat));
+        }
+        f.head.drop();
+    }
     // The fake window contains the side-by-side preview and the shared UI.
     // Capture it after ImGui, alongside the two uncomposited eyes.
     if (fake_ && frame_ && frame_->begun && frame_->dumpsLeft > 0 &&
@@ -1281,6 +1330,16 @@ void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D 
     }
     if (fake_ || !frame_ || !frame_->begun || !frame_->shouldRender) return;
     FrameData& f = *frame_;
+    if (f.headDrawn && f.headSheet.acquired) {
+        const VkImage sheet = f.headSheet.images[f.headSheet.imageIndex];
+        const VkImageCopy copy = copyOf({{0, 0}, {static_cast<int32_t>(HeadPicture::kExtent.width),
+                                                  static_cast<int32_t>(HeadPicture::kExtent.height)}});
+        transition(cmd, sheet, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyImage(cmd, f.head.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sheet,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        transition(cmd, sheet, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        f.headCopied = true;
+    }
     if (f.beam.acquired && !f.beamFilling) {
         const VkImage beam = f.beam.images[f.beam.imageIndex];
         const VkClearColorValue colour{{0.25f, 0.75f, 1.0f, 1.0f}};
@@ -1488,6 +1547,7 @@ void XrSystem::recordDump(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D w
     };
     // The panel keeps its alpha: where it is clear the world shows through.
     if (windowImage != VK_NULL_HANDLE) take(windowImage, windowExtent.width, windowExtent.height, "panel", false);
+    if (f.headDrawn) take(f.head.image(), HeadPicture::kExtent.width, HeadPicture::kExtent.height, "head", false);
     if (world) {
         take(f.eyeSource[0], eyeWidth_, eyeHeight_, "left", true);
         take(f.eyeSource[1], eyeWidth_, eyeHeight_, "right", true);
@@ -1637,6 +1697,7 @@ void XrSystem::endFrame(bool submitted) {
     release(f.panel);
     release(f.windowSheet);
     release(f.beam);
+    release(f.headSheet);
     if (f.beamFilling && submitted && released) f.beamFilled = true;
     f.beamFilling = false;
     release(f.vignette);
@@ -1657,7 +1718,7 @@ void XrSystem::endFrame(bool submitted) {
     const bool showWorld = usable && f.eyesCopied == (1u << kEyeCount) - 1u;
     const bool showPanel = usable && f.panelCopied;
     const bool show = showWorld || showPanel;
-    const XrCompositionLayerBaseHeader* layers[13] = {};
+    const XrCompositionLayerBaseHeader* layers[14] = {};
     uint32_t layerCount = 0;
 
     std::array<XrCompositionLayerProjectionView, kEyeCount> projectionViews{};
@@ -1690,6 +1751,27 @@ void XrSystem::endFrame(bool submitted) {
         vignette.subImage.imageRect.extent = {static_cast<int32_t>(kVignetteSize),
                                               static_cast<int32_t>(kVignetteSize)};
         layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&vignette);
+    }
+
+    // The sheet fixed to the head, over the world and under everything the
+    // player opens or points at. In the view's own space the compositor holds
+    // it still by itself, however late the client's frame is. The size and the
+    // place the panel had when the picture was fitted, whatever they are now.
+    XrCompositionLayerQuad headSheet{};
+    headSheet.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
+    if (showWorld && f.headCopied && viewSpace_ != XR_NULL_HANDLE) {
+        constexpr float kWidth = 2.0f, kDistance = 1.2f, kDrop = 0.1f;  // metres
+        headSheet.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+        headSheet.space = viewSpace_;
+        headSheet.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+        headSheet.pose.orientation.w = 1.0f;
+        headSheet.pose.position = {0.0f, -kDrop, -kDistance};
+        headSheet.size = {kWidth, kWidth * static_cast<float>(HeadPicture::kExtent.height) /
+                                      static_cast<float>(HeadPicture::kExtent.width)};
+        headSheet.subImage.swapchain = f.headSheet.handle;
+        headSheet.subImage.imageRect.extent = {static_cast<int32_t>(HeadPicture::kExtent.width),
+                                               static_cast<int32_t>(HeadPicture::kExtent.height)};
+        layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&headSheet);
     }
 
     XrCompositionLayerQuad panel{};
