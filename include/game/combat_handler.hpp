@@ -234,6 +234,7 @@ private:
     bool strikeOut_ = false;  // an ATTACKSWING sent, its swing not yet seen
     std::chrono::steady_clock::time_point strikeSentAt_{};
     void endStrike();
+    void dropStrikeTarget();
 
     // unitGuid → sorted threat list (descending by threat value)
     std::unordered_map<uint64_t, std::vector<ThreatEntry>> threatLists_;

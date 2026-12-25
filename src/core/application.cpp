@@ -4059,8 +4059,8 @@ void Application::updateVrStrike(std::vector<rendering::FreeGlow>& glows) {
     const float readiness = swingReadiness(game);
 
     if (swung && weaponOut) {
-        // At the target, if it is something alive to fight: the one chosen,
-        // or the one already struck at.
+        // At the target, if it is something alive to fight: the one chosen, or
+        // the one marked, which goes as soon as another is chosen or none is.
         uint64_t target = game.getTargetGuid();
         auto unit = std::dynamic_pointer_cast<game::Unit>(game.getEntityManager().getEntity(target));
         if (!unit || target == game.getPlayerGuid() || unit->getHealth() == 0) {

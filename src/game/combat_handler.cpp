@@ -410,11 +410,16 @@ void CombatHandler::endStrike() {
     }
 }
 
+// The mark goes with the selection it was made on: a swing in the air must not
+// find whoever was right-clicked a while ago.
+void CombatHandler::dropStrikeTarget() {
+    if (strikeTarget_ != 0) LOG_INFO("Strike on demand: target dropped");
+    endStrike();
+    strikeTarget_ = 0;
+}
+
 void CombatHandler::stopAutoAttack() {
-    if (strikeTarget_ != 0 || strikeOut_) {
-        endStrike();
-        strikeTarget_ = 0;
-    }
+    dropStrikeTarget();
     if (!autoAttacking_ && !autoAttackRequested_) return;
     autoAttackRequested_ = false;
     autoAttacking_ = false;
@@ -1430,6 +1435,7 @@ void CombatHandler::setTarget(uint64_t guid) {
     }
 
     owner_.setTargetGuidRaw(guid);
+    if (guid != strikeTarget_) dropStrikeTarget();
 
     // The previous target's auras go, and what is known of the new one's is
     // shown: the server does not send them again for a selection.
@@ -1474,6 +1480,7 @@ void CombatHandler::setTarget(uint64_t guid) {
 }
 
 void CombatHandler::clearTarget() {
+    dropStrikeTarget();
     if (owner_.getTargetGuid() != 0) {
         LOG_INFO("Target cleared");
         // Zero the GUID before firing the event so callbacks/addons that query
