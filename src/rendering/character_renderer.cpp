@@ -3596,13 +3596,18 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
                 // through the rim. An opaque material cuts only where its alpha
                 // is measured to be a silhouette, as the doodad path decides.
                 if (blendMode == 0 && !alphaSilhouette) alphaCutout = false;
+                // Hair that says opaque is opaque. The HD gnome woman's is, and
+                // the half of the texture it lies on has an empty alpha: cut by
+                // it she was bald.
+                const bool opaqueHair = hairMaterial && blendMode == 0;
+                if (opaqueHair) alphaCutout = false;
                 const bool itemModel = instance.hasOverrideModelMatrix && !instance.isEffectModel;
                 const bool blendNeedsCutout = (instance.isSceneModel || itemModel)
                     ? (blendMode == 1)
                     : ((blendMode == 1) ||
                        (blendMode == 0 && alphaCutout) ||
                        (blendMode >= 2 && !alphaCutout) ||
-                       hairMaterial);
+                       (hairMaterial && !opaqueHair));
                 // Enchant glows emit their own light; scene lighting must not tint them.
                 const bool unlit = ((materialFlags & 0x01) != 0) || (blendMode >= 3) ||
                                    instance.isEffectModel;

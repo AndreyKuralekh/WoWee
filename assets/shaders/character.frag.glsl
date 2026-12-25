@@ -246,7 +246,7 @@ void main() {
         if (alphaTest != 0 && texColor.a < 0.5) {
             discard;
         }
-        if (alphaTest != 0 && hairMaterial != 0) {
+        if (hairMaterial != 0) {
             texColor.a = 1.0;
         }
         if (colorKeyBlack != 0) {
@@ -314,8 +314,8 @@ void main() {
         discard;
     }
 
-    if (alphaTest != 0 && hairMaterial != 0) {
-        if (texColor.a < 0.5) {
+    if (hairMaterial != 0) {
+        if (alphaTest != 0 && texColor.a < 0.5) {
             discard;
         }
         texColor.a = 1.0;
