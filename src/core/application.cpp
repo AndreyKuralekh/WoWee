@@ -3856,7 +3856,17 @@ xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui
         }
     }
     const bool casting = game.isCasting() && !game.isRestoring();
-    bool active = d.target || casting || game.isInCombat() || game.isAutoAttacking() || game.getStrikeTarget();
+    const auto friendly = [&](const game::Unit& u) {
+        return !u.isHostile() && game.isFriendlyFaction(u.getFactionTemplate());
+    };
+    const auto attackable = [&](const game::Unit& u, uint64_t id) {
+        // The same exclusions as targeted melee spells. Neutral wildlife is valid.
+        constexpr uint32_t denied = 0x00000002u | 0x00000100u | 0x02000000u;
+        return id != game.getPlayerGuid() && u.getHealth() && !(u.getUnitFlags() & denied) &&
+               !friendly(u) && (!u.isInteractable() || u.isHostile() || game.isAggressiveTowardPlayer(id));
+    };
+    // A vendor or a corpse picked as the target is no fight: its plate only.
+    bool active = (target && attackable(*target, guid)) || casting || game.isInCombat() || game.isAutoAttacking() || game.getStrikeTarget();
     if (self && layout() == Layout::Crescents) {
         // The server's word as well: isInCombat() knows only the player's own
         // swings and those who hit them.
@@ -3871,15 +3881,6 @@ xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui
     const auto distance = [&](const game::Unit& u) {
         const auto& p = game.movementInfoRef();
         return glm::distance(glm::vec3(p.x, p.y, p.z), glm::vec3(u.getLatestX(), u.getLatestY(), u.getLatestZ()));
-    };
-    const auto friendly = [&](const game::Unit& u) {
-        return !u.isHostile() && game.isFriendlyFaction(u.getFactionTemplate());
-    };
-    const auto attackable = [&](const game::Unit& u, uint64_t id) {
-        // The same exclusions as targeted melee spells. Neutral wildlife is valid.
-        constexpr uint32_t denied = 0x00000002u | 0x00000100u | 0x02000000u;
-        return id != game.getPlayerGuid() && u.getHealth() && !(u.getUnitFlags() & denied) &&
-               !friendly(u) && (!u.isInteractable() || u.isHostile() || game.isAggressiveTowardPlayer(id));
     };
     if (casting) {
         d.spellId = game.getCurrentCastSpellId();
