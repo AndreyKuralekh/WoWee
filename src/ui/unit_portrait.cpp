@@ -78,7 +78,8 @@ void UnitPortrait::update(game::GameHandler& gameHandler,
                          (loadedAppearance_ != self->appearanceBytes) ||
                          (loadedFacialFeatures_ != self->facialFeatures) ||
                          (loadedEquipHash_ != equipHash);
-    if (changed) {
+    pending_ = changed && !claimBuild();
+    if (changed && !pending_) {
         const uint8_t skin      =  self->appearanceBytes        & 0xFF;
         const uint8_t face      = (self->appearanceBytes >> 8)  & 0xFF;
         const uint8_t hairStyle = (self->appearanceBytes >> 16) & 0xFF;
@@ -87,6 +88,7 @@ void UnitPortrait::update(game::GameHandler& gameHandler,
         // Declared before the model loads, so the racial backdrop is never
         // built in the first place.
         preview_->setTransparentBackground(true);
+        preview_->setShowsWeapons(framing_ != Framing::Face);
         if (preview_->loadCharacter(self->race, self->gender, skin, face,
                                     hairStyle, hairColor, self->facialFeatures,
                                     self->useFemaleModel)) {
@@ -102,7 +104,8 @@ void UnitPortrait::update(game::GameHandler& gameHandler,
             }
         }
         // Still being read: nothing is recorded, so the next frame asks again.
-        if (preview_->isLoadPending()) {
+        pending_ = preview_->isLoadPending();
+        if (pending_) {
             redraw(deltaTime);
             return;
         }
@@ -152,13 +155,15 @@ bool UnitPortrait::updatePlayer(uint8_t race, uint8_t gender,
                          (loadedEquipHash_ != equipHash) ||
                          (loadedBake_ != pendingBake_) ||
                          !loadedCreaturePath_.empty();
-    if (changed) {
+    pending_ = changed && !claimBuild();
+    if (changed && !pending_) {
         const uint8_t skin      =  appearanceBytes        & 0xFF;
         const uint8_t face      = (appearanceBytes >> 8)  & 0xFF;
         const uint8_t hairStyle = (appearanceBytes >> 16) & 0xFF;
         const uint8_t hairColor = (appearanceBytes >> 24) & 0xFF;
 
         preview_->setTransparentBackground(true);
+        preview_->setShowsWeapons(framing_ != Framing::Face);
         if (preview_->loadCharacter(static_cast<game::Race>(race),
                                     static_cast<game::Gender>(gender),
                                     skin, face, hairStyle, hairColor,
@@ -174,7 +179,8 @@ bool UnitPortrait::updatePlayer(uint8_t race, uint8_t gender,
             if (framing_ == Framing::Face) preview_->setPortraitFraming();
             else                           preview_->resetView();
         }
-        if (preview_->isLoadPending()) {
+        pending_ = preview_->isLoadPending();
+        if (pending_) {
             redraw(deltaTime);
             return preview_->isModelLoaded();
         }
@@ -217,10 +223,13 @@ bool UnitPortrait::updateCreature(const std::string& m2Path,
         registered_ = true;
     }
 
-    if (loadedCreaturePath_ != m2Path) {
+    const bool changed = loadedCreaturePath_ != m2Path;
+    pending_ = changed && !claimBuild();
+    if (changed && !pending_) {
         // Declared before the model loads, so the racial backdrop is never
         // built in the first place - the same order loadCharacter needs.
         preview_->setTransparentBackground(true);
+        preview_->setShowsWeapons(framing_ != Framing::Face);
         if (preview_->loadCreature(m2Path, skins)) {
             if (framing_ == Framing::Face) {
                 preview_->setPortraitFraming();
@@ -228,7 +237,8 @@ bool UnitPortrait::updateCreature(const std::string& m2Path,
                 preview_->resetView();
             }
         }
-        if (preview_->isLoadPending()) {
+        pending_ = preview_->isLoadPending();
+        if (pending_) {
             redraw(deltaTime);
             return preview_->isModelLoaded();
         }

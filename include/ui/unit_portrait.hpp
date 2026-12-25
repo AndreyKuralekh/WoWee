@@ -110,6 +110,14 @@ public:
     /// not drag Vulkan into the widget tree.
     [[nodiscard]] uint64_t textureId() const;
 
+    /// Whether the unit asked for last is still on its way, so that the caller
+    /// neither gives up on it nor takes what is shown for it.
+    [[nodiscard]] bool isPending() const { return pending_; }
+
+    /// Once a frame, before any view is updated: one model is built a frame
+    /// among them all. Talking to a new target asks for two at once.
+    static void beginFrame() { buildClaimed_ = false; }
+
     void shutdown(rendering::Renderer* renderer);
 
     /// How often a view is drawn again: every frame at 1, every third at 3.
@@ -123,6 +131,11 @@ public:
 private:
     /// Advance and draw the view, or leave last frame's picture standing.
     void redraw(float deltaTime);
+
+    /// This frame's one build, or false when another view has had it.
+    static bool claimBuild() { return !std::exchange(buildClaimed_, true); }
+    static inline bool buildClaimed_ = false;
+    bool pending_ = false;
 
     static inline int redrawInterval_ = 1;
     int redrawPhase_ = nextRedrawPhase_++;  // so that the views take turns

@@ -107,6 +107,10 @@ public:
     /// the caller asks again on a later frame. Without it a load finishes in
     /// the call, which the character screens rely on.
     void setAsyncModelLoads(bool async) { asyncModelLoads_ = async; }
+
+    /// Off for a view of the face alone: a weapon is read, parsed and uploaded
+    /// for a hand the picture does not reach.
+    void setShowsWeapons(bool shows) { showsWeapons_ = shows; }
     [[nodiscard]] bool isLoadPending() const { return loadPending_; }
     [[nodiscard]] bool isModelLoaded() const { return modelLoaded_; }
 
@@ -204,6 +208,7 @@ private:
                            std::shared_ptr<pipeline::M2Model>& out);
     bool asyncModelLoads_ = false;
     bool loadPending_ = false;
+    bool showsWeapons_ = true;
     std::unordered_map<std::string, std::future<std::shared_ptr<pipeline::M2Model>>> pendingModels_;
     std::unordered_map<std::string, uint32_t> previewModelIds_;
     uint32_t nextPreviewModelId_ = 20000;

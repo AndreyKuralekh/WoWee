@@ -771,7 +771,7 @@ bool CharacterPreview::applyEquipment(const std::vector<game::EquipmentItem>& eq
     // could not be composited. Attaching last meant those characters showed no
     // weapon at all - and kept the previously selected character's weapon and
     // enchant, since detaching happens here too.
-    attachWeapons(equipment);
+    if (showsWeapons_) attachWeapons(equipment);
 
     charRenderer_->clearTextureSlotOverride(instanceId_, static_cast<uint16_t>(skinTextureSlotIndex_));
     charRenderer_->setGroupTextureOverride(instanceId_, 15, nullptr);

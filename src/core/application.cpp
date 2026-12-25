@@ -4801,6 +4801,7 @@ void Application::render() {
         runRenderStage("addonWidgets", [&] {
             const ImGuiIO& io = ImGui::GetIO();
             auto* engine = addonManager_->getLuaEngine();
+            ui::UnitPortrait::beginFrame();
 
             // The portrait is the character itself rendered small, so it is
             // produced here rather than read from a file, and handed to the
@@ -5339,6 +5340,7 @@ void Application::render() {
                         // CreatureDisplayInfo leaves the skin fields empty for
                         // these, so loading one as a creature gives a shape with
                         // nothing on it. Tried first for that reason.
+                        bool onItsWay = false;
                         uint8_t nRace = 0, nSex = 0, nFacial = 0;
                         uint32_t nBytes = 0;
                         if (displayId != 0 && entitySpawner_ &&
@@ -5364,9 +5366,10 @@ void Application::render() {
                             built = face.portrait->updatePlayer(
                                 nRace, nSex, nBytes, nFacial, npcWorn,
                                 assetManager.get(), renderer.get(), io.DeltaTime);
+                            onItsWay = face.portrait->isPending();
                         }
                         std::string modelPath;
-                        if (!built && displayId != 0 && entitySpawner_) {
+                        if (!built && !onItsWay && displayId != 0 && entitySpawner_) {
                             modelPath = entitySpawner_->getModelPathForDisplayId(displayId);
                         }
                         if (!modelPath.empty()) {
