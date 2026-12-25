@@ -201,6 +201,13 @@ std::vector<std::string> layersOverSkin(const pipeline::CharacterSectionTextures
     return layers;
 }
 
+/// The art of an HD head's ears, eyes and lashes (texture type 8): the skin
+/// row's own, or the underwear a model without one is drawn with in the world.
+std::string headDetail(const pipeline::CharacterSectionTextures& sections) {
+    if (!sections.skinExtra.empty() || sections.underwear.empty()) return sections.skinExtra;
+    return sections.underwear.front();
+}
+
 /// Lends what was prepared to the renderer for as long as it lives.
 class LentImages {
 public:
@@ -743,7 +750,7 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
         const auto& sections = *found;
         bodySkinPath_   = sections.bodySkin;
         overSkin        = layersOverSkin(sections);
-        skinExtraPath_  = sections.skinExtra;
+        skinExtraPath_  = headDetail(sections);
         faceLowerPath   = sections.faceLower;
         hairScalpPath   = sections.hair;
         underwearPaths  = sections.underwear;
@@ -831,6 +838,19 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
             for (size_t ti = 0; ti < uploaded.textures.size(); ti++) {
                 if (uploaded.textures[ti].type == 6) {
                     charRenderer_->setModelTexture(modelId_, static_cast<uint32_t>(ti), hairTex);
+                    break;
+                }
+            }
+        }
+    }
+
+    // The model stays loaded from one face to the next, and this slot with it:
+    // the next one wore the ears of the last.
+    if (!skinExtraPath_.empty()) {
+        if (VkTexture* detail = charRenderer_->loadTexture(skinExtraPath_)) {
+            for (size_t ti = 0; ti < uploaded.textures.size(); ti++) {
+                if (uploaded.textures[ti].type == 8) {
+                    charRenderer_->setModelTexture(modelId_, static_cast<uint32_t>(ti), detail);
                     break;
                 }
             }
@@ -1390,6 +1410,7 @@ bool CharacterPreview::prepareCharacter(const CharacterLook& look) {
                                                     look.skin, look.face, look.hairStyle, look.hairColor);
             if (sections) {
                 decodeInto(assets, images.decoded, sections->hair);
+                decodeInto(assets, images.decoded, headDetail(*sections));
             }
             decodeInto(assets, images.decoded, look.bakedSkin);
             if (!sections || sections->bodySkin.empty()) return;
