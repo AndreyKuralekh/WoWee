@@ -4,6 +4,7 @@
 #include <glm/glm.hpp>
 #include <vulkan/vulkan.h>
 #include <vk_mem_alloc.h>
+#include <functional>
 #include <future>
 #include <memory>
 #include <cstdint>
@@ -112,6 +113,26 @@ public:
     /// for a hand the picture does not reach.
     void setShowsWeapons(bool shows) { showsWeapons_ = shows; }
     [[nodiscard]] bool isLoadPending() const { return loadPending_; }
+
+    /// What a character's picture is made from: what loadCharacter,
+    /// applyEquipment and setBakedSkin are about to be given.
+    struct CharacterLook {
+        game::Race race = game::Race::HUMAN;
+        game::Gender gender = game::Gender::MALE;
+        uint8_t skin = 0, face = 0, hairStyle = 0, hairColor = 0;
+        bool useFemaleModel = false;
+        std::vector<game::EquipmentItem> equipment;
+        std::string bakedSkin;
+    };
+    /// Reads the model and decodes the textures on an I/O worker; false, with
+    /// isLoadPending() true, until they are there. Asking for something else
+    /// drops what was being read. True at once without asynchronous loads or
+    /// with WOWEE_PORTRAIT_ASYNC=0: the load then reads for itself.
+    bool prepareCharacter(const CharacterLook& look);
+    bool prepareCreature(const std::string& m2Path,
+                         const std::vector<std::pair<uint32_t, std::string>>& skins);
+    /// Lets go of what was prepared, once the model stands.
+    void releasePrepared();
     [[nodiscard]] bool isModelLoaded() const { return modelLoaded_; }
 
 private:
@@ -209,6 +230,20 @@ private:
     bool asyncModelLoads_ = false;
     bool loadPending_ = false;
     bool showsWeapons_ = true;
+
+    struct PreparedImages;
+    using PreparedPtr = std::shared_ptr<PreparedImages>;
+    bool prepare(const std::string& key, const std::string& m2Path, bool creature,
+                 std::function<void(pipeline::AssetManager&, PreparedImages&)> read);
+    /// The model held by prepare(), or one obtained now; false while it is read.
+    bool takeParsedModel(const std::string& path, bool creature,
+                         std::shared_ptr<pipeline::M2Model>& out);
+    std::string preparedKey_;
+    PreparedPtr prepared_;
+    std::future<PreparedPtr> preparing_;
+    std::vector<std::future<PreparedPtr>> dropped_;  // still borrowing the asset manager
+    std::string heldModelPath_;
+    std::shared_ptr<pipeline::M2Model> heldModel_;
     std::unordered_map<std::string, std::future<std::shared_ptr<pipeline::M2Model>>> pendingModels_;
     std::unordered_map<std::string, uint32_t> previewModelIds_;
     uint32_t nextPreviewModelId_ = 20000;

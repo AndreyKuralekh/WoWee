@@ -1225,38 +1225,61 @@ int impliedScale(const AtlasRegion256& region, int overlayWidth) {
 
 }  // namespace
 
-VkTexture* CharacterRenderer::compositeTextures(const std::vector<std::string>& layerPaths) {
-    if (layerPaths.empty() || !assetManager || !assetManager->isInitialized()) {
-        return whiteTexture_.get();
-    }
-
-    // Composite key is deterministic from layer set; if we've already built it,
-    // reuse the existing GPU texture to keep live instance pointers valid.
+std::string CharacterRenderer::layersKey(const std::vector<std::string>& layerPaths) {
     std::string cacheKey = "__composite__";
     for (const auto& lp : layerPaths) { cacheKey += '|'; cacheKey += lp; }
-    auto cachedComposite = textureCache.find(cacheKey);
-    if (cachedComposite != textureCache.end()) {
-        cachedComposite->second.lastUse = ++textureCacheCounter_;
-        return cachedComposite->second.texture.get();
+    return cacheKey;
+}
+
+std::string CharacterRenderer::regionsKey(const std::string& basePath,
+                                          const std::vector<std::string>& baseLayers,
+                                          const std::vector<std::pair<int, std::string>>& regionLayers) {
+    std::string cacheKey = basePath;
+    for (const auto& bl : baseLayers) { cacheKey += '|'; cacheKey += bl; }
+    cacheKey += '#';
+    for (const auto& rl : regionLayers) {
+        cacheKey += std::to_string(rl.first);
+        cacheKey += ':';
+        cacheKey += rl.second;
+        cacheKey += ',';
     }
+    return cacheKey;
+}
+
+CharacterRenderer::ComposedImage CharacterRenderer::takeComposed(
+        const std::string& key, const std::function<ComposedImage()>& compose) {
+    if (composedImages_) {
+        if (auto it = composedImages_->find(key); it != composedImages_->end()) {
+            ComposedImage image = std::move(it->second);
+            composedImages_->erase(it);
+            return image;
+        }
+    }
+    return compose();
+}
+
+CharacterRenderer::ComposedImage CharacterRenderer::composeLayers(
+        pipeline::AssetManager& assets, const std::vector<std::string>& layerPaths,
+        std::unordered_map<std::string, pipeline::BLPImage>* predecoded) {
+    if (layerPaths.empty()) return {};
 
     // Load base layer
     pipeline::BLPImage base;
-    if (predecodedBLPCache_) {
+    if (predecoded) {
         std::string key = layerPaths[0];
         std::replace(key.begin(), key.end(), '/', '\\');
         std::transform(key.begin(), key.end(), key.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        auto pit = predecodedBLPCache_->find(key);
-        if (pit != predecodedBLPCache_->end()) {
+        auto pit = predecoded->find(key);
+        if (pit != predecoded->end()) {
             base = std::move(pit->second);
-            predecodedBLPCache_->erase(pit);
+            predecoded->erase(pit);
         }
     }
-    if (!base.isValid()) base = assetManager->loadTexture(layerPaths[0]);
+    if (!base.isValid()) base = assets.loadTexture(layerPaths[0]);
     if (!base.isValid()) {
         core::Logger::getInstance().warning("Composite: failed to load base layer: ", layerPaths[0]);
-        return whiteTexture_.get();
+        return {};
     }
     applyMagentaKeyIfNeeded(base, layerPaths[0]);
 
@@ -1307,18 +1330,18 @@ VkTexture* CharacterRenderer::compositeTextures(const std::vector<std::string>& 
     for (size_t layer = 1; layer < layerPaths.size(); layer++) {
         if (layerPaths[layer].empty()) continue;
         pipeline::BLPImage overlay;
-        if (predecodedBLPCache_) {
+        if (predecoded) {
             std::string key = layerPaths[layer];
             std::replace(key.begin(), key.end(), '/', '\\');
             std::transform(key.begin(), key.end(), key.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            auto pit = predecodedBLPCache_->find(key);
-            if (pit != predecodedBLPCache_->end()) {
+            auto pit = predecoded->find(key);
+            if (pit != predecoded->end()) {
                 overlay = std::move(pit->second);
-                predecodedBLPCache_->erase(pit);
+                predecoded->erase(pit);
             }
         }
-        if (!overlay.isValid()) overlay = assetManager->loadTexture(layerPaths[layer]);
+        if (!overlay.isValid()) overlay = assets.loadTexture(layerPaths[layer]);
         if (!overlay.isValid()) {
             core::Logger::getInstance().warning("Composite: FAILED to load overlay: ",
                                                 layerPaths[layer]);
@@ -1451,6 +1474,30 @@ VkTexture* CharacterRenderer::compositeTextures(const std::vector<std::string>& 
 
     bleedAndStripMagentaKey(composite, width, height);
     const bool hasAlpha = hasNonOpaqueAlpha(composite);
+    return {.pixels = std::move(composite), .width = width, .height = height, .hasAlpha = hasAlpha};
+}
+
+VkTexture* CharacterRenderer::compositeTextures(const std::vector<std::string>& layerPaths) {
+    if (layerPaths.empty() || !assetManager || !assetManager->isInitialized()) {
+        return whiteTexture_.get();
+    }
+
+    // Composite key is deterministic from layer set; if we've already built it,
+    // reuse the existing GPU texture to keep live instance pointers valid.
+    const std::string cacheKey = layersKey(layerPaths);
+    auto cachedComposite = textureCache.find(cacheKey);
+    if (cachedComposite != textureCache.end()) {
+        cachedComposite->second.lastUse = ++textureCacheCounter_;
+        return cachedComposite->second.texture.get();
+    }
+
+    const ComposedImage composed = takeComposed(cacheKey, [&] {
+        return composeLayers(*assetManager, layerPaths, predecodedBLPCache_);
+    });
+    if (composed.pixels.empty()) return whiteTexture_.get();
+    const auto& composite = composed.pixels;
+    const int width = composed.width, height = composed.height;
+    const bool hasAlpha = composed.hasAlpha;
 
     // Upload composite to GPU via VkTexture
     auto tex = std::make_unique<VkTexture>();
@@ -1498,35 +1545,11 @@ void CharacterRenderer::clearCompositeCache() {
     compositeCache_.clear();
 }
 
-VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
-                                                const std::vector<std::string>& baseLayers,
-                                                const std::vector<std::pair<int, std::string>>& regionLayers) {
-    // Build cache key from all inputs to avoid redundant compositing
-    std::string cacheKey = basePath;
-    for (const auto& bl : baseLayers) { cacheKey += '|'; cacheKey += bl; }
-    cacheKey += '#';
-    for (const auto& rl : regionLayers) {
-        cacheKey += std::to_string(rl.first);
-        cacheKey += ':';
-        cacheKey += rl.second;
-        cacheKey += ',';
-    }
-    auto cacheIt = compositeCache_.find(cacheKey);
-    if (cacheIt != compositeCache_.end() && cacheIt->second != nullptr) {
-        return cacheIt->second;
-    }
-
-    // If the lookup map was cleared, recover from the texture cache without
-    // regenerating/replacing the underlying GPU texture.
-    std::string storageKey = "__compositeRegions__" + cacheKey;
-    auto cachedComposite = textureCache.find(storageKey);
-    if (cachedComposite != textureCache.end()) {
-        cachedComposite->second.lastUse = ++textureCacheCounter_;
-        VkTexture* texPtr = cachedComposite->second.texture.get();
-        compositeCache_[cacheKey] = texPtr;
-        return texPtr;
-    }
-
+CharacterRenderer::ComposedImage CharacterRenderer::composeRegions(
+        pipeline::AssetManager& assets, const std::string& basePath,
+        const std::vector<std::string>& baseLayers,
+        const std::vector<std::pair<int, std::string>>& regionLayers,
+        std::unordered_map<std::string, pipeline::BLPImage>* predecoded) {
     // Region index -> pixel coordinates on the 256x256 base atlas
     // These are scaled up by (width/256, height/256) for larger textures (512x512, 1024x1024)
     static constexpr int regionCoords256[][2] = {
@@ -1540,32 +1563,21 @@ VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
         { 128, 224 },  // 7 = Foot
     };
 
-    // First, build base skin + underwear using existing compositeTextures
-    std::vector<std::string> layers;
-    layers.push_back(basePath);
-    for (const auto& ul : baseLayers) {
-        layers.push_back(ul);
-    }
-    // Load base composite into CPU buffer
-    if (!assetManager || !assetManager->isInitialized()) {
-        return whiteTexture_.get();
-    }
-
     pipeline::BLPImage base;
-    if (predecodedBLPCache_) {
+    if (predecoded) {
         std::string key = basePath;
         std::replace(key.begin(), key.end(), '/', '\\');
         std::transform(key.begin(), key.end(), key.begin(),
                        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        auto pit = predecodedBLPCache_->find(key);
-        if (pit != predecodedBLPCache_->end()) {
+        auto pit = predecoded->find(key);
+        if (pit != predecoded->end()) {
             base = std::move(pit->second);
-            predecodedBLPCache_->erase(pit);
+            predecoded->erase(pit);
         }
     }
-    if (!base.isValid()) base = assetManager->loadTexture(basePath);
+    if (!base.isValid()) base = assets.loadTexture(basePath);
     if (!base.isValid()) {
-        return whiteTexture_.get();
+        return {};
     }
     applyMagentaKeyIfNeeded(base, basePath);
 
@@ -1618,18 +1630,18 @@ VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
     for (const auto& ul : baseLayers) {
         if (ul.empty()) continue;
         pipeline::BLPImage overlay;
-        if (predecodedBLPCache_) {
+        if (predecoded) {
             std::string key = ul;
             std::replace(key.begin(), key.end(), '/', '\\');
             std::transform(key.begin(), key.end(), key.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            auto pit = predecodedBLPCache_->find(key);
-            if (pit != predecodedBLPCache_->end()) {
+            auto pit = predecoded->find(key);
+            if (pit != predecoded->end()) {
                 overlay = std::move(pit->second);
-                predecodedBLPCache_->erase(pit);
+                predecoded->erase(pit);
             }
         }
-        if (!overlay.isValid()) overlay = assetManager->loadTexture(ul);
+        if (!overlay.isValid()) overlay = assets.loadTexture(ul);
         if (!overlay.isValid()) continue;
         applyMagentaKeyIfNeeded(overlay, ul);
 
@@ -1709,18 +1721,18 @@ VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
         if (regionIdx < 0 || regionIdx >= 8) continue;
 
         pipeline::BLPImage overlay;
-        if (predecodedBLPCache_) {
+        if (predecoded) {
             std::string key = rl.second;
             std::replace(key.begin(), key.end(), '/', '\\');
             std::transform(key.begin(), key.end(), key.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            auto pit = predecodedBLPCache_->find(key);
-            if (pit != predecodedBLPCache_->end()) {
+            auto pit = predecoded->find(key);
+            if (pit != predecoded->end()) {
                 overlay = std::move(pit->second);
-                predecodedBLPCache_->erase(pit);
+                predecoded->erase(pit);
             }
         }
-        if (!overlay.isValid()) overlay = assetManager->loadTexture(rl.second);
+        if (!overlay.isValid()) overlay = assets.loadTexture(rl.second);
         if (!overlay.isValid()) {
             core::Logger::getInstance().warning("compositeWithRegions: failed to load ", rl.second);
             continue;
@@ -1762,6 +1774,40 @@ VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
 
     bleedAndStripMagentaKey(composite, width, height);
     const bool hasAlpha = hasNonOpaqueAlpha(composite);
+    return {.pixels = std::move(composite), .width = width, .height = height, .hasAlpha = hasAlpha};
+}
+
+VkTexture* CharacterRenderer::compositeWithRegions(const std::string& basePath,
+                                                const std::vector<std::string>& baseLayers,
+                                                const std::vector<std::pair<int, std::string>>& regionLayers) {
+    // Build cache key from all inputs to avoid redundant compositing
+    const std::string cacheKey = regionsKey(basePath, baseLayers, regionLayers);
+    auto cacheIt = compositeCache_.find(cacheKey);
+    if (cacheIt != compositeCache_.end() && cacheIt->second != nullptr) {
+        return cacheIt->second;
+    }
+
+    // If the lookup map was cleared, recover from the texture cache without
+    // regenerating/replacing the underlying GPU texture.
+    std::string storageKey = "__compositeRegions__" + cacheKey;
+    auto cachedComposite = textureCache.find(storageKey);
+    if (cachedComposite != textureCache.end()) {
+        cachedComposite->second.lastUse = ++textureCacheCounter_;
+        VkTexture* texPtr = cachedComposite->second.texture.get();
+        compositeCache_[cacheKey] = texPtr;
+        return texPtr;
+    }
+
+    if (!assetManager || !assetManager->isInitialized()) {
+        return whiteTexture_.get();
+    }
+    const ComposedImage composed = takeComposed(cacheKey, [&] {
+        return composeRegions(*assetManager, basePath, baseLayers, regionLayers, predecodedBLPCache_);
+    });
+    if (composed.pixels.empty()) return whiteTexture_.get();
+    const auto& composite = composed.pixels;
+    const int width = composed.width, height = composed.height;
+    const bool hasAlpha = composed.hasAlpha;
 
     // Upload to GPU via VkTexture
     auto tex = std::make_unique<VkTexture>();

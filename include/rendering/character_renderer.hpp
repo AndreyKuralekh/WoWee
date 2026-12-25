@@ -271,10 +271,33 @@ public:
     void clearShadowMap() {}
 
     // Pre-decoded BLP cache: set before calling loadModel() to skip main-thread BLP decode
+    /// A skin put together in memory: the half of compositeTextures and
+    /// compositeWithRegions that needs no GPU, and so no main thread.
+    struct ComposedImage {
+        std::vector<uint8_t> pixels;  // empty: the base could not be read
+        int width = 0, height = 0;
+        bool hasAlpha = false;
+    };
+    static ComposedImage composeLayers(pipeline::AssetManager& assets,
+                                       const std::vector<std::string>& layerPaths,
+                                       std::unordered_map<std::string, pipeline::BLPImage>* predecoded);
+    static ComposedImage composeRegions(pipeline::AssetManager& assets, const std::string& basePath,
+                                        const std::vector<std::string>& baseLayers,
+                                        const std::vector<std::pair<int, std::string>>& regionLayers,
+                                        std::unordered_map<std::string, pipeline::BLPImage>* predecoded);
+    static std::string layersKey(const std::vector<std::string>& layerPaths);
+    static std::string regionsKey(const std::string& basePath, const std::vector<std::string>& baseLayers,
+                                  const std::vector<std::pair<int, std::string>>& regionLayers);
+    /// Images composed ahead, by those keys; taken as they are used.
+    void setComposedImages(std::unordered_map<std::string, ComposedImage>* images) { composedImages_ = images; }
+
     void setPredecodedBLPCache(std::unordered_map<std::string, pipeline::BLPImage>* cache) { predecodedBLPCache_ = cache; }
 
 private:
     std::unordered_map<std::string, pipeline::BLPImage>* predecodedBLPCache_ = nullptr;
+    std::unordered_map<std::string, ComposedImage>* composedImages_ = nullptr;
+    /// The image composed ahead for this key, or `compose` run now.
+    ComposedImage takeComposed(const std::string& key, const std::function<ComposedImage()>& compose);
     // GPU representation of M2 model
     struct M2ModelGPU {
         VkBuffer vertexBuffer = VK_NULL_HANDLE;

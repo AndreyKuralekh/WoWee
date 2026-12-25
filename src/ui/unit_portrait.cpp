@@ -78,7 +78,15 @@ void UnitPortrait::update(game::GameHandler& gameHandler,
                          (loadedAppearance_ != self->appearanceBytes) ||
                          (loadedFacialFeatures_ != self->facialFeatures) ||
                          (loadedEquipHash_ != equipHash);
-    pending_ = changed && !claimBuild();
+    const auto lookOf = [&] {
+        return rendering::CharacterPreview::CharacterLook{
+            .race = self->race, .gender = self->gender,
+            .skin = static_cast<uint8_t>(self->appearanceBytes & 0xFF), .face = static_cast<uint8_t>((self->appearanceBytes >> 8) & 0xFF),
+            .hairStyle = static_cast<uint8_t>((self->appearanceBytes >> 16) & 0xFF),
+            .hairColor = static_cast<uint8_t>((self->appearanceBytes >> 24) & 0xFF),
+            .useFemaleModel = self->useFemaleModel, .equipment = worn, .bakedSkin = {}};
+    };
+    pending_ = changed && (!preview_->prepareCharacter(lookOf()) || !claimBuild());
     if (changed && !pending_) {
         const uint8_t skin      =  self->appearanceBytes        & 0xFF;
         const uint8_t face      = (self->appearanceBytes >> 8)  & 0xFF;
@@ -109,6 +117,7 @@ void UnitPortrait::update(game::GameHandler& gameHandler,
             redraw(deltaTime);
             return;
         }
+        preview_->releasePrepared();
         // Logged because a portrait that rebuilds every frame looks like one
         // that flickers, and the two are indistinguishable from outside.
         redrawNow_ = true;
@@ -155,7 +164,15 @@ bool UnitPortrait::updatePlayer(uint8_t race, uint8_t gender,
                          (loadedEquipHash_ != equipHash) ||
                          (loadedBake_ != pendingBake_) ||
                          !loadedCreaturePath_.empty();
-    pending_ = changed && !claimBuild();
+    const auto lookOf = [&] {
+        return rendering::CharacterPreview::CharacterLook{
+            .race = static_cast<game::Race>(race), .gender = static_cast<game::Gender>(gender),
+            .skin = static_cast<uint8_t>(appearanceBytes & 0xFF), .face = static_cast<uint8_t>((appearanceBytes >> 8) & 0xFF),
+            .hairStyle = static_cast<uint8_t>((appearanceBytes >> 16) & 0xFF),
+            .hairColor = static_cast<uint8_t>((appearanceBytes >> 24) & 0xFF),
+            .useFemaleModel = gender == 1, .equipment = equipment, .bakedSkin = pendingBake_};
+    };
+    pending_ = changed && (!preview_->prepareCharacter(lookOf()) || !claimBuild());
     if (changed && !pending_) {
         const uint8_t skin      =  appearanceBytes        & 0xFF;
         const uint8_t face      = (appearanceBytes >> 8)  & 0xFF;
@@ -184,6 +201,7 @@ bool UnitPortrait::updatePlayer(uint8_t race, uint8_t gender,
             redraw(deltaTime);
             return preview_->isModelLoaded();
         }
+        preview_->releasePrepared();
         redrawNow_ = true;
         LOG_INFO("UnitPortrait: rebuilt for player race ", static_cast<int>(race),
                  " appearance ", appearanceBytes);
@@ -224,7 +242,7 @@ bool UnitPortrait::updateCreature(const std::string& m2Path,
     }
 
     const bool changed = loadedCreaturePath_ != m2Path;
-    pending_ = changed && !claimBuild();
+    pending_ = changed && (!preview_->prepareCreature(m2Path, skins) || !claimBuild());
     if (changed && !pending_) {
         // Declared before the model loads, so the racial backdrop is never
         // built in the first place - the same order loadCharacter needs.
@@ -242,6 +260,7 @@ bool UnitPortrait::updateCreature(const std::string& m2Path,
             redraw(deltaTime);
             return preview_->isModelLoaded();
         }
+        preview_->releasePrepared();
         redrawNow_ = true;
         LOG_INFO("UnitPortrait: rebuilt for creature ", m2Path);
         loadedCreaturePath_ = m2Path;

@@ -17,6 +17,7 @@
 #include "core/geoset_rules.hpp"
 #include "pipeline/item_textures.hpp"
 #include "pipeline/m2_asset_loader.hpp"
+#include "core/env_flag.hpp"
 #include "core/logger.hpp"
 #include "core/application.hpp"
 #include "core/thread_pool.hpp"
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <cstring>
@@ -72,7 +74,149 @@ void frameCameraForModelBounds(Camera& camera, const glm::vec3& boundMin, const 
     camera.setRotation(270.0f, 0.0f);
 }
 
+/// The appearance textures CharSections.dbc names, or nothing without the table.
+std::optional<pipeline::CharacterSectionTextures> characterSections(
+        pipeline::AssetManager& assets, game::Race race, game::Gender gender, bool useFemaleModel,
+        uint8_t skin, uint8_t face, uint8_t hairStyle, uint8_t hairColor) {
+    auto charSectionsDbc = assets.loadDBC("CharSections.dbc");
+    if (!charSectionsDbc) return std::nullopt;
+    const auto* csL = pipeline::getActiveDBCLayout()
+        ? pipeline::getActiveDBCLayout()->getLayout("CharSections") : nullptr;
+    const auto csF = pipeline::detectCharSectionsFields(charSectionsDbc.get(), csL);
+
+    // The one reader, in pipeline/char_sections.hpp. This copy had no
+    // fallback for a face the table does not carry - a character created
+    // with a face number that has no row simply had no face - and it
+    // matched the skin and underwear rows on variation 0, which the other
+    // readers do not, so a table that numbers those rows any other way
+    // found nothing here and everything there.
+    pipeline::CharacterAppearance who;
+    who.raceId = static_cast<uint32_t>(race);
+    who.sexId = (gender == game::Gender::FEMALE ||
+                 (gender == game::Gender::NONBINARY && useFemaleModel)) ? 1u : 0u;
+    who.skinId = skin;
+    who.faceId = face;
+    who.hairStyleId = hairStyle;
+    who.hairColorId = hairColor;
+    return pipeline::resolveCharacterSections(
+        charSectionsDbc.get(), csF, who,
+        [](const std::string& path, void* ctx) {
+            return static_cast<pipeline::AssetManager*>(ctx)->fileExists(path);
+        },
+        &assets);
+}
+
+/// What the equipment paints onto the body skin, by atlas region.
+std::vector<std::pair<int, std::string>> equipmentLayers(
+        pipeline::AssetManager& assets, const pipeline::DBCFile& displayInfoDbc,
+        const std::vector<game::EquipmentItem>& equipment, bool female) {
+    // Texture component region fields - use DBC layout when available, fall back to binary offsets.
+    const auto* idiL = pipeline::getActiveDBCLayout()
+        ? pipeline::getActiveDBCLayout()->getLayout("ItemDisplayInfo") : nullptr;
+    uint32_t texRegionFields[8];
+    pipeline::getItemDisplayInfoTextureFields(displayInfoDbc, idiL, texRegionFields);
+
+    std::vector<std::pair<int, std::string>> regionLayers;
+    regionLayers.reserve(32);
+    for (const auto& it : equipment) {
+        if (it.displayModel == 0) continue;
+        int32_t recIdx = displayInfoDbc.findRecordById(it.displayModel);
+        if (recIdx < 0) continue;
+
+        for (int region = 0; region < 8; region++) {
+            std::string texName = displayInfoDbc.getString(static_cast<uint32_t>(recIdx), texRegionFields[region]);
+            if (texName.empty()) continue;
+
+            const std::string fullPath = pipeline::resolveItemRegionTexture(assets, region, texName, female);
+            if (fullPath.empty()) continue;
+            regionLayers.emplace_back(region, fullPath);
+        }
+    }
+    return regionLayers;
+}
+
+/// Where a cloak's texture may be, in the order to try.
+std::vector<std::string> capeCandidates(const pipeline::DBCFile& displayInfoDbc,
+                                        uint32_t capeRecIdx, bool female) {
+    std::vector<std::string> capeNames;
+    auto addName = [&](const std::string& n) {
+        if (!n.empty() && std::find(capeNames.begin(), capeNames.end(), n) == capeNames.end()) {
+            capeNames.push_back(n);
+        }
+    };
+    std::string leftName = displayInfoDbc.getString(capeRecIdx, 3);
+    std::string rightName = displayInfoDbc.getString(capeRecIdx, 4);
+    if (female) {
+        addName(rightName);
+        addName(leftName);
+    } else {
+        addName(leftName);
+        addName(rightName);
+    }
+
+    // pipeline/item_textures.hpp knows where a cape's art is and
+    // in what order to try for it.
+    std::vector<std::string> candidates;
+    for (const auto& nameRaw : capeNames) {
+        for (auto& c : pipeline::capeTextureCandidates(nameRaw, female)) {
+            if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
+                candidates.push_back(std::move(c));
+            }
+        }
+    }
+    return candidates;
+}
+
+using ImageMap = std::unordered_map<std::string, pipeline::BLPImage>;
+
+/// Decodes one texture under the key CharacterRenderer looks it up by.
+bool decodeInto(pipeline::AssetManager& assets, ImageMap& images, const std::string& path) {
+    if (path.empty()) return false;
+    std::string key = path;
+    std::replace(key.begin(), key.end(), '/', '\\');
+    std::transform(key.begin(), key.end(), key.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (images.count(key)) return true;
+    auto image = assets.loadTexture(key);
+    if (!image.isValid()) return false;
+    images.emplace(std::move(key), std::move(image));
+    return true;
+}
+
+/// The body skin with the face and the underwear over it, bottom first.
+std::vector<std::string> layersOverSkin(const pipeline::CharacterSectionTextures& sections) {
+    std::vector<std::string> layers;
+    if (!sections.faceLower.empty()) layers.push_back(sections.faceLower);
+    if (!sections.faceUpper.empty()) layers.push_back(sections.faceUpper);
+    layers.insert(layers.end(), sections.underwear.begin(), sections.underwear.end());
+    return layers;
+}
+
+/// Lends what was prepared to the renderer for as long as it lives.
+class LentImages {
+public:
+    LentImages(CharacterRenderer& renderer, ImageMap* images,
+               std::unordered_map<std::string, CharacterRenderer::ComposedImage>* composed)
+        : renderer_(renderer) {
+        renderer_.setPredecodedBLPCache(images);
+        renderer_.setComposedImages(composed);
+    }
+    ~LentImages() {
+        renderer_.setPredecodedBLPCache(nullptr);
+        renderer_.setComposedImages(nullptr);
+    }
+    LentImages(const LentImages&) = delete;
+    LentImages& operator=(const LentImages&) = delete;
+private:
+    CharacterRenderer& renderer_;
+};
+
 } // namespace
+
+struct CharacterPreview::PreparedImages {
+    ImageMap decoded;
+    std::unordered_map<std::string, CharacterRenderer::ComposedImage> composed;
+};
 
 CharacterPreview::CharacterPreview() = default;
 
@@ -239,6 +383,14 @@ void CharacterPreview::shutdown() {
     // Unregister from renderer before destroying resources
     auto* appRenderer = core::Application::getInstance().getRenderer();
     if (appRenderer) appRenderer->unregisterPreview(this);
+
+    // The workers borrow the asset manager, which goes after this.
+    if (preparing_.valid()) preparing_.wait();
+    for (auto& f : dropped_) f.wait();
+    for (auto& [path, f] : pendingModels_) if (f.valid()) f.wait();
+    dropped_.clear();
+    pendingModels_.clear();
+    releasePrepared();
 
     if (charRenderer_) {
         charRenderer_->shutdown();
@@ -520,12 +672,14 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     const bool cached = hasCachedModel(m2Path);
     std::shared_ptr<pipeline::M2Model> parsed;
     if (!cached) {
-        if (!obtainParsedModel(m2Path, /*creature=*/false, parsed)) {
+        if (!takeParsedModel(m2Path, /*creature=*/false, parsed)) {
             loadPending_ = true;
             return false;
         }
         if (!parsed) return false;
     }
+    const LentImages lent(*charRenderer_, prepared_ ? &prepared_->decoded : nullptr,
+                          prepared_ ? &prepared_->composed : nullptr);
 
     // Remove existing instance.
     // Must wait for GPU to finish - compositePass() may have recorded draw commands
@@ -572,48 +726,20 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     }
 
     // Look up CharSections.dbc for all appearance textures
-    uint32_t targetRaceId = static_cast<uint32_t>(race);
-    uint32_t targetSexId = (gender == game::Gender::FEMALE ||
-                            (gender == game::Gender::NONBINARY && useFemaleModel)) ? 1u : 0u;
-
     std::string faceLowerPath;
-    std::string faceUpperPath;
+    std::vector<std::string> overSkin;
     std::string hairScalpPath;
     std::vector<std::string> underwearPaths;
     bodySkinPath_.clear();
     baseLayers_.clear();
 
-    auto charSectionsDbc = assetManager_->loadDBC("CharSections.dbc");
-    if (charSectionsDbc) {
-        const auto* csL = pipeline::getActiveDBCLayout()
-            ? pipeline::getActiveDBCLayout()->getLayout("CharSections") : nullptr;
-        const auto csF = pipeline::detectCharSectionsFields(charSectionsDbc.get(), csL);
-
-        // The one reader, in pipeline/char_sections.hpp. This copy had no
-        // fallback for a face the table does not carry - a character created
-        // with a face number that has no row simply had no face - and it
-        // matched the skin and underwear rows on variation 0, which the other
-        // readers do not, so a table that numbers those rows any other way
-        // found nothing here and everything there.
-        pipeline::CharacterAppearance who;
-        who.raceId = targetRaceId;
-        who.sexId = targetSexId;
-        who.skinId = static_cast<uint8_t>(skin);
-        who.faceId = static_cast<uint8_t>(face);
-        who.hairStyleId = static_cast<uint8_t>(hairStyle);
-        who.hairColorId = static_cast<uint8_t>(hairColor);
-
-        const auto sections = pipeline::resolveCharacterSections(
-            charSectionsDbc.get(), csF, who,
-            [](const std::string& path, void* ctx) {
-                return static_cast<pipeline::AssetManager*>(ctx)->fileExists(path);
-            },
-            assetManager_);
-
+    if (const auto found = characterSections(*assetManager_, race, gender, useFemaleModel,
+                                             skin, face, hairStyle, hairColor)) {
+        const auto& sections = *found;
         bodySkinPath_   = sections.bodySkin;
+        overSkin        = layersOverSkin(sections);
         skinExtraPath_  = sections.skinExtra;
         faceLowerPath   = sections.faceLower;
-        faceUpperPath   = sections.faceUpper;
         hairScalpPath   = sections.hair;
         underwearPaths  = sections.underwear;
 
@@ -663,24 +789,11 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     const pipeline::M2Model& uploaded = *charRenderer_->getModelData(modelId_);
     // Composite body skin + face + underwear overlays
     if (!bodySkinPath_.empty()) {
-        std::vector<std::string> layers;
-        layers.push_back(bodySkinPath_);
-        // Face lower texture composited onto body at the face region
-        if (!faceLowerPath.empty()) {
-            layers.push_back(faceLowerPath);
-        }
-        if (!faceUpperPath.empty()) {
-            layers.push_back(faceUpperPath);
-        }
-        for (const auto& up : underwearPaths) {
-            layers.push_back(up);
-        }
-
-        // Cache for later equipment compositing.
-        // Keep baseLayers_ without the base skin (compositeWithRegions takes basePath separately).
-        if (!faceLowerPath.empty()) baseLayers_.push_back(faceLowerPath);
-        if (!faceUpperPath.empty()) baseLayers_.push_back(faceUpperPath);
-        for (const auto& up : underwearPaths) baseLayers_.push_back(up);
+        // Kept for later equipment compositing, without the base skin
+        // (compositeWithRegions takes basePath separately).
+        baseLayers_ = std::move(overSkin);
+        std::vector<std::string> layers{bodySkinPath_};
+        layers.insert(layers.end(), baseLayers_.begin(), baseLayers_.end());
 
         if (layers.size() > 1) {
             VkTexture* compositeTex = charRenderer_->compositeTextures(layers);
@@ -765,6 +878,9 @@ bool CharacterPreview::applyEquipment(const std::vector<game::EquipmentItem>& eq
     if (!modelLoaded_ || instanceId_ == 0 || !charRenderer_ || !assetManager_ || !assetManager_->isInitialized()) {
         return false;
     }
+
+    const LentImages lent(*charRenderer_, prepared_ ? &prepared_->decoded : nullptr,
+                          prepared_ ? &prepared_->composed : nullptr);
 
     // Weapons first, and unconditionally: they depend on nothing below, while the
     // geoset/skin work that follows bails out early on characters whose body skin
@@ -936,28 +1052,8 @@ bool CharacterPreview::applyEquipment(const std::vector<game::EquipmentItem>& eq
     if (bodySkinPath_.empty()) return true; // geosets applied, but can't composite
 
 
-    // Texture component region fields - use DBC layout when available, fall back to binary offsets.
-    uint32_t texRegionFields[8];
-    pipeline::getItemDisplayInfoTextureFields(*displayInfoDbc, idiL, texRegionFields);
-
-    std::vector<std::pair<int, std::string>> regionLayers;
-    regionLayers.reserve(32);
-
-    for (const auto& it : equipment) {
-        if (it.displayModel == 0) continue;
-        int32_t recIdx = displayInfoDbc->findRecordById(it.displayModel);
-        if (recIdx < 0) continue;
-
-        for (int region = 0; region < 8; region++) {
-            std::string texName = displayInfoDbc->getString(static_cast<uint32_t>(recIdx), texRegionFields[region]);
-            if (texName.empty()) continue;
-
-            const std::string fullPath = pipeline::resolveItemRegionTexture(
-                *assetManager_, region, texName, gender_ == game::Gender::FEMALE);
-            if (fullPath.empty()) continue;
-            regionLayers.emplace_back(region, fullPath);
-        }
-    }
+    const auto regionLayers = equipmentLayers(*assetManager_, *displayInfoDbc, equipment,
+                                              gender_ == game::Gender::FEMALE);
 
     if (!regionLayers.empty()) {
         VkTexture* newTex = charRenderer_->compositeWithRegions(bodySkinPath_, baseLayers_, regionLayers);
@@ -972,33 +1068,8 @@ bool CharacterPreview::applyEquipment(const std::vector<game::EquipmentItem>& eq
         if (capeDisplayId != 0) {
             int32_t capeRecIdx = displayInfoDbc->findRecordById(capeDisplayId);
             if (capeRecIdx >= 0) {
-                std::vector<std::string> capeNames;
-                auto addName = [&](const std::string& n) {
-                    if (!n.empty() && std::find(capeNames.begin(), capeNames.end(), n) == capeNames.end()) {
-                        capeNames.push_back(n);
-                    }
-                };
-                std::string leftName = displayInfoDbc->getString(static_cast<uint32_t>(capeRecIdx), 3);
-                std::string rightName = displayInfoDbc->getString(static_cast<uint32_t>(capeRecIdx), 4);
-                if (gender_ == game::Gender::FEMALE) {
-                    addName(rightName);
-                    addName(leftName);
-                } else {
-                    addName(leftName);
-                    addName(rightName);
-                }
-
-                // pipeline/item_textures.hpp knows where a cape's art is and
-                // in what order to try for it.
-                std::vector<std::string> candidates;
-                for (const auto& nameRaw : capeNames) {
-                    for (auto& c : pipeline::capeTextureCandidates(
-                             nameRaw, gender_ == game::Gender::FEMALE)) {
-                        if (std::find(candidates.begin(), candidates.end(), c) == candidates.end()) {
-                            candidates.push_back(std::move(c));
-                        }
-                    }
-                }
+                const auto candidates = capeCandidates(*displayInfoDbc, static_cast<uint32_t>(capeRecIdx),
+                                                       gender_ == game::Gender::FEMALE);
                 VkTexture* whiteTex = charRenderer_->loadTexture("");
                 for (const auto& c : candidates) {
                     VkTexture* capeTex = charRenderer_->loadTexture(c);
@@ -1049,6 +1120,8 @@ bool CharacterPreview::setBakedSkin(const std::string& bakePath) {
     if (const auto* md = charRenderer_->getModelData(modelId_)) {
         if (md->vertices.size() > kShippedCharacterVertexCeiling) return false;
     }
+    const LentImages lent(*charRenderer_, prepared_ ? &prepared_->decoded : nullptr,
+                          prepared_ ? &prepared_->composed : nullptr);
     VkTexture* tex = charRenderer_->loadTexture(bakePath);
     if (!tex) return false;
     charRenderer_->setTextureSlotOverride(
@@ -1068,12 +1141,14 @@ bool CharacterPreview::loadCreature(
     const bool cached = hasCachedModel(m2Path);
     std::shared_ptr<pipeline::M2Model> parsed;
     if (!cached) {
-        if (!obtainParsedModel(m2Path, /*creature=*/true, parsed)) {
+        if (!takeParsedModel(m2Path, /*creature=*/true, parsed)) {
             loadPending_ = true;
             return false;
         }
         if (!parsed) return false;
     }
+    const LentImages lent(*charRenderer_, prepared_ ? &prepared_->decoded : nullptr,
+                          prepared_ ? &prepared_->composed : nullptr);
 
     if (instanceId_ > 0) {
         charRenderer_->removeInstance(instanceId_);
@@ -1231,6 +1306,149 @@ bool CharacterPreview::obtainParsedModel(const std::string& path, bool creature,
     }
     pendingModels_.erase(it);
     return true;
+}
+
+bool CharacterPreview::takeParsedModel(const std::string& path, bool creature,
+                                       std::shared_ptr<pipeline::M2Model>& out) {
+    if (heldModelPath_ != path) return obtainParsedModel(path, creature, out);
+    out = std::move(heldModel_);
+    heldModelPath_.clear();
+    return true;
+}
+
+bool CharacterPreview::prepare(const std::string& key, const std::string& m2Path, bool creature,
+                               std::function<void(pipeline::AssetManager&, PreparedImages&)> read) {
+    static const bool readAhead = core::envFlagEnabled("WOWEE_PORTRAIT_ASYNC", true);
+    loadPending_ = false;
+    if (!asyncModelLoads_ || !readAhead || !charRenderer_ || !assetManager_ ||
+        !assetManager_->isInitialized()) {
+        return true;
+    }
+    std::erase_if(dropped_, [](const auto& f) {
+        return f.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    });
+    if (key != preparedKey_) {
+        releasePrepared();
+        preparedKey_ = key;
+    }
+    if (prepared_) return true;
+
+    loadPending_ = true;
+    if (!preparing_.valid()) {
+        // The model first, where it is new: it names textures of its own.
+        std::vector<std::string> own;
+        if (!hasCachedModel(m2Path)) {
+            if (heldModelPath_ != m2Path) {
+                std::shared_ptr<pipeline::M2Model> model;
+                if (!obtainParsedModel(m2Path, creature, model)) return false;
+                heldModelPath_ = m2Path;
+                heldModel_ = std::move(model);
+            }
+            if (heldModel_) {
+                for (const auto& tex : heldModel_->textures) {
+                    if (tex.type == 0) own.push_back(tex.filename);
+                }
+            }
+        }
+        pipeline::AssetManager* assets = assetManager_;
+        preparing_ = core::ThreadPool::ioWorkers().submit(
+            [assets, own = std::move(own), read = std::move(read)] {
+                auto images = std::make_shared<PreparedImages>();
+                for (const auto& path : own) decodeInto(*assets, images->decoded, path);
+                read(*assets, *images);
+                return images;
+            });
+        return false;
+    }
+    if (preparing_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    try {
+        prepared_ = preparing_.get();
+    } catch (const std::exception& e) {
+        // The load reads for itself what is not here.
+        LOG_WARNING("CharacterPreview: preparing ", m2Path, " failed: ", e.what());
+        prepared_ = std::make_shared<PreparedImages>();
+    }
+    loadPending_ = false;
+    return true;
+}
+
+bool CharacterPreview::prepareCharacter(const CharacterLook& look) {
+    const std::string m2Path = game::getPlayerModelPath(look.race, look.gender, look.useFemaleModel);
+    std::string key = m2Path;
+    const auto add = [&key](uint32_t value) { key += '|'; key += std::to_string(value); };
+    add(static_cast<uint32_t>(look.race));
+    add(static_cast<uint32_t>(look.gender));
+    for (uint8_t value : {look.skin, look.face, look.hairStyle, look.hairColor}) add(value);
+    for (const auto& item : look.equipment) {
+        add(item.displayModel);
+        add(item.inventoryType);
+    }
+    key += '|';
+    key += look.bakedSkin;
+    return prepare(key, m2Path, /*creature=*/false,
+        [look](pipeline::AssetManager& assets, PreparedImages& images) {
+            const auto sections = characterSections(assets, look.race, look.gender, look.useFemaleModel,
+                                                    look.skin, look.face, look.hairStyle, look.hairColor);
+            if (sections) {
+                decodeInto(assets, images.decoded, sections->hair);
+            }
+            decodeInto(assets, images.decoded, look.bakedSkin);
+            if (!sections || sections->bodySkin.empty()) return;
+
+            const std::string& skin = sections->bodySkin;
+            const auto over = layersOverSkin(*sections);
+            if (over.empty()) decodeInto(assets, images.decoded, skin);
+            // Composing takes its images as it uses them, and the dressed skin
+            // is made of the same ones: a set each.
+            ImageMap bare;
+            decodeInto(assets, bare, skin);
+            for (const auto& path : over) decodeInto(assets, bare, path);
+            ImageMap worn = look.equipment.empty() ? ImageMap{} : bare;
+            if (!over.empty()) {
+                std::vector<std::string> layers{skin};
+                layers.insert(layers.end(), over.begin(), over.end());
+                images.composed[CharacterRenderer::layersKey(layers)] =
+                    CharacterRenderer::composeLayers(assets, layers, &bare);
+            }
+            const bool female = look.gender == game::Gender::FEMALE;
+            const auto dbc = look.equipment.empty() ? nullptr : assets.loadDBC("ItemDisplayInfo.dbc");
+            if (dbc && dbc->isLoaded()) {
+                const auto layers = equipmentLayers(assets, *dbc, look.equipment, female);
+                if (!layers.empty()) {
+                    images.composed[CharacterRenderer::regionsKey(skin, over, layers)] =
+                        CharacterRenderer::composeRegions(assets, skin, over, layers, &worn);
+                }
+                for (const auto& item : look.equipment) {
+                    if (item.inventoryType != 16 || item.displayModel == 0) continue;
+                    const int32_t record = dbc->findRecordById(item.displayModel);
+                    if (record < 0) break;
+                    for (const auto& path : capeCandidates(*dbc, static_cast<uint32_t>(record), female)) {
+                        if (decodeInto(assets, images.decoded, path)) break;
+                    }
+                    break;
+                }
+            }
+        });
+}
+
+bool CharacterPreview::prepareCreature(
+        const std::string& m2Path,
+        const std::vector<std::pair<uint32_t, std::string>>& skins) {
+    std::string key = "creature|" + m2Path;
+    for (const auto& [type, path] : skins) key += '|' + path;
+    return prepare(key, m2Path, /*creature=*/true,
+        [skins](pipeline::AssetManager& assets, PreparedImages& images) {
+            for (const auto& [type, path] : skins) decodeInto(assets, images.decoded, path);
+        });
+}
+
+void CharacterPreview::releasePrepared() {
+    if (preparing_.valid()) dropped_.push_back(std::move(preparing_));
+    preparing_ = {};
+    prepared_.reset();
+    preparedKey_.clear();
+    heldModel_.reset();
+    heldModelPath_.clear();
 }
 
 bool CharacterPreview::hasCachedModel(const std::string& path) {
