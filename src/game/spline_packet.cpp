@@ -3,6 +3,7 @@
 // Ported from: world_packets.cpp, world_packets_entity.cpp, packet_parsers_classic.cpp,
 //              packet_parsers_tbc.cpp, movement_handler.cpp.
 #include "game/spline_packet.hpp"
+#include "core/coordinates.hpp"
 #include "core/logger.hpp"
 #include <cmath>
 #include <string>
@@ -104,7 +105,7 @@ bool parseMonsterMoveSplineBody(
     // Determine compressed vs uncompressed
     uint32_t uncompMask = useTbcUncompressedMask
         ? SplineFlag::UNCOMPRESSED_MASK_TBC
-        : (wotlk ? SplineFlagWotlk::UNCOMPRESSED_MASK
+        : (wotlk ? SplineFlagWotlk::CURVE
                  : SplineFlag::UNCOMPRESSED_MASK);
     bool uncompressed = (splineFlags & uncompMask) != 0;
 
@@ -122,6 +123,12 @@ bool parseMonsterMoveSplineBody(
         out.destination.y = packet.readFloat();
         out.destination.z = packet.readFloat();
         out.hasDest = true;
+        // A loop on the ground ends with a point at the origin that is none.
+        if (wotlk && (splineFlags & SplineFlagWotlk::CYCLIC) && !(splineFlags & SplineFlagWotlk::FLYING) &&
+            out.destination == glm::vec3(0.0f) && !out.waypoints.empty()) {
+            out.destination = out.waypoints.back();
+            out.waypoints.pop_back();
+        }
     } else {
         // Compressed: first float3 is destination, rest are packed deltas from midpoint
         if (!packet.hasRemaining(12)) return true;
@@ -161,10 +168,10 @@ bool parseMonsterMoveFacing(network::Packet& packet, MonsterMoveData& data, bool
     }
 
     if (data.moveType == 2) {
-        // FacingSpot - a point to look at, which nothing here needs; read past.
+        // FacingSpot - a point to look at
         if (!packet.hasRemaining(12)) return false;
-        packet.readFloat();
-        packet.readFloat();
+        data.facingX = packet.readFloat();
+        data.facingY = packet.readFloat();
         packet.readFloat();
     } else if (data.moveType == 3) {
         // FacingTarget
@@ -176,6 +183,21 @@ bool parseMonsterMoveFacing(network::Packet& packet, MonsterMoveData& data, bool
         data.facingAngle = packet.readFloat();
     }
     return true;
+}
+
+UnitPath unitPathFrom(const std::vector<glm::vec3>& points, const glm::vec3& before,
+                      uint32_t splineFlags, double startedAt, uint32_t durationMs) {
+    std::vector<glm::vec3> canonical;
+    canonical.reserve(points.size());
+    for (const glm::vec3& p : points) canonical.push_back(core::coords::serverToCanonical(p));
+    return {std::move(canonical), startedAt, static_cast<float>(durationMs) / 1000.0f,
+            (splineFlags & SplineFlagWotlk::CURVE) != 0, (splineFlags & SplineFlagWotlk::CYCLIC) != 0,
+            core::coords::serverToCanonical(before)};
+}
+
+PathFacing::On facingOnPath(uint32_t splineFlags) {
+    if (splineFlags & (SplineFlagWotlk::ORIENT_FIXED | SplineFlagWotlk::FALLING)) return PathFacing::On::Fixed;
+    return splineFlags & SplineFlagWotlk::ORIENT_INVERSED ? PathFacing::On::Backwards : PathFacing::On::Heading;
 }
 
 bool parseMonsterMoveSplineBodyVanilla(
@@ -343,7 +365,18 @@ bool parseWotlkMoveUpdateSpline(
             packet.setReadPos(prePointCount);
             return false;
         }
-        packet.setReadPos(packet.getReadPos() + pointsBytes);
+        std::vector<glm::vec3> nodes;
+        if (!compressed) {
+            nodes.reserve(pc);
+            for (uint32_t i = 0; i < pc; ++i) {
+                const float nx = packet.readFloat();
+                const float ny = packet.readFloat();
+                const float nz = packet.readFloat();
+                nodes.emplace_back(nx, ny, nz);
+            }
+        } else {
+            packet.setReadPos(packet.getReadPos() + pointsBytes);
+        }
         uint8_t mode = packet.readUInt8();
         if (mode > 3) {
             note("nodes=" + std::to_string(pc) + " then mode byte " +
@@ -388,6 +421,7 @@ bool parseWotlkMoveUpdateSpline(
             }
         }
         out.splineMode = mode;
+        out.waypoints = std::move(nodes);
         out.endPoint = glm::vec3(epX, epY, epZ);
         out.hasEndPoint = true;
         LOG_DEBUG("  Spline pointCount=", pc, " compressed=", compressed,

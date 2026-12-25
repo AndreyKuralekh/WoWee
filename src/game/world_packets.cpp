@@ -1113,7 +1113,8 @@ bool UpdateObjectParser::parseMovementBlock(network::Packet& packet, UpdateBlock
 
         // Spline data
         if (moveFlags & 0x08000000) { // MOVEMENTFLAG_SPLINE_ENABLED
-            SplineBlockData splineData;
+            block.spline = std::make_shared<SplineBlockData>();
+            SplineBlockData& splineData = *block.spline;
             glm::vec3 entityPos(block.x, block.y, block.z);
             if (!parseWotlkMoveUpdateSpline(packet, splineData, entityPos)) {
                 LOG_WARNING("WotLK spline parse failed for guid=0x", std::hex, block.guid, std::dec);

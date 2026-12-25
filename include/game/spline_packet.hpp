@@ -3,6 +3,7 @@
 #pragma once
 #include "network/packet.hpp"
 
+#include "game/unit_path.hpp"
 #include "game/world_packets.hpp"  // MonsterMoveData
 #include <glm/glm.hpp>
 #include <vector>
@@ -37,7 +38,8 @@ struct SplineBlockData {
     uint32_t timePassed = 0;
     uint32_t splineId = 0;
 
-    // Waypoints (server coordinates, decoded from packed-delta if compressed)
+    // Waypoints (server coordinates, decoded from packed-delta if compressed).
+    // Of a movement update every node as sent, the control points included
     std::vector<glm::vec3> waypoints;
     glm::vec3 destination{0};
     bool hasDest = false;
@@ -97,8 +99,12 @@ namespace SplineFlagWotlk {
     constexpr uint32_t ENTER_CYCLE     = 0x00100000;
     constexpr uint32_t ANIMATION       = 0x00200000;
     constexpr uint32_t FROZEN          = 0x00400000;
+    constexpr uint32_t ORIENT_INVERSED = 0x08000000;
 
-    constexpr uint32_t UNCOMPRESSED_MASK = CATMULLROM | CYCLIC | ENTER_CYCLE;
+    // The server's Mask_CatmullRom: what flies goes along a curve too, and has
+    // its points in full - read as packed ones they were anywhere.
+    constexpr uint32_t CURVE = FLYING | CATMULLROM;
+    constexpr uint32_t UNCOMPRESSED_MASK = CURVE | CYCLIC | ENTER_CYCLE;
 } // namespace SplineFlagWotlk
 
 /// Whether a 3.3.5 unit walks a path rather than runs it, by how fast it is sent
@@ -116,6 +122,14 @@ namespace SplineFlagWotlk {
 [[nodiscard]] constexpr bool isPreWotlkSplineWalking(uint32_t splineFlags) {
     return (splineFlags & SplineFlag::PRE_WOTLK_RUNMODE) == 0;
 }
+
+/// The path of a 3.3.5 spline, for the client's coordinates. `points` are the
+/// server's, from where it starts to where it ends; `before` is the control
+/// point ahead of them, which only a curve has a use for.
+[[nodiscard]] UnitPath unitPathFrom(const std::vector<glm::vec3>& points, const glm::vec3& before,
+                                    uint32_t splineFlags, double startedAt, uint32_t durationMs);
+/// How the unit is turned on the way.
+[[nodiscard]] PathFacing::On facingOnPath(uint32_t splineFlags);
 
 /// Decode a single packed-delta waypoint.
 /// Format: bits [0:10] = X (11-bit signed), [11:21] = Y (11-bit signed), [22:31] = Z (10-bit signed).

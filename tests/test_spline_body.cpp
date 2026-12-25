@@ -217,3 +217,59 @@ TEST_CASE("an implausible point count is refused", "[splinebody]") {
     SplineBlockData out;
     CHECK_FALSE(parseMonsterMoveSplineBodyVanilla(packet, out, 0, glm::vec3(0.0f)));
 }
+
+TEST_CASE("a flyer's points are whole ones", "[splinebody]") {
+    // The server's Mask_CatmullRom is Flying | Catmullrom, and either has
+    // WriteCatmullRomPath write its points in full.
+    Writer w;
+    w.u32(4200);
+    w.u32(2);
+    w.vec3(10, 20, 30);
+    w.vec3(40, 50, 60);
+    wowee::network::Packet packet(0, w.bytes);
+    SplineBlockData out;
+    REQUIRE(parseMonsterMoveSplineBody(packet, out, SplineFlagWotlk::FLYING, glm::vec3(1.0f), false,
+                                       SplineFlagSet::Wotlk));
+    REQUIRE(out.waypoints.size() == 1);
+    CHECK(out.waypoints[0] == glm::vec3(10, 20, 30));
+    CHECK(out.destination == glm::vec3(40, 50, 60));
+}
+
+TEST_CASE("the point at the origin a ground loop ends with is none", "[splinebody]") {
+    Writer w;
+    w.u32(4200);
+    w.u32(3);
+    w.vec3(10, 20, 30);
+    w.vec3(1, 1, 1);
+    w.vec3(0, 0, 0);
+    wowee::network::Packet packet(0, w.bytes);
+    SplineBlockData out;
+    REQUIRE(parseMonsterMoveSplineBody(packet, out, SplineFlagWotlk::CATMULLROM | SplineFlagWotlk::CYCLIC,
+                                       glm::vec3(1.0f), false, SplineFlagSet::Wotlk));
+    CHECK(out.waypoints.size() == 1);
+    CHECK(out.destination == glm::vec3(1.0f));
+    const auto path = unitPathFrom({glm::vec3(1.0f), out.waypoints[0], out.destination}, glm::vec3(0.0f),
+                                   SplineFlagWotlk::CATMULLROM | SplineFlagWotlk::CYCLIC, 0.0, out.duration);
+    CHECK_FALSE(path.at(9999.0).arrived);
+    CHECK(path.end() == glm::vec3(1.0f));
+}
+
+TEST_CASE("the way a unit came into view on keeps its nodes", "[splinebody]") {
+    // MovementPacketBuilder's WriteCreate, for a plain walk.
+    Writer w;
+    w.u32(0);
+    w.u32(1500); w.u32(4000); w.u32(77);
+    w.f32(1); w.f32(1); w.f32(0); w.u32(0);
+    w.u32(4);
+    w.vec3(-9, 0, 5); w.vec3(1, 0, 5); w.vec3(11, 0, 5); w.vec3(11, 0, 5);
+    w.u8(0);
+    w.vec3(11, 0, 5);
+    wowee::network::Packet packet(0, w.bytes);
+    SplineBlockData out;
+    REQUIRE(parseWotlkMoveUpdateSpline(packet, out));
+    CHECK_FALSE(packet.hasData());
+    CHECK(out.timePassed == 1500);
+    CHECK(out.duration == 4000);
+    REQUIRE(out.waypoints.size() == 4);
+    CHECK(out.waypoints[1] == glm::vec3(1, 0, 5));
+}

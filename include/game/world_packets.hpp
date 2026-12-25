@@ -527,6 +527,8 @@ enum class UpdateType : uint8_t;
 /**
  * Update block for a single object in SMSG_UPDATE_OBJECT
  */
+struct SplineBlockData;
+
 struct UpdateBlock {
     UpdateType updateType;
     uint64_t guid = 0;
@@ -547,6 +549,9 @@ struct UpdateBlock {
 
     // Update flags from movement block (for detecting transports, etc.)
     uint16_t updateFlags = 0;
+
+    // The path a unit was already on when it came into view (WotLK), or null.
+    std::shared_ptr<SplineBlockData> spline;
 
     // Raw movement flags from LIVING block (SWIMMING=0x200000, WALKING=0x100, CAN_FLY=0x800000, FLYING=0x1000000)
     // Used to initialise swim/walk/fly state on entity spawn (cold-join).
@@ -570,6 +575,7 @@ struct UpdateBlock {
 struct UpdateObjectData {
     uint32_t blockCount = 0;
     std::vector<UpdateBlock> blocks;
+    double receivedAt = 0.0;  // on pathClock
 
     // Out-of-range GUIDs (for OUT_OF_RANGE_OBJECTS)
     std::vector<uint64_t> outOfRangeGuids;
@@ -2022,6 +2028,7 @@ struct MonsterMoveData {
     float x = 0, y = 0, z = 0;  // Current position (server coords)
     uint8_t moveType = 0;  // 0=Normal, 1=Stop, 2=FacingSpot, 3=FacingTarget, 4=FacingAngle
     float facingAngle = 0;
+    float facingX = 0, facingY = 0;  // the spot
     uint64_t facingTarget = 0;
     uint32_t splineFlags = 0;
     uint32_t duration = 0;
