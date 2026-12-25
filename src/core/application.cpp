@@ -3883,7 +3883,8 @@ xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui
                !friendly(u) && (!u.isInteractable() || u.isHostile() || game.isAggressiveTowardPlayer(id));
     };
     // A vendor or a corpse picked as the target is no fight: its plate only.
-    bool active = (target && attackable(*target, guid)) || casting || game.isInCombat() || game.isAutoAttacking() || game.getStrikeTarget();
+    // Nor is the strike target: a mark, kept for as long as its bearer lives.
+    bool active = (target && attackable(*target, guid)) || casting || game.isInCombat() || game.isAutoAttacking();
     if (self && layout() == Layout::Crescents) {
         // The server's word as well: isInCombat() knows only the player's own
         // swings and those who hit them.
