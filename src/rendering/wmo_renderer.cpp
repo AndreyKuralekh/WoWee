@@ -3774,7 +3774,8 @@ void WMORenderer::GroupResources::getWallTrianglesInRange(
     gatherCellTriangles(cellWallTriangles, minX, minY, maxX, maxY, out);
 }
 
-std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ, float* outNormalZ, float referenceZ) const {
+std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ, float* outNormalZ, float referenceZ,
+                                                 FloorReach reach) const {
     const bool byReference = std::isfinite(referenceZ);
     // Per-frame cache disabled: camera and player query the same (x,y) at
     // different Z within a single frame. The allowAbove filter depends on glZ,
@@ -3927,7 +3928,7 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
 
     for (size_t idx : tl_candidateScratch) {
         const auto& instance = instances[idx];
-        if (outsideCollisionFocus(instance)) continue;
+        if (reach == FloorReach::NearPlayer && outsideCollisionFocus(instance)) continue;
 
         auto it = loadedModels.find(instance.modelId);
         if (it == loadedModels.end()) continue;
@@ -4017,7 +4018,7 @@ std::optional<float> WMORenderer::getFloorHeight(float glX, float glY, float glZ
     // not. A place is a couple of units across, and after enough of them the
     // report says so and stops: a run that is finding hundreds has one
     // problem, not hundreds.
-    if (!bestFloor && overlappedInXY) {
+    if (!bestFloor && overlappedInXY && reach == FloorReach::NearPlayer) {
         struct ReportedPlace { float x, y, z; };
         static std::vector<ReportedPlace> reported;
         static bool reportedCap = false;
@@ -4791,14 +4792,15 @@ uint32_t WMORenderer::gatherLavaLights(const glm::vec3& cameraPos,
 /// model matrix and multiplying is the expensive part, and a building whose
 /// own bounds contain the point usually has no *group* that does.
 bool WMORenderer::isInsideWMOGroups(float glX, float glY, float glZ,
-                                    bool interiorOnly, uint32_t* outModelId, bool roomsOnly) const {
+                                    bool interiorOnly, uint32_t* outModelId, bool roomsOnly,
+                                    FloorReach reach) const {
     const glm::vec3 queryMin(glX - 0.5f, glY - 0.5f, glZ - 0.5f);
     const glm::vec3 queryMax(glX + 0.5f, glY + 0.5f, glZ + 0.5f);
     gatherCandidates(queryMin, queryMax, tl_candidateScratch);
 
     for (size_t idx : tl_candidateScratch) {
         const auto& instance = instances[idx];
-        if (outsideCollisionFocus(instance)) continue;
+        if (reach == FloorReach::NearPlayer && outsideCollisionFocus(instance)) continue;
         if (!withinWorldBounds(instance, glX, glY, glZ)) continue;
 
         auto it = loadedModels.find(instance.modelId);
@@ -4838,8 +4840,8 @@ bool WMORenderer::isInsideWMO(float glX, float glY, float glZ, uint32_t* outMode
     return isInsideWMOGroups(glX, glY, glZ, /*interiorOnly=*/false, outModelId);
 }
 
-bool WMORenderer::isInsideInteriorWMO(float glX, float glY, float glZ) const {
-    return isInsideWMOGroups(glX, glY, glZ, /*interiorOnly=*/true, nullptr);
+bool WMORenderer::isInsideInteriorWMO(float glX, float glY, float glZ, FloorReach reach) const {
+    return isInsideWMOGroups(glX, glY, glZ, /*interiorOnly=*/true, nullptr, /*roomsOnly=*/false, reach);
 }
 
 bool WMORenderer::isInsideRoomWMO(float glX, float glY, float glZ) const {

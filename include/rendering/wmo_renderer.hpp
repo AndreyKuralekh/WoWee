@@ -388,7 +388,8 @@ public:
     std::optional<float> getFloorHeight(float glX, float glY, float glZ,
                                         float* outNormalZ = nullptr,
                                         float referenceZ =
-                                            std::numeric_limits<float>::quiet_NaN()) const;
+                                            std::numeric_limits<float>::quiet_NaN(),
+                                        FloorReach reach = FloorReach::NearPlayer) const;
 
     /** Query floor collision from one moving WMO instance. */
     std::optional<float> getInstanceFloorHeight(uint32_t instanceId,
@@ -439,7 +440,8 @@ public:
      * Check if a position is inside an interior WMO group (flag 0x2000).
      * Used to dim M2 lighting for doodads placed indoors.
      */
-    bool isInsideInteriorWMO(float glX, float glY, float glZ) const;
+    bool isInsideInteriorWMO(float glX, float glY, float glZ,
+                             FloorReach reach = FloorReach::NearPlayer) const;
     /** Inside a room: an interior group the sky does not light (no 0x40) -
      *  not a city district, which is interior too but open air. */
     bool isInsideRoomWMO(float glX, float glY, float glZ) const;
@@ -822,7 +824,8 @@ private:
     /// Whether a point is inside any of a WMO's groups, or only its
     /// interior ones. The two public queries above differ by that flag.
     bool isInsideWMOGroups(float glX, float glY, float glZ,
-                           bool interiorOnly, uint32_t* outModelId, bool roomsOnly = false) const;
+                           bool interiorOnly, uint32_t* outModelId, bool roomsOnly = false,
+                           FloorReach reach = FloorReach::NearPlayer) const;
 
     /// Whether a point is inside an instance's world bounds, with the Z
     /// window widened by the caller's margins.

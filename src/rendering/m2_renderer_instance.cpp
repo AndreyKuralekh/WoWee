@@ -1286,7 +1286,8 @@ std::optional<float> M2Renderer::getInstanceFloorHeight(uint32_t instanceId,
     return best;
 }
 
-std::optional<float> M2Renderer::getFloorHeight(float glX, float glY, float glZ, float* outNormalZ) const {
+std::optional<float> M2Renderer::getFloorHeight(float glX, float glY, float glZ, float* outNormalZ,
+                                                FloorReach reach) const {
     QueryTimer timer(&queryTimeMs, &queryCallCount);
     std::optional<float> bestFloor;
     float bestNormalZ = 1.0f;  // Default to flat
@@ -1295,10 +1296,13 @@ std::optional<float> M2Renderer::getFloorHeight(float glX, float glY, float glZ,
     glm::vec3 queryMax(glX + 2.0f, glY + 2.0f, glZ + 8.0f);
     // The highest floor wins, and the same one twice is no higher.
     gatherCandidates(queryMin, queryMax, tl_m2_candidateScratch, /*repeatsHarmless=*/true);
+    // Nothing there: every doodad in the world comes back instead, for the
+    // player's sake. A creature far off is asked about again soon enough.
+    if (reach == FloorReach::Anywhere && tl_m2_candidateScratch.size() == instances.size()) return std::nullopt;
 
     for (size_t idx : tl_m2_candidateScratch) {
         const auto& instance = instances[idx];
-        if (collisionFocus.excludes(instance.worldBoundsMin,
+        if (reach == FloorReach::NearPlayer && collisionFocus.excludes(instance.worldBoundsMin,
                                     instance.worldBoundsMax)) {
             continue;
         }

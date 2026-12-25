@@ -96,4 +96,9 @@ struct CollisionFocus {
     }
 };
 
+/// Which buildings and doodads a floor query asks: those by the player, which
+/// is all the player's own movement needs, or every one that is loaded, for a
+/// creature seen standing in a house down the road.
+enum class FloorReach { NearPlayer, Anywhere };
+
 }  // namespace wowee::rendering

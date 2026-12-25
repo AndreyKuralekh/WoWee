@@ -133,9 +133,17 @@ namespace {
 /// Whether `feet` stand in a building's room, where the heightfield is not the
 /// ground: it runs on under the building, a little below its floor in one room
 /// and a little above it in the next.
-bool standsIndoors(rendering::Renderer* renderer, const glm::vec3& feet) {
+bool standsIndoors(rendering::Renderer* renderer, const glm::vec3& feet, rendering::FloorReach reach) {
     auto* wmo = renderer ? renderer->getWMORenderer() : nullptr;
-    return wmo && wmo->isInsideInteriorWMO(feet.x, feet.y, feet.z + 1.0f);
+    return wmo && wmo->isInsideInteriorWMO(feet.x, feet.y, feet.z + 1.0f, reach);
+}
+
+/// How far creatures and other players are given the floors of buildings.
+/// WOWEE_FAR_FLOORS=0 goes back to those within twenty yards of the player,
+/// past which they stand on the ground under the house.
+rendering::FloorReach creatureFloorReach() {
+    static const bool enabled = envFlagEnabled("WOWEE_FAR_FLOORS", true);
+    return enabled ? rendering::FloorReach::Anywhere : rendering::FloorReach::NearPlayer;
 }
 
 std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
@@ -166,7 +174,7 @@ std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
             consider(wmo->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, renderPos.z));
         }
     };
-    const bool indoors = standsIndoors(renderer, renderPos);
+    const bool indoors = standsIndoors(renderer, renderPos, rendering::FloorReach::NearPlayer);
     if (indoors) considerBuilding();
     if (!best) {
         if (auto* terrain = renderer->getTerrainManager()) {
@@ -3349,6 +3357,13 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
         if (creatureRestFloor_.size() > _creatureInstances.size() + 256) {
             std::erase_if(creatureRestFloor_, [&](const auto& e) { return !_creatureInstances.count(e.first); });
         }
+        const auto floorReach = creatureFloorReach();
+        const bool farFloors = floorReach == rendering::FloorReach::Anywhere;
+        // Floors looked up this frame for those too far for a frame or two at
+        // the server's own height to show.
+        constexpr int kFarFloorsPerFrame = 2;
+        constexpr float kFarFloorDistSq = 40.0f * 40.0f;
+        int farFloorsLeft = kFarFloorsPerFrame;
         for (const auto& [guid, instanceId] : _creatureInstances) {
             auto entity = gameHandler->getEntityManager().getEntity(guid);
             if (!entity || entity->getType() != game::ObjectType::UNIT) continue;
@@ -3420,7 +3435,14 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 auto& rest = creatureRestFloor_[guid];
                 const double restNow = std::chrono::duration<double>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
-                if (!rest.found || rest.server != renderPos || restNow - rest.lookedUpAt > 2.0) {
+                const bool canWait = farFloors && canonDistSq > kFarFloorDistSq;
+                const bool moved = rest.server != renderPos;
+                const double lookAgainAfter = rest.found ? 2.0 : canWait ? 0.25 : 0.0;
+                const bool due = moved || restNow - rest.lookedUpAt >= lookAgainAfter;
+                if (due && canWait && farFloorsLeft <= 0) {
+                    if (moved) rest = {.server = renderPos, .z = renderPos.z};
+                } else if (due) {
+                    if (canWait) --farFloorsLeft;
                     rest.lookedUpAt = restNow;
                     rest.server = renderPos;
                     rest.z = renderPos.z;
@@ -3440,13 +3462,14 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     };
                     const float probeZ = renderPos.z + kRestAbove;
                     if (auto* wmo = renderer->getWMORenderer()) {
-                        consider(wmo->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, renderPos.z));
+                        consider(wmo->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, renderPos.z,
+                                                     floorReach));
                     }
                     // Nor is the ground the floor where it rises over a room's.
-                    if (!best || !standsIndoors(renderer.get(), renderPos)) {
+                    if (!best || !standsIndoors(renderer.get(), renderPos, floorReach)) {
                         if (auto* terrain = renderer->getTerrainManager()) consider(terrain->getHeightAt(renderPos.x, renderPos.y));
                     }
-                    if (auto* m2 = renderer->getM2Renderer()) consider(m2->getFloorHeight(renderPos.x, renderPos.y, probeZ));
+                    if (auto* m2 = renderer->getM2Renderer()) consider(m2->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, floorReach));
                     if (best) rest.z = *best;
                 }
                 renderPos.z = rest.z;
