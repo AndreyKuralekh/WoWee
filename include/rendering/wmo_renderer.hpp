@@ -1,5 +1,6 @@
 #pragma once
 
+#include "rendering/vk_frame_data.hpp"
 #include "rendering/collision_geometry.hpp"
 #include "rendering/room_light.hpp"
 #include "rendering/enclosure_visibility.hpp"
@@ -458,6 +459,9 @@ public:
     /// Whether any building loaded so far has such lines at all.
     [[nodiscard]] bool hasObjectFixups() const { return fixupsSeen_; }
 
+    /// The floors that lie below the ground, of the buildings near `from`.
+    void collectFloorPits(const glm::vec3& from, std::vector<FloorPit>& out) const;
+
     /** The panes of glass nearest the camera that glow at night, for the fog
      *  volume to halo: world position and radius. Nearest first. */
     uint32_t gatherWindowPanes(const glm::vec3& cameraPos, const glm::vec3& forward,
@@ -705,9 +709,16 @@ private:
         glm::vec2 at{0.0f};         // the building's coordinates
         float radius = 0.0f;
     };
+    /// And a floor below the ground the building stands on: a rectangle in
+    /// the building's coordinates and the height of the floor round it.
+    struct PitFixup {
+        glm::vec2 min{0.0f}, max{0.0f};
+        float top = 0.0f;
+    };
     struct BuildingFixups {
         std::vector<ObjectFixup> moves;
         std::vector<SolidFixup> solids;
+        std::vector<PitFixup> pits;
     };
     /// The lines for a building with that header, null without any.
     static const BuildingFixups* fixupsFor(const pipeline::WMOModel& model);

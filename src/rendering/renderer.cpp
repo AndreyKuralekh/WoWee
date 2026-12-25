@@ -3543,6 +3543,11 @@ bool Renderer::updateWorldEnclosure() {
         m2Renderer->setEnclosure(enclosed ? wmoRenderer.get() : nullptr);
         m2Renderer->setBuildings(camera ? wmoRenderer.get() : nullptr);
     }
+    if (terrainRenderer && wmoRenderer && camera) {
+        thread_local std::vector<FloorPit> pits;
+        wmoRenderer->collectFloorPits(camera->getPosition(), pits);
+        terrainRenderer->setFloorPits(pits);
+    }
 #ifdef WOWEE_VR
     if (vrEyePass_ && xr::trace.id) {
         auto& trace = xr::trace;

@@ -2,6 +2,7 @@
 
 #include <cmath>
 
+#include "rendering/vk_frame_data.hpp"
 #include "rendering/vk_shader.hpp"
 #include "rendering/shadow_params.hpp"
 
@@ -120,6 +121,10 @@ public:
      */
     void render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const Camera& camera);
 
+    /// Floors the ground is left out over, until the next call. Before the
+    /// frame is recorded: render() reads them on a worker.
+    void setFloorPits(const std::vector<FloorPit>& pits) { floorPits_ = pits; }
+
     /**
      * Initialize terrain shadow pipeline (must be called after initialize()).
      * @param shadowRenderPass  Depth-only render pass used for the shadow map.
@@ -204,6 +209,8 @@ private:
     // Main pipelines
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkPipeline wireframePipeline = VK_NULL_HANDLE;
+    VkPipeline pitPipeline_ = VK_NULL_HANDLE;  // the fill one, cutting a FloorPit out
+    std::vector<FloorPit> floorPits_;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     VkDescriptorSetLayout materialSetLayout = VK_NULL_HANDLE;
 

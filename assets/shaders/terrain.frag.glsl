@@ -54,6 +54,14 @@ layout(location = 3) in vec2 LayerUV;
 
 layout(location = 0) out vec4 outColor;
 
+// A building's floor that lies below the ground (FloorPit). Its own pipeline,
+// for the chunks over one: with a discard in it the ground is dearer to draw.
+layout(constant_id = 0) const bool kCutPit = false;
+layout(push_constant) uniform Pit {
+    layout(offset = 64) vec4 pitCentreAlongX;  // centre xy, along x
+    vec4 pitAlongYTop;                         // along y, top z
+};
+
 // One texel of the shadow map, handed in by the renderer. The map is 512,
 // 1024, 2048 or 4096 a side by the quality setting; this used to be a
 // constant for 4096, so at 512 the filter taps all landed inside one texel
@@ -138,6 +146,10 @@ vec3 applyFog(vec3 color, vec3 worldPos, float dist) {
 }
 
 void main() {
+    if (kCutPit && FragPos.z < pitAlongYTop.z) {
+        vec2 d = FragPos.xy - pitCentreAlongX.xy;
+        if (abs(dot(d, pitCentreAlongX.zw)) < 1.0 && abs(dot(d, pitAlongYTop.xy)) < 1.0) discard;
+    }
     float fragDist = length(viewPos.xyz - FragPos);
     gBlurDistFade = 1.0 - smoothstep(140.0, 260.0, fragDist);
 

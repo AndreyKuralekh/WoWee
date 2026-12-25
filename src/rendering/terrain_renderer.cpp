@@ -77,6 +77,29 @@ bool TerrainRenderer::buildMainPassPipelines(VkDevice device,
         return false;
     }
 
+    {
+        const VkBool32 enabled = VK_TRUE;
+        const VkSpecializationMapEntry entry{0, 0, sizeof(enabled)};
+        const VkSpecializationInfo spec{1, &entry, sizeof(enabled), &enabled};
+        auto fragment = fragShader.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT);
+        fragment.pSpecializationInfo = &spec;
+        pitPipeline_ = PipelineBuilder()
+            .setShaders(vertShader.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), fragment)
+            .setVertexInput({ vertexBinding }, vertexAttribs)
+            .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
+            .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
+            .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
+            .setColorBlendAttachment(PipelineBuilder::blendDisabled())
+            .setMultisample(vkCtx->getMsaaSamples())
+            .setLayout(pipelineLayout)
+            .setRenderPass(mainPass)
+            .setDynamicStates(viewportAndScissorDynamic())
+            .setFlags(VK_PIPELINE_CREATE_DERIVATIVE_BIT)
+            .setBasePipeline(pipeline)
+            .build(device, vkCtx->getPipelineCache());
+        if (!pitPipeline_) LOG_WARNING("TerrainRenderer: no pipeline for sunken floors; the ground covers them");
+    }
+
     // --- Build wireframe pipeline (derivative of fill) ---
     // VK_POLYGON_MODE_LINE needs fillModeNonSolid, which plenty of mobile GPUs
     // do not have. Asking anyway is a validation error and a null pipeline;
@@ -175,9 +198,13 @@ bool TerrainRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFrameL
     pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushRange.offset = 0;
     pushRange.size = sizeof(GPUPushConstants);
+    VkPushConstantRange pitRange{};
+    pitRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pitRange.offset = sizeof(GPUPushConstants);
+    pitRange.size = 2 * sizeof(glm::vec4);
 
     std::vector<VkDescriptorSetLayout> setLayouts = { perFrameLayout, materialSetLayout };
-    pipelineLayout = createPipelineLayout(device, setLayouts, { pushRange });
+    pipelineLayout = createPipelineLayout(device, setLayouts, { pushRange, pitRange });
     if (!pipelineLayout) {
         LOG_ERROR("TerrainRenderer: failed to create pipeline layout");
         return false;
@@ -295,6 +322,7 @@ void TerrainRenderer::recreatePipelines() {
     // Destroy old pipelines (keep layouts)
     destroy(device, pipeline);
     destroy(device, wireframePipeline);
+    destroy(device, pitPipeline_);
 
     // Load shaders
     VkShaderModule vertShader, fragShader;
@@ -345,6 +373,7 @@ void TerrainRenderer::shutdown() {
 
     destroy(device, pipeline);
     destroy(device, wireframePipeline);
+    destroy(device, pitPipeline_);
     destroy(device, pipelineLayout);
     destroy(device, materialDescPool);
     destroy(device, materialSetLayout);
@@ -998,6 +1027,17 @@ void TerrainRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, c
         megaBuffersBound = true;
     }
 
+    // The sunken floor a chunk lies over, if any; one is all a chunk has.
+    const auto pitUnder = [&](const TerrainChunkGPU& chunk) -> const FloorPit* {
+        for (const FloorPit& pit : floorPits_) {
+            const glm::vec2 d = glm::vec2(chunk.boundingSphereCenter) - pit.centre;
+            const float reach = chunk.boundingSphereRadius + pit.radius;
+            if (glm::dot(d, d) < reach * reach) return &pit;
+        }
+        return nullptr;
+    };
+    VkPipeline boundPipeline = activePipeline;
+
     for (const auto& chunk : chunks) {
         if (!chunk.isValid() || !chunk.materialSet) continue;
 
@@ -1012,6 +1052,18 @@ void TerrainRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, c
         if (frustumCullingEnabled && !isChunkVisible(chunk, frustum)) {
             culledChunks++;
             continue;
+        }
+
+        const FloorPit* pit = pitPipeline_ && activePipeline == pipeline ? pitUnder(chunk) : nullptr;
+        const VkPipeline wanted = pit ? pitPipeline_ : activePipeline;
+        if (wanted != boundPipeline) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
+            boundPipeline = wanted;
+        }
+        if (pit) {
+            const glm::vec4 cut[2] = {{pit->centre, pit->alongX}, {pit->alongY, pit->top, 0.0f}};
+            vkCmdPushConstants(cmd, pipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                               sizeof(GPUPushConstants), sizeof(cut), cut);
         }
 
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout,

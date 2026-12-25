@@ -56,6 +56,17 @@ struct GPUPushConstants {
     glm::mat4 model;
 };
 
+/// A floor of a building that lies below the ground under it. The ground is
+/// left out over it, or it would be the ground one saw. In the world, seen
+/// from above: |dot(p - centre, alongX)| < 1 and the same along Y is inside.
+struct FloorPit {
+    glm::vec2 centre{0.0f};
+    glm::vec2 alongX{0.0f};
+    glm::vec2 alongY{0.0f};
+    float top = 0.0f;     // ground under this height only
+    float radius = 0.0f;  // round the centre, to find the chunks over it
+};
+
 /// The WMO's own, which carries where a batch of cloth hangs beside the model
 /// matrix: (top z, drop, centre x, centre y) in the model's local space.
 struct WMOPushConstants {

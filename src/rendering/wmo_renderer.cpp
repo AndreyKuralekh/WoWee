@@ -4903,6 +4903,13 @@ const WMORenderer::BuildingFixups* WMORenderer::fixupsFor(const pipeline::WMOMod
                 SolidFixup f;
                 if (ls >> f.group >> f.at.x >> f.at.y >> f.radius) buildings.back().fixups.solids.push_back(f);
                 else LOG_WARNING("WMO fixups: not understood: ", line);
+            } else if (key == "pit" && !buildings.empty()) {
+                PitFixup f;
+                if (ls >> f.min.x >> f.min.y >> f.max.x >> f.max.y >> f.top && f.min.x < f.max.x && f.min.y < f.max.y) {
+                    buildings.back().fixups.pits.push_back(f);
+                } else {
+                    LOG_WARNING("WMO fixups: not understood: ", line);
+                }
             }
         }
         return buildings;
@@ -4912,11 +4919,36 @@ const WMORenderer::BuildingFixups* WMORenderer::fixupsFor(const pipeline::WMOMod
             b.doodads != model.nDoodadDefs) {
             continue;
         }
-        LOG_INFO("WMO fixups: ", b.name, " is the model with ", b.fixups.moves.size() + b.fixups.solids.size(),
+        LOG_INFO("WMO fixups: ", b.name, " is the model with ", b.fixups.moves.size() + b.fixups.solids.size() + b.fixups.pits.size(),
                  " lines");
         return &b.fixups;
     }
     return nullptr;
+}
+
+void WMORenderer::collectFloorPits(const glm::vec3& from, std::vector<FloorPit>& out) const {
+    out.clear();
+    if (!fixupsSeen_) return;
+    // Further off no floor is seen through a door or a window.
+    constexpr float kPitDistance = 200.0f;
+    for (const auto& instance : instances) {
+        if (instance.hidden || instance.visualOnly) continue;
+        if (pointAABBDistanceSq(from, instance.worldBoundsMin, instance.worldBoundsMax) > kPitDistance * kPitDistance) {
+            continue;
+        }
+        const auto it = loadedModels.find(instance.modelId);
+        if (it == loadedModels.end() || !it->second.fixups) continue;
+        for (const PitFixup& f : it->second.fixups->pits) {
+            const glm::vec2 half = (f.max - f.min) * 0.5f;
+            const glm::vec3 centre(instance.modelMatrix * glm::vec4((f.min + f.max) * 0.5f, f.top, 1.0f));
+            const glm::vec2 x(instance.modelMatrix * glm::vec4(half.x, 0.0f, 0.0f, 0.0f));
+            const glm::vec2 y(instance.modelMatrix * glm::vec4(0.0f, half.y, 0.0f, 0.0f));
+            const float xx = glm::dot(x, x), yy = glm::dot(y, y);
+            if (xx < 1e-4f || yy < 1e-4f) continue;
+            out.push_back({.centre = glm::vec2(centre), .alongX = x / xx, .alongY = y / yy,
+                           .top = centre.z, .radius = std::sqrt(xx + yy)});
+        }
+    }
 }
 
 bool WMORenderer::objectFixupAt(const glm::vec3& worldPos, const std::string& modelFile, glm::vec3& move) const {
