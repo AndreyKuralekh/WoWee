@@ -41,6 +41,15 @@ namespace {
 /// WoW's own key bone numbering: 4 is the lower spine, 6 the head, 7 the jaw.
 constexpr int32_t kKeyBoneHead = 6;
 
+/// Height of the head bone, 0 where a model names none. Asked of the model:
+/// it is framed before there is an instance of it to ask.
+float headBoneZ(const pipeline::M2Model& model) {
+    for (const auto& bone : model.bones) {
+        if (bone.keyBoneId == kKeyBoneHead) return bone.pivot.z;
+    }
+    return 0.0f;
+}
+
 bool isFiniteVec3(const glm::vec3& v) {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
@@ -714,13 +723,7 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
         frameCameraForModelBounds(*camera_, frameMin, frameMax);
         modelBoundMinZ_ = frameMin.z;
         modelBoundMaxZ_ = frameMax.z;
-        modelHeadZ_ = 0.0f;
-        if (charRenderer_ && instanceId_ > 0) {
-            float headZ = 0.0f;
-            if (charRenderer_->getInstanceKeyBonePivotZ(instanceId_, kKeyBoneHead, headZ)) {
-                modelHeadZ_ = headZ;
-            }
-        }
+        modelHeadZ_ = headBoneZ(model);
         fullBodyDistance_ = camera_->getPosition().y;
         // A player model is framed by its bounds; no creature portrait camera
         // is in play, and a stale one from the shared preview must not be.
@@ -1182,13 +1185,7 @@ bool CharacterPreview::loadCreature(
         frameCameraForModelBounds(*camera_, frameMin, frameMax);
         modelBoundMinZ_ = frameMin.z;
         modelBoundMaxZ_ = frameMax.z;
-        modelHeadZ_ = 0.0f;
-        if (charRenderer_ && instanceId_ > 0) {
-            float headZ = 0.0f;
-            if (charRenderer_->getInstanceKeyBonePivotZ(instanceId_, kKeyBoneHead, headZ)) {
-                modelHeadZ_ = headZ;
-            }
-        }
+        modelHeadZ_ = headBoneZ(model);
         fullBodyDistance_ = camera_->getPosition().y;
     }
 
