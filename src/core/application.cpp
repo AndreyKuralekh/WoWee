@@ -148,8 +148,10 @@ rendering::FloorReach creatureFloorReach() {
 
 std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
                                         const glm::vec3& renderPos,
-                                        const std::optional<glm::vec3>& previousRenderPos) {
+                                        const std::optional<glm::vec3>& previousRenderPos,
+                                        float distanceSq) {
     if (!renderer) return std::nullopt;
+    const auto reach = creatureFloorReach();
 
     // Server movement Z is the reference surface.  In WMO overlap regions the
     // outdoor heightfield may be a roof many units above a tunnel/interior, so
@@ -171,10 +173,19 @@ std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
         // under an overhang is not snapped up to the floor of the level above
         // them - the same flip that pulled the local player between levels.
         if (auto* wmo = renderer->getWMORenderer()) {
-            consider(wmo->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, renderPos.z));
+            consider(wmo->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, renderPos.z, reach));
         }
     };
-    const bool indoors = standsIndoors(renderer, renderPos, rendering::FloorReach::NearPlayer);
+    const bool indoors = standsIndoors(renderer, renderPos, reach);
+    // Too far for a step to be seen, and asked every frame: the server's own
+    // height will do in a house or on a bridge, where the ground will not.
+    constexpr float kFloorWalkDistSq = 100.0f * 100.0f;
+    if (reach == rendering::FloorReach::Anywhere && distanceSq > kFloorWalkDistSq) {
+        if (indoors) return std::nullopt;
+        auto* terrain = renderer->getTerrainManager();
+        const auto ground = terrain ? terrain->getHeightAt(renderPos.x, renderPos.y) : std::nullopt;
+        return ground && std::abs(*ground - renderPos.z) <= 0.35f ? ground : std::nullopt;
+    }
     if (indoors) considerBuilding();
     if (!best) {
         if (auto* terrain = renderer->getTerrainManager()) {
@@ -190,7 +201,7 @@ std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
     }
     if (!indoors) considerBuilding();
     if (auto* m2 = renderer->getM2Renderer()) {
-        consider(m2->getFloorHeight(renderPos.x, renderPos.y, probeZ));
+        consider(m2->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, reach));
     }
 
     // A jump between floors, named once a second while it is happening.
@@ -3419,7 +3430,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             if (creatureMount && previousFloorPos) previousFloorPos->z -= creatureMount->riderHeight;
             if (entity->isActivelyMoving() && groundCreature) {
                 if (auto floorZ = movingEntityFloor(renderer.get(), renderPos,
-                                                    previousFloorPos)) {
+                                                    previousFloorPos, canonDistSq)) {
                     renderPos.z = *floorZ;
                 }
             } else if (groundCreature && !creatureMount) {
@@ -3669,12 +3680,14 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             if (!entity || entity->getType() != game::ObjectType::PLAYER) continue;
 
             // Distance cull
+            float playerDistSq = 0.0f;
             if (havePPos) {
                 glm::vec3 latestCanonical(entity->getLatestX(), entity->getLatestY(), entity->getLatestZ());
                 glm::vec3 d = latestCanonical - pPos;
+                playerDistSq = glm::dot(d, d);
                 const bool activeCombatTarget =
                     guid == playerTargetGuid || guid == playerAutoAttackGuid;
-                if (glm::dot(d, d) > pSyncRadiusSq && !activeCombatTarget) continue;
+                if (playerDistSq > pSyncRadiusSq && !activeCombatTarget) continue;
             }
 
             // Position sync - clamp to destination during dead-reckoning
@@ -3702,7 +3715,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                                       !_pCreatureSwimmingState.count(guid);
             if (entity->isActivelyMoving() && groundPlayer) {
                 if (auto floorZ = movingEntityFloor(renderer.get(), renderPos,
-                                                    previousMountPos)) {
+                                                    previousMountPos, playerDistSq)) {
                     renderPos.z = *floorZ;
                 }
             }
