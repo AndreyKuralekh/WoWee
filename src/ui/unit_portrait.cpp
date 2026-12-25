@@ -88,6 +88,7 @@ void UnitPortrait::update(game::GameHandler& gameHandler,
     };
     pending_ = changed && (!preview_->prepareCharacter(lookOf()) || !claimBuild());
     if (changed && !pending_) {
+        const auto batch = preview_->batchUploads();
         const uint8_t skin      =  self->appearanceBytes        & 0xFF;
         const uint8_t face      = (self->appearanceBytes >> 8)  & 0xFF;
         const uint8_t hairStyle = (self->appearanceBytes >> 16) & 0xFF;
@@ -174,6 +175,7 @@ bool UnitPortrait::updatePlayer(uint8_t race, uint8_t gender,
     };
     pending_ = changed && (!preview_->prepareCharacter(lookOf()) || !claimBuild());
     if (changed && !pending_) {
+        const auto batch = preview_->batchUploads();
         const uint8_t skin      =  appearanceBytes        & 0xFF;
         const uint8_t face      = (appearanceBytes >> 8)  & 0xFF;
         const uint8_t hairStyle = (appearanceBytes >> 16) & 0xFF;
@@ -244,6 +246,7 @@ bool UnitPortrait::updateCreature(const std::string& m2Path,
     const bool changed = loadedCreaturePath_ != m2Path;
     pending_ = changed && (!preview_->prepareCreature(m2Path, skins) || !claimBuild());
     if (changed && !pending_) {
+        const auto batch = preview_->batchUploads();
         // Declared before the model loads, so the racial backdrop is never
         // built in the first place - the same order loadCharacter needs.
         preview_->setTransparentBackground(true);

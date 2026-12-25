@@ -131,6 +131,9 @@ public:
     bool prepareCharacter(const CharacterLook& look);
     bool prepareCreature(const std::string& m2Path,
                          const std::vector<std::pair<uint32_t, std::string>>& skins);
+    /// Held through a build, sends its uploads to the GPU as one batch nobody
+    /// waits for; each texture otherwise waits for a fence of its own.
+    [[nodiscard]] std::shared_ptr<void> batchUploads();
     /// Lets go of what was prepared, once the model stands.
     void releasePrepared();
     [[nodiscard]] bool isModelLoaded() const { return modelLoaded_; }

@@ -684,8 +684,10 @@ bool CharacterPreview::loadCharacter(game::Race race, game::Gender gender,
     // Remove existing instance.
     // Must wait for GPU to finish - compositePass() may have recorded draw commands
     // referencing this instance's bone buffers earlier in the current frame.
+    // Not in the world: what goes is freed behind the frame fences, as it is
+    // for a creature, and a wait here is the frame's.
     if (instanceId_ > 0) {
-        if (vkCtx_) vkDeviceWaitIdle(vkCtx_->getDevice());
+        if (vkCtx_ && !asyncModelLoads_) vkDeviceWaitIdle(vkCtx_->getDevice());
         charRenderer_->removeInstance(instanceId_);
         instanceId_ = 0;
         modelLoaded_ = false;
@@ -1440,6 +1442,12 @@ bool CharacterPreview::prepareCreature(
         [skins](pipeline::AssetManager& assets, PreparedImages& images) {
             for (const auto& [type, path] : skins) decodeInto(assets, images.decoded, path);
         });
+}
+
+std::shared_ptr<void> CharacterPreview::batchUploads() {
+    if (!vkCtx_) return {};
+    vkCtx_->beginUploadBatch();
+    return {vkCtx_, [](VkContext* ctx) { ctx->endUploadBatch(); }};
 }
 
 void CharacterPreview::releasePrepared() {
