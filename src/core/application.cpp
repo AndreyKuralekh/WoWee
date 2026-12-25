@@ -130,6 +130,14 @@ namespace core {
 
 namespace {
 
+/// Whether `feet` stand in a building's room, where the heightfield is not the
+/// ground: it runs on under the building, a little below its floor in one room
+/// and a little above it in the next.
+bool standsIndoors(rendering::Renderer* renderer, const glm::vec3& feet) {
+    auto* wmo = renderer ? renderer->getWMORenderer() : nullptr;
+    return wmo && wmo->isInsideInteriorWMO(feet.x, feet.y, feet.z + 1.0f);
+}
+
 std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
                                         const glm::vec3& renderPos,
                                         const std::optional<glm::vec3>& previousRenderPos) {
@@ -150,8 +158,20 @@ std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
         }
     };
 
-    if (auto* terrain = renderer->getTerrainManager()) {
-        consider(terrain->getHeightAt(renderPos.x, renderPos.y));
+    const auto considerBuilding = [&] {
+        // Closest to the mover's own feet, so a creature or another player
+        // under an overhang is not snapped up to the floor of the level above
+        // them - the same flip that pulled the local player between levels.
+        if (auto* wmo = renderer->getWMORenderer()) {
+            consider(wmo->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, renderPos.z));
+        }
+    };
+    const bool indoors = standsIndoors(renderer, renderPos);
+    if (indoors) considerBuilding();
+    if (!best) {
+        if (auto* terrain = renderer->getTerrainManager()) {
+            consider(terrain->getHeightAt(renderPos.x, renderPos.y));
+        }
     }
     // Outdoor movers almost always match the terrain heightfield. Avoid the
     // expensive WMO/M2 collision walks in that common case. Tunnel, bridge,
@@ -160,13 +180,7 @@ std::optional<float> movingEntityFloor(rendering::Renderer* renderer,
     if (best && std::abs(*best - renderPos.z) <= 0.35f) {
         return best;
     }
-    if (auto* wmo = renderer->getWMORenderer()) {
-        // Closest to the mover's own feet, so a creature or another player
-        // under an overhang is not snapped up to the floor of the level above
-        // them - the same flip that pulled the local player between levels.
-        consider(wmo->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr,
-                                     renderPos.z));
-    }
+    if (!indoors) considerBuilding();
     if (auto* m2 = renderer->getM2Renderer()) {
         consider(m2->getFloorHeight(renderPos.x, renderPos.y, probeZ));
     }
@@ -3425,9 +3439,12 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                         if (!best || *f > *best) best = f;
                     };
                     const float probeZ = renderPos.z + kRestAbove;
-                    if (auto* terrain = renderer->getTerrainManager()) consider(terrain->getHeightAt(renderPos.x, renderPos.y));
                     if (auto* wmo = renderer->getWMORenderer()) {
                         consider(wmo->getFloorHeight(renderPos.x, renderPos.y, probeZ, nullptr, renderPos.z));
+                    }
+                    // Nor is the ground the floor where it rises over a room's.
+                    if (!best || !standsIndoors(renderer.get(), renderPos)) {
+                        if (auto* terrain = renderer->getTerrainManager()) consider(terrain->getHeightAt(renderPos.x, renderPos.y));
                     }
                     if (auto* m2 = renderer->getM2Renderer()) consider(m2->getFloorHeight(renderPos.x, renderPos.y, probeZ));
                     if (best) rest.z = *best;
