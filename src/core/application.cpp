@@ -3406,7 +3406,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             // drifts past the destination at the last known velocity;
             // using getLatest (== moveEnd while isMoving_) avoids the
             // visible forward-drift followed by a backward snap.
-            const bool inOverrun = entity->isEntityMoving() && !entity->isActivelyMoving();
+            const bool inOverrun = entity->isOverrun();
             glm::vec3 canonical(
                 inOverrun ? entity->getLatestX() : entity->getX(),
                 inOverrun ? entity->getLatestY() : entity->getY(),
@@ -3428,7 +3428,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             const auto* creatureMount = entitySpawner_->getRemotePlayerMount(guid);
             std::optional<glm::vec3> previousFloorPos = previousRenderPos;
             if (creatureMount && previousFloorPos) previousFloorPos->z -= creatureMount->riderHeight;
-            if (entity->isActivelyMoving() && groundCreature) {
+            if (entity->isStriding() && groundCreature) {
                 if (auto floorZ = movingEntityFloor(renderer.get(), renderPos,
                                                     previousFloorPos, canonDistSq)) {
                     renderPos.z = *floorZ;
@@ -3521,23 +3521,29 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 // the creature has actually arrived. Only fall back to position-
                 // change detection for entities with no active movement tracking
                 // (e.g. teleports or position-only updates from the server).
-                const bool entityIsMoving = entity->isActivelyMoving();
+                const bool entityIsMoving = entity->isStriding();
                 constexpr float kMoveThreshSq = 0.03f * 0.03f;
                 const bool posChanging = planarDistSq > kMoveThreshSq || dz > 0.08f;
+                const bool everyStep = game::GameHandler::followsServerPaths();
                 const bool transportAttached =
                     gameHandler->transportAttachmentsRef().count(guid) != 0;
                 // A stationary deck passenger changes world position every
                 // frame because the parent ship moves. That parent motion is
                 // not creature locomotion and must not trigger Run. Real
                 // transport-local spline movement still reports actively moving.
+                // Nor is being set on the floor, or somewhere else altogether:
+                // the standing ran on the spot for a moment as they came in.
                 const bool positionOnlyLocomotion =
-                    posChanging && !entity->isEntityMoving() && !transportAttached;
+                    (everyStep ? planarDistSq > kMoveThreshSq && !largeCorrection : posChanging) &&
+                    !entity->isEntityMoving() && !transportAttached;
                 const bool isMovingNow =
                     !deadOrCorpse && (entityIsMoving || positionOnlyLocomotion);
                 if (deadOrCorpse || largeCorrection) {
                     charRenderer->setInstancePosition(instanceId, renderPos);
                     if (creatureMount) charRenderer->setInstancePosition(creatureMount->instanceId, creatureMountPos);
-                } else if (planarDistSq > kMoveThreshSq || dz > 0.08f) {
+                } else if (everyStep ? renderPos != prevPos : posChanging) {
+                    // Every step, however small: at ninety frames a second a
+                    // walk is 0.028 yards of them, and was left out.
                     // Entity::updateMovement already evaluates the server spline for
                     // this frame. Starting another renderer interpolation here resets
                     // that interpolation every frame and leaves the model trailing its
@@ -3630,7 +3636,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     }
                 }
             }
-            float renderYaw = entity->getOrientation() + glm::radians(90.0f);
+            float renderYaw = entity->getBodyOrientation() + glm::radians(90.0f);
             charRenderer->setInstanceRotation(instanceId, glm::vec3(0.0f, 0.0f, renderYaw));
             if (creatureMount) {
                 charRenderer->setInstanceRotation(creatureMount->instanceId, glm::vec3(0.0f, 0.0f, renderYaw));
@@ -3692,7 +3698,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
 
             // Position sync - clamp to destination during dead-reckoning
             // overrun to avoid drift + backward snap (same as creature loop).
-            const bool inOverrun = entity->isEntityMoving() && !entity->isActivelyMoving();
+            const bool inOverrun = entity->isOverrun();
             glm::vec3 canonical(
                 inOverrun ? entity->getLatestX() : entity->getX(),
                 inOverrun ? entity->getLatestY() : entity->getY(),
