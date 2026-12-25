@@ -4265,23 +4265,12 @@ VkTexture* CharacterRenderer::resolveBatchTexture(const CharacterInstance& inst,
 
                 VkTexture* texPtr = gm.textureIds[texSlot];
                 uint32_t texType = (texSlot < gm.data.textures.size()) ? gm.data.textures[texSlot].type : 0;
-                // Apply texture slot overrides.
-                // For type-1 (skin) overrides, only apply to skin-group batches
-                // to prevent the skin composite from bleeding onto cloak/hair.
-                {
-                    auto itO = inst.textureSlotOverrides.find(texSlot);
-                    if (itO != inst.textureSlotOverrides.end() && itO->second != nullptr) {
-                        if (texType == 1) {
-                            // Only apply skin override to skin groups
-                            uint16_t grp = b.submeshId / 100;
-                            bool isSkinGroup = (grp == 0 || grp == 3 || grp == 4 || grp == 5 ||
-                                                grp == 8 || grp == 9 || grp == 13 || grp == 15 ||
-                                                grp == 20);
-                            if (isSkinGroup) texPtr = itO->second;
-                        } else {
-                            texPtr = itO->second;
-                        }
-                    }
+                // Apply texture slot overrides. A batch that names the body
+                // skin (type 1) gets it whatever part it is: held to a list of
+                // parts, the ears and the belt of other players were white.
+                if (auto itO = inst.textureSlotOverrides.find(texSlot);
+                    itO != inst.textureSlotOverrides.end() && itO->second != nullptr) {
+                    texPtr = itO->second;
                 }
 
                 if (!hasFirst) {
