@@ -3829,6 +3829,11 @@ public:
     auto& chatBubbleCallbackRef() { return chatBubbleCallback_; }
     auto& creatureDespawnCallbackRef() { return creatureDespawnCallback_; }
     auto& creatureMoveCallbackRef() { return creatureMoveCallback_; }
+    /// When the packet being handled came in, on pathClock.
+    [[nodiscard]] double packetReceivedAt() const { return packetReceivedAt_; }
+    /// Units go along the server's paths by the clock, from wherever on them
+    /// they come into view. WOWEE_NPC_PATHS=0 is the way it was before.
+    [[nodiscard]] static bool followsServerPaths();
     auto& creatureSpawnCallbackRef() { return creatureSpawnCallback_; }
     auto& emoteAnimCallbackRef() { return emoteAnimCallback_; }
     auto& gameObjectDespawnCallbackRef() { return gameObjectDespawnCallback_; }
@@ -4283,6 +4288,8 @@ private:
     // Network
     std::unique_ptr<network::WorldSocket> socket;
     std::deque<network::Packet> pendingIncomingPackets_;
+    double packetReceivedAt_ = 0.0;
+    double lastInterpolationAt_ = 0.0;
 
     // State
     WorldState state = WorldState::DISCONNECTED;

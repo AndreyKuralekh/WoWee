@@ -2589,6 +2589,7 @@ void GameHandler::registerRemainingOpcodes() {
             pos += 4 + payloadLen;
         }
         for (auto& subPacket : std::views::reverse(subPackets)) {
+            subPacket.receivedAt = packetReceivedAt_;
             enqueueIncomingPacketFront(std::move(subPacket));
         }
         packet.skipAll();
@@ -3452,6 +3453,7 @@ void GameHandler::handlePacket(network::Packet& packet) {
     // SMSG_LOGOUT_COMPLETE - the server logged the character out and moved on while
     // the client waited forever, so the countdown ended and nothing happened.
     uint16_t opcode = packet.getOpcode();
+    packetReceivedAt_ = packet.receivedAt > 0.0 ? packet.receivedAt : pathClock();
 
     try {
 

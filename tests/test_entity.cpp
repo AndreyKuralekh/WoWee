@@ -281,3 +281,127 @@ TEST_CASE("EntityManager spatial query filters nearby entities", "[entity][spati
     REQUIRE(std::any_of(result.begin(), result.end(), [](const auto& e) { return e->getGuid() == 2; }));
     REQUIRE_FALSE(std::any_of(result.begin(), result.end(), [](const auto& e) { return e->getGuid() == 3; }));
 }
+
+// ── The server's paths ──────────────────────────────────────────────
+
+namespace {
+constexpr double kStart = 1000.0;
+/// East ten yards, then north ten, at two yards a second.
+UnitPath corner() { return {{{0, 0, 0}, {10, 0, 0}, {10, 10, 0}}, kStart, 10.0f}; }
+}
+
+TEST_CASE("a path is straight from point to point, by the clock", "[unitpath]") {
+    const UnitPath path = corner();
+    CHECK(path.length() == Catch::Approx(20.0f));
+    CHECK(path.at(kStart - 1).position == glm::vec3(0, 0, 0));
+    CHECK(path.at(kStart + 2.5).position.x == Catch::Approx(5.0f));
+    CHECK(path.at(kStart + 2.5).position.y == 0.0f);  // a curve bows out here
+    CHECK(path.at(kStart + 7.5).position.x == Catch::Approx(10.0f));
+    CHECK(path.at(kStart + 7.5).position.y == Catch::Approx(5.0f));
+    CHECK_FALSE(path.at(kStart + 9.9).arrived);
+    CHECK(path.at(kStart + 10).arrived);
+    CHECK(path.at(kStart + 99).position == glm::vec3(10, 10, 0));
+}
+
+TEST_CASE("a loop goes round", "[unitpath]") {
+    const UnitPath loop({{0, 0, 0}, {10, 0, 0}, {10, 10, 0}, {0, 0, 0}}, kStart, 8.0f, false, true);
+    CHECK_FALSE(loop.at(kStart + 80).arrived);
+    CHECK(glm::distance(loop.at(kStart + 1).position, loop.at(kStart + 81).position) < 0.01f);
+}
+
+TEST_CASE("a curve goes through its points, a doubled one too", "[unitpath]") {
+    const UnitPath path({{0, 0, 0}, {0, 0, 0}, {10, 0, 0}, {10, 10, 0}}, kStart, 10.0f, true, false, {-1, 0, 0});
+    CHECK(path.at(kStart).position == glm::vec3(0, 0, 0));
+    float nearest = 99.0f;
+    for (int i = 0; i <= 1000; ++i) {
+        const auto place = path.at(kStart + i * 0.01);
+        REQUIRE(std::isfinite(place.position.x));
+        nearest = std::min(nearest, glm::distance(place.position, glm::vec3(10, 0, 0)));
+    }
+    CHECK(nearest < 0.05f);
+    CHECK(path.at(kStart + 10).position == glm::vec3(10, 10, 0));
+}
+
+TEST_CASE("a unit seen half way is half way, and faces where it goes", "[unitpath]") {
+    Unit e(1);
+    e.setPosition(10, 5, 0, 0);
+    e.followPath(corner(), {.end = PathFacing::End::Angle, .angle = 0.5f}, kStart + 7.5);
+    CHECK(e.updatePath(kStart + 7.5) == 0);
+    CHECK(e.getY() == Catch::Approx(5.0f));
+    CHECK(e.getLatestY() == Catch::Approx(5.0f));
+    CHECK(e.getOrientation() == Catch::Approx(-1.5708f));  // canonical yaw runs the other way
+    e.updatePath(kStart + 10);
+    CHECK(e.getOrientation() == Catch::Approx(0.5f));
+}
+
+TEST_CASE("facing on the way: fixed, backwards, a target at the end", "[unitpath]") {
+    Unit e(1);
+    e.setPosition(0, 0, 0, 2.0f);
+    e.followPath(corner(), {.on = PathFacing::On::Fixed}, kStart);
+    e.updatePath(kStart + 1);
+    CHECK(e.getOrientation() == 2.0f);
+    e.followPath(corner(), {.on = PathFacing::On::Backwards, .end = PathFacing::End::Target, .target = 7}, kStart);
+    CHECK(e.updatePath(kStart + 1) == 0);
+    CHECK(std::abs(e.getOrientation()) == Catch::Approx(3.14159f));
+    CHECK(e.updatePath(kStart + 10) == 7);
+    CHECK(e.updatePath(kStart + 10.1) == 0);  // once
+}
+
+TEST_CASE("a slip is made up in steps, a teleport at once", "[unitpath]") {
+    Unit e(1);
+    e.setPosition(-2, 0, 0, 0);
+    e.followPath(corner(), {}, kStart);
+    float before = e.getX();
+    for (int i = 0; i <= 60; ++i) {
+        e.updatePath(kStart + i / 60.0);
+        CHECK(e.getX() - before < 0.3f);
+        CHECK(e.getX() >= before);
+        before = e.getX();
+    }
+    CHECK(e.getX() == Catch::Approx(2.0f));
+    e.setPosition(-30, 0, 0, 0);
+    e.followPath(corner(), {}, kStart);
+    e.updatePath(kStart);
+    CHECK(e.getX() == 0.0f);
+}
+
+TEST_CASE("steps go on over the gap between two paths, not after a stop", "[unitpath]") {
+    Unit e(1);
+    e.followPath(corner(), {}, kStart);
+    e.updatePath(kStart + 10.06);
+    CHECK_FALSE(e.isActivelyMoving());
+    CHECK(e.isStriding());
+    CHECK(e.getY() == 10.0f);  // and does not drift on
+    for (int i = 0; i < 4; ++i) e.updatePath(kStart + 10.3);
+    CHECK_FALSE(e.isStriding());
+    CHECK_FALSE(e.followsPath());
+
+    // Nor for a turn on the spot between them; one of its own takes no steps.
+    e.followPath(corner(), {}, kStart);
+    e.updatePath(kStart + 10.01);
+    e.followPath(UnitPath({{10, 10, 0}, {10, 10, 0}}, kStart + 10.02, 0.001f), {}, kStart + 10.02);
+    e.updatePath(kStart + 10.03);
+    CHECK(e.isStriding());
+    Unit still(2);
+    still.followPath(UnitPath({{0, 0, 0}, {0, 0, 0}}, kStart, 0.001f), {}, kStart);
+    still.updatePath(kStart + 0.01);
+    CHECK_FALSE(still.isStriding());
+
+    e.followPath(corner(), {}, kStart);
+    e.updatePath(kStart + 5);
+    e.stopAt({10, 0, 0}, {}, kStart + 5);
+    e.updatePath(kStart + 5);
+    CHECK_FALSE(e.isStriding());
+}
+
+TEST_CASE("the body turns to the new way over a few frames, the short way round", "[unitpath]") {
+    Unit e(1);
+    e.setOrientation(3.0f);
+    e.turnBody(0.01f);
+    CHECK(e.getBodyOrientation() == 3.0f);  // nothing to turn from yet
+    e.setOrientation(-3.0f);
+    e.turnBody(1.0f / 72);
+    CHECK(e.getBodyOrientation() > 3.0f);
+    for (int i = 0; i < 72; ++i) e.turnBody(1.0f / 72);
+    CHECK(e.getBodyOrientation() == -3.0f);
+}

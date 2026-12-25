@@ -46,6 +46,7 @@
 #include "rendering/animation/animation_ids.hpp"
 #include <glm/gtx/quaternion.hpp>
 #include <algorithm>
+#include "core/env_flag.hpp"
 #include <cmath>
 #include <cctype>
 #include <ctime>
@@ -521,12 +522,38 @@ void GameHandler::updateEntityInterpolation(float deltaTime) {
 // creature then put it on the unconditional path and made it snap forward.
 // Entity interpolation is inexpensive; rendering retains its own distance
 // culling and remains the correct place to skip costly visual work.
+const double now = pathClock();
+const float sinceLast = lastInterpolationAt_ > 0.0 ? static_cast<float>(now - lastInterpolationAt_) : 0.0f;
+lastInterpolationAt_ = now;
 for (const auto& [guid, entity] : entityController_->getEntityManager().getEntities()) {
     (void)guid;
-    if (entity && entity->isUnit()) {
+    if (!entity || !entity->isUnit()) continue;
+    if (!followsServerPaths()) {
+        entity->updateMovement(deltaTime);
+        continue;
+    }
+    if (entity->getType() != ObjectType::UNIT) {
+        entity->updateMovement(deltaTime);
+        continue;
+    }
+    if (entity->followsPath()) {
+        if (const uint64_t whom = entity->updatePath(now)) {
+            if (const auto target = entityController_->getEntityManager().getEntity(whom)) {
+                const float dx = target->getX() - entity->getX();
+                const float dy = target->getY() - entity->getY();
+                if (std::abs(dx) > 0.01f || std::abs(dy) > 0.01f) entity->setOrientation(std::atan2(-dy, dx));
+            }
+        }
+    } else {
         entity->updateMovement(deltaTime);
     }
+    entity->turnBody(sinceLast);
 }
+}
+
+bool GameHandler::followsServerPaths() {
+    static const bool on = core::envFlagEnabled("WOWEE_NPC_PATHS", true);
+    return on;
 }
 
 void GameHandler::updateTimers(float deltaTime) {

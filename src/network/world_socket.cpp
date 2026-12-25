@@ -781,6 +781,8 @@ void WorldSocket::tryParsePackets() {
             }
             // Queue packet; callbacks run after buffer state is finalized.
             parsedPackets->emplace_back(opcode, std::move(packetData));
+            parsedPackets->back().receivedAt = std::chrono::duration<double>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
         } catch (const std::bad_alloc& e) {
             LOG_ERROR("OOM while queuing world packet opcode=0x", std::hex, opcode, std::dec,
                       " payload=", payloadLen, " buffered=", receiveBuffer.size(),

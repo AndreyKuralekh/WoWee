@@ -125,6 +125,10 @@ public:
     [[nodiscard]] bool hasData() const { return readPos < data.size(); }
     void skipAll() { readPos = data.size(); }
 
+    /// When it came in, on game::pathClock; 0 for one that did not. It may be
+    /// read long after: a loading screen keeps them waiting.
+    double receivedAt = 0.0;
+
 private:
     uint16_t opcode = 0;
     std::vector<uint8_t> data;

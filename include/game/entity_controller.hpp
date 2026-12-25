@@ -137,6 +137,7 @@ private:
         bool newItemCreated = false;
     };
     std::deque<PendingUpdateObjectWork> pendingUpdateObjectWork_;
+    double blocksReceivedAt_ = 0.0;  // when the batch being applied came in
 
     // --- Transport GUID tracking ---
     std::unordered_set<uint64_t> transportGuids_;  // GUIDs of known transport GameObjects
@@ -144,6 +145,8 @@ private:
 
     // --- Packet handlers ---
     void handleUpdateObject(network::Packet& packet);
+    /// Put a unit on the path it is already going along. Answers its length.
+    float joinServerPath(const UpdateBlock& block, Entity& entity) const;
     void handleCompressedUpdateObject(network::Packet& packet);
     void handleDestroyObject(network::Packet& packet);
     void handleNameQueryResponse(network::Packet& packet);

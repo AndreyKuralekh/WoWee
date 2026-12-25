@@ -234,6 +234,8 @@ public:
 private:
     // --- Packet handlers ---
     void handleMonsterMove(network::Packet& packet);
+    /// Send a unit along the way of the packet as the server goes along it.
+    void followServerPath(const MonsterMoveData& data, Entity& entity);
     void handleMonsterMoveTransport(network::Packet& packet);
     void handleOtherPlayerMovement(network::Packet& packet);
     void handleMoveSetSpeed(network::Packet& packet);

@@ -1699,6 +1699,11 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
         }
     }
 
+    if (isActiveExpansion("wotlk") && entity->getType() == ObjectType::UNIT && GameHandler::followsServerPaths()) {
+        followServerPath(data, *entity);
+        return;
+    }
+
     if (data.hasDest) {
         glm::vec3 destCanonical = core::coords::serverToCanonical(
             glm::vec3(data.destX, data.destY, data.destZ));
@@ -1796,6 +1801,49 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
             }
         }
     }
+}
+
+void MovementHandler::followServerPath(const MonsterMoveData& data, Entity& entity) {
+    const double now = pathClock();
+    const glm::vec3 start(data.x, data.y, data.z);
+    std::vector<glm::vec3> points;
+    points.reserve(data.waypoints.size() + 2);
+    points.push_back(start);
+    if (data.hasDest) {
+        // The first of a flying loop is there twice.
+        for (const auto& w : data.waypoints) {
+            const glm::vec3 point(w.x, w.y, w.z);
+            if (points.size() > 1 || point != start) points.push_back(point);
+        }
+        points.emplace_back(data.destX, data.destY, data.destZ);
+    }
+    const glm::vec3 end = core::coords::serverToCanonical(points.back());
+
+    PathFacing facing{.on = facingOnPath(data.splineFlags)};
+    if (data.moveType == 2) {
+        const glm::vec3 look = core::coords::serverToCanonical(glm::vec3(data.facingX, data.facingY, 0.0f)) - end;
+        facing.end = PathFacing::End::Angle;
+        facing.angle = std::atan2(-look.y, look.x);
+    } else if (data.moveType == 3) {
+        facing.end = PathFacing::End::Target;
+        facing.target = data.facingTarget;
+    } else if (data.moveType == 4) {
+        facing.end = PathFacing::End::Angle;
+        facing.angle = core::coords::serverToCanonicalYaw(data.facingAngle);
+    }
+
+    uint32_t moving = 0;
+    if (data.hasDest) {
+        const float ahead = entity.getOrientation();
+        const glm::vec3 before = start - core::coords::canonicalToServer(glm::vec3(std::cos(ahead), -std::sin(ahead), 0.0f));
+        UnitPath path = unitPathFrom(points, before, data.splineFlags, owner_.packetReceivedAt(), data.duration);
+        // A turn on the spot is a path too, of no length.
+        if (path.length() > 0.1f) moving = data.duration;
+        entity.followPath(std::move(path), facing, now);
+    } else {
+        entity.stopAt(end, facing, now);
+    }
+    if (owner_.creatureMoveCallbackRef()) owner_.creatureMoveCallbackRef()(data.guid, end.x, end.y, end.z, moving);
 }
 
 void MovementHandler::handleMonsterMoveTransport(network::Packet& packet) {

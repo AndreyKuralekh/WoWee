@@ -1,5 +1,6 @@
 #include "game/entity_controller.hpp"
 #include "game/spell_handler.hpp"
+#include "game/spline_packet.hpp"
 #include "core/env_flag.hpp"
 #include "game/game_handler.hpp"
 #include "game/protocol_constants.hpp"
@@ -140,6 +141,7 @@ void EntityController::processPendingUpdateObjectWork(const std::chrono::steady_
         }
 
         auto& work = pendingUpdateObjectWork_.front();
+        blocksReceivedAt_ = work.data.receivedAt;
         if (!work.outOfRangeProcessed) {
             auto outOfRangeStart = std::chrono::steady_clock::now();
             processOutOfRangeObjects(work.data.outOfRangeGuids);
@@ -202,7 +204,37 @@ void EntityController::handleUpdateObject(network::Packet& packet) {
         // Fall through: process any blocks that were successfully parsed before the failure.
     }
 
+    data.receivedAt = owner_.packetReceivedAt();
     enqueueUpdateObjectWork(std::move(data));
+}
+
+float EntityController::joinServerPath(const UpdateBlock& block, Entity& entity) const {
+    // Not of a ship's passenger: its path is on the deck. Nor of a player.
+    if (!block.spline || block.onTransport || entity.getType() != ObjectType::UNIT ||
+        !isActiveExpansion("wotlk") || !GameHandler::followsServerPaths()) {
+        return 0.0f;
+    }
+    const SplineBlockData& spline = *block.spline;
+    // One node before the path and one after it are the curve's, straight or not.
+    if (spline.waypoints.size() < 4) return 0.0f;
+    const std::vector<glm::vec3> points(spline.waypoints.begin() + 1, spline.waypoints.end() - 1);
+    UnitPath path = unitPathFrom(points, spline.waypoints.front(), spline.splineFlags,
+                                 blocksReceivedAt_ - spline.timePassed / 1000.0, spline.duration);
+    PathFacing facing{.on = facingOnPath(spline.splineFlags)};
+    if (spline.hasFinalAngle) {
+        facing.end = PathFacing::End::Angle;
+        facing.angle = core::coords::serverToCanonicalYaw(spline.finalAngle);
+    } else if (spline.hasFinalTarget) {
+        facing.end = PathFacing::End::Target;
+        facing.target = spline.finalTarget;
+    } else if (spline.hasFinalPoint) {
+        const glm::vec3 look = core::coords::serverToCanonical(spline.finalPoint) - path.end();
+        facing.end = PathFacing::End::Angle;
+        facing.angle = std::atan2(-look.y, look.x);
+    }
+    const float length = path.length();
+    entity.followPath(std::move(path), facing, pathClock());
+    return length;
 }
 
 void EntityController::processOutOfRangeObjects(const std::vector<uint64_t>& guids) {
@@ -2648,6 +2680,7 @@ void EntityController::handleCreateObject(const UpdateBlock& block, bool& newIte
         // 3i: Track transport-relative children so they follow parent transport motion.
         updateNonPlayerTransportAttachment(block, entity, block.objectType);
     }
+    const float onItsWay = block.hasMovement ? joinServerPath(block, *entity) : 0.0f;
 
     // Set fields
     for (const auto& field : block.fields) {
@@ -2660,6 +2693,14 @@ void EntityController::handleCreateObject(const UpdateBlock& block, bool& newIte
     // Dispatch to type-specific handler
     auto* handler = getTypeHandler(block.objectType);
     if (handler) handler->onCreate(block, entity, newItemCreated);
+    // Walking or running by how fast it goes, as for a path sent later.
+    if (onItsWay > 0.1f && owner_.unitMoveFlagsCallbackRef() &&
+        !(block.spline->splineFlags & (SplineFlagWotlk::FALLING | SplineFlagWotlk::PARABOLIC))) {
+        constexpr uint32_t kWalk = static_cast<uint32_t>(MovementFlags::WALKING);
+        owner_.unitMoveFlagsCallbackRef()(
+            block.guid, walksSplinePath(onItsWay, block.spline->duration, block.walkSpeed, block.runSpeed) ? kWalk : 0u,
+            kWalk);
+    }
 
     flushPendingEvents();
 }
@@ -2718,6 +2759,7 @@ void EntityController::handleMovementUpdate(const UpdateBlock& block) {
                 LOG_DEBUG("Updated entity position: 0x", std::hex, block.guid, std::dec);
 
                 updateNonPlayerTransportAttachment(block, entity, entity->getType());
+                joinServerPath(block, *entity);
 
                 // 3b: Track player-on-transport state from MOVEMENT updates
                 if (block.guid == owner_.getPlayerGuid()) {
