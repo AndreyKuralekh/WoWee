@@ -2175,16 +2175,17 @@ void MovementHandler::handleTeleportAck(network::Packet& packet) {
     // Clear cast bar on teleport - SpellHandler owns the casting_ flag
     if (owner_.getSpellHandler()) owner_.getSpellHandler()->resetCastState();
 
-    // Suppress area triggers briefly after teleport. A one-shot flag is not
-    // enough - the player can leave and re-enter a trigger within seconds and
-    // get teleported again before the world has finished loading. Deeprun Tram
-    // (map 369) is a narrow hallway with portal triggers close to the spawn,
-    // so keep its grace window short enough that exits remain usable.
-    const bool deeprunTram = owner_.getCurrentMapId() == 369;
+    // Suppress area triggers briefly after teleport. The world is already here,
+    // so not for the ten seconds a new map gets: walking straight back into the
+    // portal was four seconds of standing in it. What bounces the player back
+    // is a trigger they are set down in, and the first check arms that one
+    // until they leave it - so it runs at once, before they can have walked
+    // into another and have that taken for where they arrived.
+    constexpr float kSameMapTriggerPause = 2.0f;
     owner_.activeAreaTriggersRef().clear();
-    owner_.areaTriggerCheckTimerRef() = deeprunTram ? -1.0f : -5.0f;
+    owner_.areaTriggerCheckTimerRef() = AREA_TRIGGER_CHECK_INTERVAL;
     owner_.areaTriggerSuppressFirstRef() = true;
-    owner_.areaTriggerCooldownRef() = deeprunTram ? 1.5f : 10.0f;
+    owner_.areaTriggerCooldownRef() = owner_.getCurrentMapId() == 369 ? 1.5f : kSameMapTriggerPause;
 
     if (owner_.getSocket()) {
         network::Packet ack(wireOpcode(Opcode::MSG_MOVE_TELEPORT_ACK));
