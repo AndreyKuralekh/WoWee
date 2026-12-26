@@ -271,6 +271,7 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
             // in the emitter's area - a plane's rectangle, a sphere's ball.
             // From one point a lamp's cloud of wisps was a few specks.
             glm::vec3 localPos = em.position;
+            glm::vec3 outward(0.0f);   // from a sphere's middle, where its particles fly along it
             const float areaLength = interpFloat(em.emissionAreaLength, inst.animTime, inst.globalSequenceTime,
                                                  inst.currentSequenceIndex, gpu.globalSequenceDurations,
                                  gpu.followsEmitterEnabled);
@@ -286,6 +287,24 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
                 if (outSq > 1e-6f) out *= glm::inversesqrt(outSq);
                 const float inner = std::min(areaLength, areaWidth);
                 const float outer = std::max(areaLength, areaWidth);
+                // A sphere's ranges say which part of it is used: all the way
+                // round one way and not at all the other is a ring, which is
+                // what a mage portal's glow is round its picture. Only there:
+                // every lamp and spell was looked at with the whole ball.
+                if (gpu.isPicturePortal) {
+                    const auto range = [&](const pipeline::M2AnimationTrack& track) {
+                        return distN(particleRng_) *
+                               interpFloat(track, inst.animTime, inst.globalSequenceTime, inst.currentSequenceIndex,
+                                           gpu.globalSequenceDurations, gpu.followsEmitterEnabled);
+                    };
+                    const float polar = range(em.verticalRange);
+                    const float azimuth = range(em.horizontalRange);
+                    // Unturned, the ring stands in the picture's plane, across
+                    // x: the bones that carry it only spin about that axis.
+                    out = glm::vec3(std::cos(polar) * std::sin(azimuth), std::cos(polar) * std::cos(azimuth),
+                                    std::sin(polar));
+                    outward = out;
+                }
                 localPos += out * (inner + dist01(particleRng_) * (outer - inner));
             }
             glm::mat4 boneXform = glm::mat4(1.0f);
@@ -322,6 +341,8 @@ void M2Renderer::emitParticles(M2Instance& inst, const M2ModelGPU& gpu, float dt
             const float tilt = distN(particleRng_) * vRange;
             const float turn = distN(particleRng_) * hRange;
             glm::vec3 dir(std::sin(tilt) * std::cos(turn), std::sin(tilt) * std::sin(turn), std::cos(tilt));
+
+            if (outward != glm::vec3(0.0f)) dir = outward;
 
             // Transform direction by bone + model orientation (rotation only)
             glm::mat3 rotMat = glm::mat3(inst.modelMatrix * boneXform);
@@ -921,6 +942,11 @@ void M2Renderer::renderM2Particles(VkCommandBuffer cmd, VkDescriptorSet perFrame
                 color = glm::max(color, glm::vec3(0.50f, 0.26f, 0.09f));
                 alpha = std::max(alpha, 0.30f);
             }
+
+            // The additive pipeline weighs by alpha twice, and fires and glows
+            // were tuned that way. A portal's glow is a thousand faint puffs,
+            // a fifth each: twice weighed there was none, only its few sparks.
+            if (gpu.isPicturePortal && (cachedBlendType == 3 || cachedBlendType == 4)) alpha = std::sqrt(alpha);
 
             float scale = rawScale;
             // A lamp's specks keep the size they had under the shader's old
