@@ -7,6 +7,11 @@
 int main() {
     using namespace wowee::xr::combat;
     using namespace wowee::ui;
+    assert(useSingleTarget("", "") && useSingleTarget("", "C") && useSingleTarget("single", "C"));
+    assert(!useSingleTarget("0", "C") && !useSingleTarget("original", ""));
+    for (const auto hud : {"0", "A", "B"}) {
+        assert(!useSingleTarget("", hud) && !useSingleTarget("single", hud));
+    }
     TargetPresentation ui;
     TargetInfo info;
     const auto show = [&](uint64_t target, uint64_t npc, bool frame = true, bool menu = false) {

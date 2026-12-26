@@ -6,11 +6,15 @@
 
 namespace wowee::xr::combat {
 
+inline bool useSingleTarget(std::string_view ui, std::string_view hud) {
+    return (ui.empty() || ui == "single") && parseLayout(hud) == Layout::Crescents;
+}
+
 inline bool singleTarget() {
     static const bool enabled = [] {
         const char* ui = std::getenv("WOWEE_VR_TARGET_UI");
         const char* hud = std::getenv("WOWEE_VR_COMBAT_HUD");
-        return ui && std::string_view(ui) == "single" && parseLayout(hud ? hud : "") == Layout::Crescents;
+        return useSingleTarget(ui ? ui : "", hud ? hud : "");
     }();
     return enabled;
 }
