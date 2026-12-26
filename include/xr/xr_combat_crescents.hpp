@@ -315,16 +315,64 @@ inline void drawArtRibbon(ImDrawList& dl, const CrescentArt& art, size_t index, 
     }
 }
 
+// Borrow the unit portrait for one frame. Its corners are transparent only in
+// the widget renderer, so clip the same square to a circle here too.
+inline void drawMedallion(ImDrawList& dl, const TargetInfo& info, ImVec2 c, float s) {
+    const ImU32 shadow = IM_COL32(17, 13, 14, 255);
+    const ImU32 trim = info.rank == 2 || info.rank == 4 ? IM_COL32(185, 211, 224, 255)
+                                                       : IM_COL32(229, 181, 100, 255);
+    const auto disc = [&](ImVec2 centre, float r, ImU32 colour) {
+        dl.AddCircleFilled(centre, r*s, colour, 48);
+    };
+    if (info.rank >= 1 && info.rank <= 3) {
+        for (int i = -1; i <= 1; ++i) {
+            const float x = c.x + i * 13 * s;
+            const float y = c.y - (i == 0 ? 25 : 21) * s;
+            dl.AddTriangleFilled({x-7*s,y}, {x+i*6*s,y-10*s}, {x+7*s,y}, trim);
+        }
+    }
+    disc(c, 28, shadow);
+    disc(c, 26, trim);
+    disc(c, 24, IM_COL32(63, 43, 26, 255));
+    disc(c, 22, IM_COL32(27, 30, 37, 255));
+    if (info.portrait) {
+        const float r = 22*s;
+        dl.AddImageRounded(static_cast<ImTextureID>(info.portrait), {c.x-r,c.y-r}, {c.x+r,c.y+r},
+                           {0.085f,0.085f}, {0.915f,0.915f}, IM_COL32_WHITE, r);
+    } else {
+        disc({c.x,c.y-6*s}, 8, trim);
+        dl.AddTriangleFilled({c.x-14*s,c.y+11*s}, {c.x,c.y-3*s}, {c.x+14*s,c.y+11*s}, trim);
+    }
+    const ImVec2 badge(c.x-18*s, c.y+18*s);
+    disc(badge, 15, shadow);
+    disc(badge, 13.5f, trim);
+    disc(badge, 12, shadow);
+    char level[8] = "?";
+    if (info.rank == 3) std::snprintf(level, sizeof(level), "??");
+    else if (info.level && info.level < 256) std::snprintf(level, sizeof(level), "%u", info.level);
+    const float size = (info.level > 99 ? 12.0f : 16.0f)*s;
+    ImFont* font = ImGui::GetFont();
+    const float width = font->CalcTextSizeA(size, FLT_MAX, 0, level).x;
+    dl.AddText(font, size, {badge.x-width*0.5f,badge.y-size*0.5f}, IM_COL32(255,233,164,255), level);
+    if (info.reaction >= 5) {
+        const ImVec2 cross(c.x-18*s, c.y-18*s);
+        disc(cross, 8, shadow);
+        dl.AddLine({cross.x-5*s,cross.y}, {cross.x+5*s,cross.y}, IM_COL32_WHITE, 3*s);
+        dl.AddLine({cross.x,cross.y-5*s}, {cross.x,cross.y+5*s}, IM_COL32_WHITE, 3*s);
+    }
+}
+
 // The target's name and health in an aged brass frame, to go with the ribbons'
 // silver and bone. The same place and size as the plate of A and B.
 inline void drawPlate(ImDrawList& dl, const Display& d, float x, float y, float s) {
     if (!d.target) return;
     constexpr ImU32 ink = IM_COL32(14, 10, 10, 255), dark = IM_COL32(92, 62, 30, 255),
                     brass = IM_COL32(178, 134, 72, 255), light = IM_COL32(240, 208, 140, 255);
-    const float half = 164 * s, tall = 16 * s;
+    const float half = targetHalfWidth(d, s), tall = 16 * s;
     const ImVec2 lo(x - half, y - tall), hi(x + half, y + tall);
     // A pointed tip at each end, the frame's own lines running into it.
     for (const float side : {-1.0f, 1.0f}) {
+        if (side < 0 && d.info.view == TargetView::Plate) continue;
         const float edge = x + side * half;
         const auto at = [&](float out, float up) { return ImVec2(edge + side * out * s, y - up * s); };
         const auto tip = [&](float grow, ImU32 colour) {
@@ -352,7 +400,8 @@ inline void drawPlate(ImDrawList& dl, const Display& d, float x, float y, float 
     dl.AddRectFilled(lo, hi, IM_COL32(24, 15, 18, 255));
     if (d.health > 0) {
         const float end = lo.x + 2 * half * d.health;
-        constexpr ImU32 top = IM_COL32(196, 50, 30, 255), low = IM_COL32(92, 13, 14, 255);
+        ImU32 top = IM_COL32(196, 50, 30, 255), low = IM_COL32(92, 13, 14, 255);
+        targetColours(d.info, top, low);
         dl.AddRectFilledMultiColor(lo, ImVec2(end, hi.y), top, top, low, low);
         if (d.health < 1) dl.AddLine(ImVec2(end, lo.y), ImVec2(end, hi.y), IM_COL32(255, 190, 150, 255), 1.5f * s);
     }
@@ -553,8 +602,12 @@ inline void renderCrescents(const Display& d, double now, rendering::VkContext* 
                         withAlpha(kLooks[i].light, fades[i].alpha), fades[i].alpha, k);
         }
     }
+    if (d.info.view == TargetView::Frame || d.info.view == TargetView::Dialog) return;
     static const bool plain = !core::envFlagEnabled("WOWEE_VR_COMBAT_HUD_ART", true);
     (plain ? drawTarget : drawPlate)(panel, d, screen.x * 0.5f, screen.y * 0.102f, plate);
+    if (d.target && d.info.view == TargetView::Plate)
+        drawMedallion(panel, d.info, {screen.x * 0.5f - targetHalfWidth(d, plate) - 26*plate,
+                                      screen.y * 0.102f}, 1.16f*plate);
     if (d.target) drawEffects(panel, d.effects, screen.x * 0.5f, screen.y * 0.102f + 34 * plate, plate);
 }
 

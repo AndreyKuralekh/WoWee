@@ -1,0 +1,50 @@
+#pragma once
+
+#include "xr/xr_combat.hpp"
+#include <cstdlib>
+#include <string_view>
+
+namespace wowee::xr::combat {
+
+inline bool singleTarget() {
+    static const bool enabled = [] {
+        const char* ui = std::getenv("WOWEE_VR_TARGET_UI");
+        const char* hud = std::getenv("WOWEE_VR_COMBAT_HUD");
+        return ui && std::string_view(ui) == "single" && parseLayout(hud ? hud : "") == Layout::Crescents;
+    }();
+    return enabled;
+}
+
+enum class TargetView { Original, Frame, Plate, Dialog };
+
+struct TargetInfo {
+    TargetView view = TargetView::Original;
+    uint32_t level = 0;
+    int reaction = 4;
+    int rank = 0;
+    uint64_t portrait = 0;
+    bool encounter = false;
+    bool dead = false;
+    bool sample = false;
+};
+
+struct TargetPresentation {
+    uint64_t details = 0;
+    uint64_t previous = 0;
+    TargetView view = TargetView::Original;
+
+    TargetView update(bool active, uint64_t target, const TargetInfo& info, uint64_t speaker,
+                      bool frameAvailable, bool menuOpen) {
+        const bool same = target == previous;
+        previous = active ? target : 0;
+        if (!active || target != details || !frameAvailable) details = 0;
+        if (!active || !target) return view = TargetView::Original;
+        if (details || (same && menuOpen && view == TargetView::Frame && frameAvailable))
+            return view = TargetView::Frame;
+        if (speaker == target && !info.encounter) return view = TargetView::Dialog;
+        if (info.dead || (!info.encounter && frameAvailable)) return view = TargetView::Frame;
+        return view = TargetView::Plate;
+    }
+};
+
+} // namespace wowee::xr::combat

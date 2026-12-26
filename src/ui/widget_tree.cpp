@@ -259,7 +259,26 @@ void WidgetTree::hideOrphanedTooltips() {
         // Gone outright, or hidden with the panel it sat in. visibleChain is
         // the one that answers the second: a loot button is still shown in its
         // own right after LootFrame hides above it.
-        if (owner && owner->visibleChain) continue;
+        if (owner && owner->visibleChain) {
+#ifdef WOWEE_VR
+            // The target is still running its Lua handlers while its picture
+            // is replaced. A detached tooltip must not outlive that picture.
+            bool covered = false;
+            if (targetOccluded_ && !owner->visible) {
+                const Widget* ancestor = owner;
+                for (unsigned depth = 0; ancestor && depth < 64; ++depth) {
+                    if (ancestor->name == "TargetFrame" || ancestor->name == "TargetFrameToT") {
+                        covered = true;
+                        break;
+                    }
+                    ancestor = get(ancestor->parent);
+                }
+            }
+            if (!covered) continue;
+#else
+            continue;
+#endif
+        }
         tip->shown = false;
         setVisible(*tip, false);
         tip->visibleChain = false;
@@ -1046,7 +1065,13 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     // anchored child of an unanchored frame has nowhere to be either, because
     // the thing it is anchored to has no position. Deriving this from the
     // chain instead put those children back on screen.
-    setVisible(*w, w->shown && (!parent || parent->visible) && !unanchoredFrame);
+    bool drawn = w->shown && (!parent || parent->visible) && !unanchoredFrame;
+#ifdef WOWEE_VR
+    // Inherited by children. Drawing, mouse and wheel all use the same visible set.
+    if (drawn && targetOccluded_ && (w->name == "TargetFrame" || w->name == "TargetFrameToT"))
+        drawn = false;
+#endif
+    setVisible(*w, drawn);
     // Clipping is inherited: anything under a scroll frame is bounded by it,
     // however deep, because a scroll child holds frames of its own.
     //

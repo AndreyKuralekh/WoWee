@@ -729,6 +729,14 @@ public:
     /// The screen-sized root every unparented widget hangs from. WoW calls it
     /// UIParent and addons anchor to it by name constantly.
     [[nodiscard]] uint32_t root() const { return rootId_; }
+#ifdef WOWEE_VR
+    // Presentation only. FrameXML retains ownership of shown, events and portraits.
+    bool setTargetOccluded(bool value) {
+        if (targetOccluded_ == value) return false;
+        targetOccluded_ = value;
+        return true;
+    }
+#endif
 
     uint32_t create(WidgetKind kind, uint32_t parent, const std::string& name);
     Widget* get(uint32_t id);
@@ -1134,6 +1142,9 @@ private:
     uint64_t fontRevision_ = 0;
     float defaultFontSize_ = 0.0f;
     std::vector<uint32_t> visibleIds_;
+#ifdef WOWEE_VR
+    bool targetOccluded_ = false;
+#endif
     void setVisible(Widget& w, bool visible);
     void layoutWidgetSelfNotingSize(uint32_t id, float screenW, float screenH);
     /// Which unit each portrait texture is showing, and the reverse. Two maps

@@ -29,6 +29,8 @@
 #include "xr/xr_system.hpp"
 #include "xr/xr_chat_gate.hpp"
 #include "xr/xr_combat_crescents.hpp"
+#include "xr/xr_target_panel.hpp"
+#include "xr/xr_target_probe.hpp"
 #include "xr/xr_effect_icons.hpp"
 #include "xr/xr_combat_hud.hpp"
 #include "xr/frame_waits.hpp"
@@ -3898,14 +3900,15 @@ float swingReadiness(const game::GameHandler& game) {
 // Updated alongside the wrist effects, consumed by the shared OpenXR panel.
 // Never used by input, the strike gate, or the spell queue.
 xr::combat::Display combatDisplay;
+xr::combat::TargetPanel targetPanel;
 
-xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui, bool weaponOut) {
+xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui, bool weaponOut, bool realTarget) {
     using namespace xr::combat;
     Display d;
     auto& vr = xr::system();
     if (!game.isInWorld() || (!vr.sessionRunning() && !vr.fakeHeadset())) return d;
     static const bool probe = envFlagEnabled("WOWEE_VR_UI_PROBE") && std::getenv("WOWEE_VR_WRIST_CAPTURE");
-    if (probe && vr.fakeHeadset()) {
+    if (probe && vr.fakeHeadset() && !realTarget) {
         static const auto start = std::chrono::steady_clock::now();
         return sample(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
@@ -3944,6 +3947,18 @@ xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui
         // The server's word as well: isInCombat() knows only the player's own
         // swings and those who hit them.
         active |= (self->getUnitFlags() & game::UNIT_FLAG_IN_COMBAT) != 0;
+        if (singleTarget() && d.target) {
+            d.info.dead = game::isUnitCorpseState(target->getHealth(), target->getMaxHealth(),
+                                                  target->getDynamicFlags());
+            d.info.reaction = game.unitReactionToPlayer(*target);
+            d.info.level = target->getLevel();
+            if (target->getType() == game::ObjectType::UNIT)
+                d.info.rank = game.getCreatureRank(target->getEntry());
+            // Casting a utility spell in town does not turn a vendor into an enemy.
+            d.info.encounter = attackable(*target, guid) || game.isInCombat() || game.isAutoAttacking() ||
+                               (self->getUnitFlags() & game::UNIT_FLAG_IN_COMBAT) != 0;
+            d.info.view = d.info.dead ? TargetView::Frame : TargetView::Plate;
+        }
         if (active && !game.isPlayerDead() && !game.isPlayerGhost()) {
             d.vitality = resource(self->getHealth(), self->getMaxHealth());
             // Rage, energy and the rest would lie in mana's blue.
@@ -4465,7 +4480,10 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         if (xr::combat::layout() != xr::combat::Layout::Off) {
             const bool weaponOut = appearanceComposer_ && !appearanceComposer_->isWeaponsSheathed() &&
                 !gameHandler->getInventory().getEquipSlot(game::EquipSlot::MAIN_HAND).empty();
-            combatDisplay = readCombatDisplay(*gameHandler, uiManager.get(), weaponOut);
+            static xr::combat::TargetTrial trial;
+            const bool realTarget = trial.run(*gameHandler, targetPanel.selection);
+            combatDisplay = readCombatDisplay(*gameHandler, uiManager.get(), weaponOut, realTarget);
+            if (realTarget && !trial.finished && trial.elapsed >= 17) combatDisplay.info.encounter = true;
             xr::combat::resolveIcons(combatDisplay.effects,
                                      [this](uint32_t spell) { return gameHandler->getSpellIconPath(spell); },
                                      assetManager.get(), window->getVkContext());
@@ -5272,6 +5290,9 @@ void Application::render() {
                 // short - five frames name the player in all of FrameXML - so
                 // this costs a handful of lookups rather than a scan.
                 const uint64_t playerFace = unitPortrait_.textureId();
+#ifdef WOWEE_VR
+                if (combatDisplay.info.sample) combatDisplay.info.portrait = playerFace;
+#endif
                 for (uint32_t id : widgets.playerPortraits()) {
                     if (ui::Widget* w = widgets.get(id)) {
                         w->externalTexture = playerFace;
@@ -5333,16 +5354,24 @@ void Application::render() {
                     const auto& claimed = widgets.portraitsFor(face.unit);
                     const auto& alsoClaimed = face.alias
                         ? widgets.portraitsFor(face.alias) : kNoAlias;
-                    if (claimed.empty() && alsoClaimed.empty()) continue;
+                    const bool hasFrame = !claimed.empty() || !alsoClaimed.empty();
+#ifdef WOWEE_VR
+                    const bool forPlate = face.portrait == &targetPortrait_ && face.guid &&
+                        face.guid == combatDisplay.target && !combatDisplay.info.sample &&
+                        combatDisplay.info.view == xr::combat::TargetView::Plate;
+                    if (!hasFrame && !forPlate) continue;
+#else
+                    if (!hasFrame) continue;
+#endif
 
                     bool built = false;
                     face.portrait->setFraming(ui::UnitPortrait::Framing::Face);
                     // Sized for the circle it is drawn into rather than for the
                     // paperdoll - the shape as much as the scale, since a
                     // portrait frame is square and the old target was not.
-                    sizeFor(*face.portrait,
-                            widgets.get(claimed.empty() ? alsoClaimed.front()
-                                                        : claimed.front()));
+                    if (hasFrame) sizeFor(*face.portrait,
+                        widgets.get(claimed.empty() ? alsoClaimed.front() : claimed.front()));
+                    else face.portrait->setTargetSize(96, 96);
 
                     // A player first, because a player has a display id too and
                     // it is the wrong thing to draw them from: it names the
@@ -5435,6 +5464,10 @@ void Application::render() {
                         }
                     }
                     const uint64_t drawn = built ? face.portrait->textureId() : 0;
+#ifdef WOWEE_VR
+                    // A pending model can still expose the previous unit's texture.
+                    if (forPlate && !face.portrait->isPending()) combatDisplay.info.portrait = drawn;
+#endif
                     for (uint32_t id : claimed) {
                         if (ui::Widget* w = widgets.get(id)) w->externalTexture = drawn;
                     }
@@ -5459,8 +5492,10 @@ void Application::render() {
             runRenderStage("addonWidgets/layout", [&] {
 #ifdef WOWEE_VR
             // A headset frame draws the world twice and has nothing to spare.
-            widgetRenderer_.setSolveInterval(
-                xr::system().sessionRunning() || xr::system().fakeHeadset() ? 3 : 1);
+            const bool vrUi = xr::system().sessionRunning() || xr::system().fakeHeadset();
+            const bool changed = targetPanel.prepare(engine->widgets(), combatDisplay,
+                gameHandler && xr::combat::singleTarget() ? gameHandler->getInteractNpcGuid() : 0, vrUi);
+            widgetRenderer_.setSolveInterval(vrUi && !changed ? 3 : 1);
             // Likewise the portraits: each is a character pass of its own.
             ui::UnitPortrait::setRedrawInterval(
                 xr::system().sessionRunning() || xr::system().fakeHeadset() ? 3 : 1);
@@ -5684,7 +5719,9 @@ void Application::render() {
             {
                 auto& widgets = addonManager_->getLuaEngine()->widgets();
                 const ImGuiIO& io = ImGui::GetIO();
-                if (gameHandler && state == AppState::IN_GAME && xr::protectChat()) {
+                const bool chatButton = xr::protectChat();
+                const bool inspect = targetPanel.canInspect;
+                if (gameHandler && state == AppState::IN_GAME && (chatButton || inspect)) {
                     static uint32_t menuId = 0;
                     const auto* menu = widgets.get(menuId);
                     if (!menu || menu->name != "GameMenuFrame") {
@@ -5695,7 +5732,7 @@ void Application::render() {
                         gameHandler->runInterfaceCommand("GameMenuFrame:Hide() ChatFrame_OpenChat(\"\")");
                     };
                     static const bool probe = envFlagEnabled("WOWEE_VR_UI_PROBE") && std::getenv("WOWEE_VR_WRIST_CAPTURE");
-                    if (probe && xr::system().fakeHeadset() && menu && gameHandler->isInWorld()) {
+                    if (chatButton && probe && xr::system().fakeHeadset() && menu && gameHandler->isInWorld()) {
                         static const double start = ImGui::GetTime();
                         static int step = 0;
                         const double t = ImGui::GetTime() - start;
@@ -5747,15 +5784,18 @@ void Application::render() {
                         }
                         menu = widgets.get(menuId);
                     }
-                    static const bool logged = [] { LOG_INFO("VR chat: pointer guard active"); return true; }();
-                    (void)logged;
+                    if (chatButton) {
+                        static const bool logged = [] { LOG_INFO("VR chat: pointer guard active"); return true; }();
+                        (void)logged;
+                    }
                     if (menu && menu->visible && menu->rectW > 0 && menu->rectH > 0) {
                         const float scale = widgets.uiScale();
-                        const float width = std::max(150.0f, menu->rectW * scale * 0.78f);
+                        const float width = std::max(inspect ? 230.0f : 150.0f, menu->rectW * scale * 0.78f);
                         const float x = (menu->left + menu->rectW * 0.5f) * scale;
-                        const float y = std::min(io.DisplaySize.y - 58.0f, io.DisplaySize.y - menu->bottom * scale + 8);
+                        const float height = inspect && chatButton ? 92.0f : 52.0f;
+                        const float y = std::min(io.DisplaySize.y - height - 6, io.DisplaySize.y - menu->bottom * scale + 8);
                         ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always, ImVec2(0.5f, 0));
-                        ImGui::SetNextWindowSize(ImVec2(width, 52));
+                        ImGui::SetNextWindowSize(ImVec2(width, height));
                         const bool visible = ImGui::Begin("##VRChatCommand", nullptr, ImGuiWindowFlags_NoDecoration |
                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
                         // Button activates on release. FrameXML already processed this frame's pointer.
@@ -5766,11 +5806,20 @@ void Application::render() {
                         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f);
                         const char* locale = std::getenv("WOWEE_LOCALE");
                         const bool russian = locale && std::string_view(locale) == "ruRU";
-                        const bool open = visible && ImGui::Button(russian ? "Чат" : "Chat", ImVec2(-1, -1));
+                        const bool open = visible && chatButton &&
+                            ImGui::Button(russian ? "Чат" : "Chat", ImVec2(-1, inspect ? 36 : -1));
+                        const char* caption = targetPanel.selection.details
+                            ? (russian ? "Свернуть цель" : "Compact target")
+                            : (russian ? "Подробности цели" : "Target details");
+                        const bool toggle = visible && inspect && ImGui::Button(caption, ImVec2(-1, -1));
                         ImGui::PopStyleVar();
                         ImGui::PopStyleColor(4);
                         ImGui::End();
                         if (open) openChat();
+                        if (toggle) {
+                            targetPanel.selection.details = targetPanel.selection.details ? 0 : combatDisplay.target;
+                            gameHandler->runInterfaceCommand("GameMenuFrame:Hide()");
+                        }
                     }
                 }
                 // The headset shows the action bar and the target frame again

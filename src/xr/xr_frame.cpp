@@ -2,6 +2,7 @@
 // stereo frame is copied into, and the panel the window is shown on.
 
 #include "xr/xr_system.hpp"
+#include "xr/xr_target_ui.hpp"
 #include "core/env_flag.hpp"
 
 #include "core/logger.hpp"
@@ -690,6 +691,8 @@ bool XrSystem::panelCrop(const glm::vec4& r, const glm::vec2& window, XrRect2Di&
 bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrExtent2Df& size,
                              XrRect2Di& crop) const {
     if (!handPanels_ || !frame_ || which > 2 || handPanelWindow_.x <= 0.0f || handPanelWindow_.y <= 0.0f) return false;
+    // Shared by submission and ray picking: no invisible target over the action bar.
+    if (which == 1 && combat::singleTarget()) return false;
     const FrameData& f = *frame_;
     space = which == 2 ? pointingHandSpace() : offHandSpace();
     if (space == XR_NULL_HANDLE || f.panelExtent.width == 0 || f.panelExtent.height == 0) return false;
