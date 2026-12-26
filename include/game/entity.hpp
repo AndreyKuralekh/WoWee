@@ -123,6 +123,7 @@ public:
         usePathMode_ = false;
         activeSpline_.reset();
         path_.reset();
+        course_.reset();
     }
 
     // Movement along the server's own path, by the clock ----------------------
@@ -130,23 +131,15 @@ public:
     /// Go along `path`. From where the unit is drawn it is brought onto the
     /// path in a moment; from further than a slip could put it, at once.
     void followPath(UnitPath path, const PathFacing& facing, double now) {
-        constexpr float kSlip = 6.0f;           // yards
-        constexpr float kCatchUpSpeed = 8.0f;   // yards a second, over the path's own
-        const glm::vec3 drawn(x, y, z);
         // Stepping to the end of it, and a little past: it is sent a turn on
         // the spot between two paths, too, and does not stop for that.
         const bool goes = path.length() > 0.02f;
         const double strideUntil = goes ? path.endsAt() + kBetweenPaths
                                         : path_ && isStriding() ? now + kBetweenPaths : 0.0;
-        path_.emplace(FollowedPath{.path = std::move(path), .facing = facing, .strideUntil = strideUntil});
-        const UnitPath::Place place = path_->path.at(now);
-        const glm::vec3 slip = drawn - place.position;
-        const float distance = glm::length(slip);
-        if (distance > 0.001f && distance <= kSlip) {
-            path_->slip = slip;
-            path_->slipFrom = now;
-            path_->slipFor = std::clamp(distance / kCatchUpSpeed, 0.1f, 0.5f);
-        }
+        catchUp(now);
+        const Slip slip(glm::vec3(x, y, z) - path.at(now).position, now);
+        path_.emplace(FollowedPath{.path = std::move(path), .facing = facing, .slip = slip, .strideUntil = strideUntil});
+        course_.reset();
         isMoving_ = true;
         usePathMode_ = false;
         activeSpline_.reset();
@@ -160,15 +153,48 @@ public:
 
     [[nodiscard]] bool followsPath() const { return path_.has_value(); }
 
+    /// Go on as a player's client last said it does.
+    void setCourse(const UnitCourse& course, double now) {
+        catchUp(now);
+        const UnitCourse::Place place = course.where(now);
+        // Slower than a path's: every turn it takes is a small slip, and one
+        // made up as fast as it runs would have it stop.
+        constexpr float kCatchUpSpeed = 2.5f;
+        course_.emplace(HeldCourse{.course = course,
+                                   .slip = Slip(glm::vec3(x, y, z) - place.position, now, kCatchUpSpeed)});
+        orientation = place.yaw;
+        path_.reset();
+        isMoving_ = true;
+        usePathMode_ = false;
+        activeSpline_.reset();
+        updateCourse(now);
+    }
+
+    [[nodiscard]] bool holdsCourse() const { return course_.has_value(); }
+
+    void updateCourse(double now) {
+        if (!course_) return;
+        const UnitCourse& course = course_->course;
+        const UnitCourse::Place place = course.where(now);
+        const glm::vec3 at = place.position + course_->slip.left(now);
+        x = at.x; y = at.y; z = at.z;
+        const bool under = now < course.endsAt();
+        if (course.turning != 0.0f && under) orientation = place.yaw;
+        course_->goes = course.goes() && under;
+        if (course_->settled) {
+            course_.reset();
+            isMoving_ = false;
+        } else {
+            course_->settled = !under || (!course.goes() && course.turning == 0.0f && course_->slip.over(now));
+        }
+    }
+
     /// Answers whom to turn to, when it has just arrived and is to face a
     /// unit; 0 otherwise.
     uint64_t updatePath(double now) {
         if (!path_) return 0;
         const UnitPath::Place place = path_->path.at(now);
-        glm::vec3 at = place.position;
-        const float slipLeft = path_->slipFor > 0.0f
-            ? 1.0f - static_cast<float>((now - path_->slipFrom) / path_->slipFor) : 0.0f;
-        if (slipLeft > 0.0f) at += path_->slip * std::min(slipLeft, 1.0f);
+        const glm::vec3 at = place.position + path_->slip.left(now);
         x = at.x; y = at.y; z = at.z;
         const PathFacing& facing = path_->facing;
         if (!place.arrived) {
@@ -191,7 +217,7 @@ public:
             path_.reset();
             isMoving_ = false;
         } else {
-            path_->settled = slipLeft <= 0.0f && !path_->striding;
+            path_->settled = path_->slip.over(now) && !path_->striding;
         }
         return turnTo;
     }
@@ -249,6 +275,7 @@ public:
             keys[i].position = {path[i][0], path[i][1], path[i][2]};
         }
         path_.reset();
+        course_.reset();
         activeSpline_.emplace(std::move(keys), /*timeClosed=*/false);
         splineDurationMs_ = durationMs;
 
@@ -279,6 +306,7 @@ public:
         usePathMode_ = false;
         activeSpline_.reset();
         path_.reset();
+        course_.reset();
         if (durationSec <= 0.0f) {
             setPosition(destX, destY, destZ, destO);
             return;
@@ -332,7 +360,7 @@ public:
     }
 
     void updateMovement(float deltaTime) {
-        if (!isMoving_ || path_) return;
+        if (!isMoving_ || path_ || course_) return;
         moveElapsed_ += deltaTime;
         if (moveElapsed_ < moveDuration_) {
             if (usePathMode_ && activeSpline_) {
@@ -375,20 +403,21 @@ public:
     /// so animations (Run/Walk) should use this to avoid "running in place" after arrival.
     [[nodiscard]] bool isActivelyMoving() const {
         if (path_) return !path_->arrived;
+        if (course_) return course_->goes;
         return isMoving_ && moveElapsed_ < moveDuration_;
     }
 
     /// Past the end of an interpolation and drifting on at its last speed. It
     /// is drawn at the end then; a path never drifts.
-    [[nodiscard]] bool isOverrun() const { return !path_ && isMoving_ && !isActivelyMoving(); }
+    [[nodiscard]] bool isOverrun() const { return !path_ && !course_ && isMoving_ && !isActivelyMoving(); }
 
     // Returns the latest server-authoritative position: destination if moving, current if not.
     // Unlike getX/Y/Z (which only update via updateMovement), this always reflects the
     // last known server position regardless of distance culling.
     // On a path of the server's, where it is on it now.
-    [[nodiscard]] float getLatestX() const { return isMoving_ && !path_ ? moveEndX_ : x; }
-    [[nodiscard]] float getLatestY() const { return isMoving_ && !path_ ? moveEndY_ : y; }
-    [[nodiscard]] float getLatestZ() const { return isMoving_ && !path_ ? moveEndZ_ : z; }
+    [[nodiscard]] float getLatestX() const { return isMoving_ && !path_ && !course_ ? moveEndX_ : x; }
+    [[nodiscard]] float getLatestY() const { return isMoving_ && !path_ && !course_ ? moveEndY_ : y; }
+    [[nodiscard]] float getLatestZ() const { return isMoving_ && !path_ && !course_ ? moveEndZ_ : z; }
 
     // Object type
     [[nodiscard]] ObjectType getType() const { return type; }
@@ -441,18 +470,53 @@ protected:
     uint32_t splineDurationMs_ = 0;
 
     static constexpr double kBetweenPaths = 0.2;  // seconds; the gaps are under 0.1
+    /// To where it would be drawn now, before it is sent another way: from
+    /// where it was a frame ago it would stand still for this one.
+    void catchUp(double now) {
+        if (path_) updatePath(now);
+        else if (course_) updateCourse(now);
+    }
+
+    /// From where it should be to where it was drawn: made up in a moment, or
+    /// none at all from further than a slip.
+    class Slip {
+    public:
+        Slip() = default;
+        /// `catchUpSpeed` is over its own, in yards a second.
+        Slip(const glm::vec3& slip, double now, float catchUpSpeed = 8.0f) : from_(now) {
+            constexpr float kSlip = 6.0f;  // yards
+            const float distance = glm::length(slip);
+            if (distance <= 0.001f || distance > kSlip) return;
+            slip_ = slip;
+            for_ = std::clamp(distance / catchUpSpeed, 0.1f, 0.5f);
+        }
+        [[nodiscard]] bool over(double now) const { return now - from_ >= for_; }
+        [[nodiscard]] glm::vec3 left(double now) const {
+            if (over(now)) return glm::vec3(0.0f);
+            return slip_ * std::min(1.0f - static_cast<float>((now - from_) / for_), 1.0f);
+        }
+    private:
+        glm::vec3 slip_{0.0f};
+        double from_ = 0.0;
+        float for_ = 0.0f;
+    };
     struct FollowedPath {
         UnitPath path;
         PathFacing facing;
-        glm::vec3 slip{0.0f};      // from the path to where it was drawn
-        double slipFrom = 0.0;
-        float slipFor = 0.0f;
+        Slip slip;
         bool arrived = false;
         bool striding = false;
         double strideUntil = 0.0;
         bool settled = false;
     };
     std::optional<FollowedPath> path_;
+    struct HeldCourse {
+        UnitCourse course;
+        Slip slip;
+        bool goes = false;
+        bool settled = false;
+    };
+    std::optional<HeldCourse> course_;
     std::optional<float> bodyYaw_;
 };
 

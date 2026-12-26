@@ -108,6 +108,40 @@ private:
     bool loops_;
 };
 
+/// How a player goes on from the last its client said: straight ahead, or
+/// round while it turns, at the speed it had. Its client says it again every
+/// half second and at every change, so between two of them this is where it is.
+struct UnitCourse {
+    /// Longer than two of its messages apart. Unheard of for more, it stands.
+    static constexpr double kLongest = 1.2;
+
+    glm::vec3 position{0.0f};
+    float yaw = 0.0f;           // canonical
+    float ahead = 0.0f;         // yards a second, backwards below zero
+    float left = 0.0f;
+    float up = 0.0f;
+    float turning = 0.0f;       // radians a second, to the left
+    double at = 0.0;            // when it was there, on pathClock
+
+    struct Place { glm::vec3 position{0.0f}; float yaw = 0.0f; };
+
+    [[nodiscard]] bool goes() const { return ahead != 0.0f || left != 0.0f || up != 0.0f; }
+    [[nodiscard]] double endsAt() const { return at + kLongest; }
+    [[nodiscard]] Place where(double now) const {
+        const float t = static_cast<float>(std::clamp(now - at, 0.0, kLongest));
+        // Canonical yaw runs clockwise on x and y: ahead is (cos, -sin).
+        const float sin0 = std::sin(yaw), cos0 = std::cos(yaw);
+        const float yawNow = yaw + turning * t;
+        glm::vec2 forward(cos0 * t, -sin0 * t);   // ahead, summed over the way
+        if (std::abs(turning) > 1e-3f) {
+            forward = {(std::sin(yawNow) - sin0) / turning, (std::cos(yawNow) - cos0) / turning};
+        }
+        const glm::vec2 sideways(forward.y, -forward.x);  // a quarter turn on
+        const glm::vec2 way = forward * ahead + sideways * left;
+        return {.position = position + glm::vec3(way, up * t), .yaw = yawNow};
+    }
+};
+
 /// How a unit stands on a path and at its end.
 struct PathFacing {
     enum class On { Heading, Backwards, Fixed };

@@ -163,8 +163,13 @@ void MovementHandler::registerOpcodes(DispatchTable& table) {
                 this->*member = speed;
             else if (std::isfinite(speed) && speed > 0.01f && speed < 200.0f) {
                 // Another unit's: told a walk from a run by (walksSplinePath).
+                if      (member == &MovementHandler::serverRunSpeed_)      otherPlayerSpeeds_[guid].run = speed;
+                else if (member == &MovementHandler::serverRunBackSpeed_)  otherPlayerSpeeds_[guid].runBack = speed;
+                else if (member == &MovementHandler::serverWalkSpeed_)     otherPlayerSpeeds_[guid].walk = speed;
+                else if (member == &MovementHandler::serverSwimSpeed_)     otherPlayerSpeeds_[guid].swim = speed;
+                else if (member == &MovementHandler::serverSwimBackSpeed_) otherPlayerSpeeds_[guid].swimBack = speed;
                 auto entity = owner_.getEntityManager().getEntity(guid);
-                if (!entity || entity->getType() != ObjectType::UNIT) return;
+                if (!entity || !entity->isUnit()) return;
                 auto unit = std::static_pointer_cast<Unit>(entity);
                 if (member == &MovementHandler::serverRunSpeed_) unit->setRunSpeed(speed);
                 else if (member == &MovementHandler::serverWalkSpeed_) unit->setWalkSpeed(speed);
@@ -1240,8 +1245,16 @@ void MovementHandler::handleMoveSetSpeed(network::Packet& packet) {
     float speed = packet.readFloat();
     if (!std::isfinite(speed) || speed <= 0.01f || speed > 200.0f) return;
 
-    if (moverGuid != owner_.getPlayerGuid()) return;
     const uint16_t wireOp = packet.getOpcode();
+    if (moverGuid != owner_.getPlayerGuid()) {
+        UnitSpeeds& theirs = otherPlayerSpeeds_[moverGuid];
+        if      (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_RUN_SPEED))       theirs.run = speed;
+        else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_RUN_BACK_SPEED))  theirs.runBack = speed;
+        else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_WALK_SPEED))      theirs.walk = speed;
+        else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_SWIM_SPEED))      theirs.swim = speed;
+        else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_SWIM_BACK_SPEED)) theirs.swimBack = speed;
+        return;
+    }
     if      (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_RUN_SPEED))        serverRunSpeed_      = speed;
     else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_RUN_BACK_SPEED))   serverRunBackSpeed_  = speed;
     else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_WALK_SPEED))       serverWalkSpeed_     = speed;
@@ -1249,6 +1262,24 @@ void MovementHandler::handleMoveSetSpeed(network::Packet& packet) {
     else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_SWIM_BACK_SPEED))  serverSwimBackSpeed_ = speed;
     else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_FLIGHT_SPEED))     serverFlightSpeed_   = speed;
     else if (wireOp == wireOpcode(Opcode::MSG_MOVE_SET_FLIGHT_BACK_SPEED))serverFlightBackSpeed_= speed;
+}
+
+void MovementHandler::readPitchAndJump(network::Packet& packet, MovementInfo& info) {
+    constexpr uint32_t kPitched = static_cast<uint32_t>(MovementFlags::SWIMMING) | static_cast<uint32_t>(MovementFlags::FLYING);
+    constexpr uint16_t kAlwaysPitched = 0x0020;
+    if ((info.flags & kPitched) || (info.flags2 & kAlwaysPitched)) {
+        if (!packet.hasRemaining(4)) return;
+        info.pitch = packet.readFloat();
+        if (!std::isfinite(info.pitch)) info.pitch = 0.0f;
+    }
+    if (!packet.hasRemaining(4)) return;
+    info.fallTime = packet.readUInt32();
+    if (!(info.flags & static_cast<uint32_t>(MovementFlags::FALLING)) || !packet.hasRemaining(16)) return;
+    info.jumpVelocity = packet.readFloat();
+    info.jumpSinAngle = packet.readFloat();
+    info.jumpCosAngle = packet.readFloat();
+    info.jumpXYSpeed = packet.readFloat();
+    if (!(info.jumpXYSpeed >= 0.0f && info.jumpXYSpeed < 100.0f)) info.jumpXYSpeed = 0.0f;
 }
 
 void MovementHandler::handleOtherPlayerMovement(network::Packet& packet) {
@@ -1277,6 +1308,7 @@ void MovementHandler::handleOtherPlayerMovement(network::Packet& packet) {
 
     const uint32_t wireTransportFlag = owner_.getPacketParsers() ? owner_.getPacketParsers()->wireOnTransportFlag() : 0x00000200;
     const bool onTransport = (info.flags & wireTransportFlag) != 0;
+    const uint32_t wireFlags = info.flags;
     uint64_t transportGuid = 0;
     float tLocalX = 0, tLocalY = 0, tLocalZ = 0, tLocalO = 0;
     if (onTransport) {
@@ -1313,6 +1345,31 @@ void MovementHandler::handleOtherPlayerMovement(network::Packet& packet) {
         canonical = worldPos;
     } else if (!onTransport) {
         owner_.clearTransportAttachment(moverGuid);
+    }
+
+    if (entity->isUnit() && isActiveExpansion("wotlk") && GameHandler::foreseesPlayers()) {
+        constexpr uint32_t kSplineEnabled = 0x08000000;
+        const bool onPath = (info.flags & kSplineEnabled) && entity->followsPath();
+        const bool flies = (info.flags & static_cast<uint32_t>(MovementFlags::FLYING)) != 0;
+        if (onPath || (!onTransport && !flies)) {
+            // What the server moves itself is where its path says.
+            if (!onPath) {
+                readPitchAndJump(packet, info);
+                const double sentAt = otherPlayerClocks_[moverGuid].sentAt(info.time, owner_.packetReceivedAt());
+                if (info.flags & kSplineEnabled) info.flags = 0;
+                const UnitCourse course = unitCourseFrom(info, otherPlayerSpeeds_[moverGuid], canonical, canYaw, sentAt);
+                entity->setCourse(course, pathClock());
+                if (entity->getType() == ObjectType::UNIT && owner_.creatureMoveCallbackRef()) {
+                    owner_.creatureMoveCallbackRef()(moverGuid, canonical.x, canonical.y, canonical.z,
+                                                     course.goes() ? 500u : 0u);
+                }
+                if (owner_.unitAnimHintCallbackRef() && packet.getOpcode() == wireOpcode(Opcode::MSG_MOVE_JUMP)) {
+                    owner_.unitAnimHintCallbackRef()(moverGuid, 38u);
+                }
+            }
+            if (owner_.unitMoveFlagsCallbackRef()) owner_.unitMoveFlagsCallbackRef()(moverGuid, wireFlags, ~0u);
+            return;
+        }
     }
 
     uint32_t durationMs = 120;
@@ -2346,6 +2403,8 @@ void MovementHandler::handleNewWorld(network::Packet& packet) {
     owner_.otherPlayerVisibleItemEntriesRef().clear();
     owner_.otherPlayerVisibleDirtyRef().clear();
     otherPlayerMoveTimeMs_.clear();
+    otherPlayerClocks_.clear();
+    otherPlayerSpeeds_.clear();
     if (owner_.getSpellHandler()) owner_.getSpellHandler()->clearUnitCastStates();
     owner_.unitAurasCacheRef().clear();
     if (owner_.getSpellHandler()) owner_.getSpellHandler()->clearUnitAurasCache();

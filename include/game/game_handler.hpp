@@ -3834,6 +3834,9 @@ public:
     /// Units go along the server's paths by the clock, from wherever on them
     /// they come into view. WOWEE_NPC_PATHS=0 is the way it was before.
     [[nodiscard]] static bool followsServerPaths();
+    /// Other players go on between their messages as they last said, rather
+    /// than half a second behind them. WOWEE_PLAYER_PREDICTION=0 is that.
+    [[nodiscard]] static bool foreseesPlayers();
     auto& creatureSpawnCallbackRef() { return creatureSpawnCallback_; }
     auto& emoteAnimCallbackRef() { return emoteAnimCallback_; }
     auto& gameObjectDespawnCallbackRef() { return gameObjectDespawnCallback_; }

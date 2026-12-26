@@ -2681,6 +2681,17 @@ void EntityController::handleCreateObject(const UpdateBlock& block, bool& newIte
         updateNonPlayerTransportAttachment(block, entity, block.objectType);
     }
     const float onItsWay = block.hasMovement ? joinServerPath(block, *entity) : 0.0f;
+    if (block.hasMovement && block.runSpeed > 0.0f && entity->isUnit() && block.guid != owner_.getPlayerGuid()) {
+        if (entity->getType() == ObjectType::PLAYER) {
+            auto& unit = static_cast<Unit&>(*entity);  // a creature's are set below
+            unit.setWalkSpeed(block.walkSpeed);
+            unit.setRunSpeed(block.runSpeed);
+        }
+        if (auto* movement = owner_.getMovementHandler()) {
+            movement->setOtherSpeeds(block.guid, {.walk = block.walkSpeed, .run = block.runSpeed, .runBack = block.runBackSpeed,
+                                                  .swim = block.swimSpeed, .swimBack = block.swimBackSpeed});
+        }
+    }
 
     // Set fields
     for (const auto& field : block.fields) {

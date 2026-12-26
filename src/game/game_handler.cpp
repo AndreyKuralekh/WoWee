@@ -543,11 +543,18 @@ for (const auto& [guid, entity] : entityController_->getEntityManager().getEntit
                 if (std::abs(dx) > 0.01f || std::abs(dy) > 0.01f) entity->setOrientation(std::atan2(-dy, dx));
             }
         }
+    } else if (entity->holdsCourse()) {
+        entity->updateCourse(now);
     } else {
         entity->updateMovement(deltaTime);
     }
     entity->turnBody(sinceLast);
 }
+}
+
+bool GameHandler::foreseesPlayers() {
+    static const bool on = core::envFlagEnabled("WOWEE_PLAYER_PREDICTION", true);
+    return on && followsServerPaths();
 }
 
 bool GameHandler::followsServerPaths() {

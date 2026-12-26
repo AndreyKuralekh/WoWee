@@ -1,6 +1,7 @@
 #pragma once
 
 #include "game/world_packets.hpp"
+#include "game/unit_course.hpp"
 #include "core/coordinates.hpp"
 #include "game/opcode_table.hpp"
 #include "network/packet.hpp"
@@ -222,6 +223,8 @@ public:
     [[nodiscard]] uint64_t getTaxiNpcGuid() const { return taxiNpcGuid_; }
 
     // Other-player movement timing (for cleanup on despawn etc.)
+    /// How fast another unit goes, as it came into view.
+    void setOtherSpeeds(uint64_t guid, const UnitSpeeds& speeds) { otherPlayerSpeeds_[guid] = speeds; }
     std::unordered_map<uint64_t, uint32_t>& otherPlayerMoveTimeMsRef() { return otherPlayerMoveTimeMs_; }
     std::unordered_map<uint64_t, float>& otherPlayerSmoothedIntervalMsRef() { return otherPlayerSmoothedIntervalMs_; }
 
@@ -238,6 +241,8 @@ private:
     void followServerPath(const MonsterMoveData& data, Entity& entity);
     void handleMonsterMoveTransport(network::Packet& packet);
     void handleOtherPlayerMovement(network::Packet& packet);
+    /// The rest of a WotLK movement block, past the transport.
+    static void readPitchAndJump(network::Packet& packet, MovementInfo& info);
     void handleMoveSetSpeed(network::Packet& packet);
     void handleForceRunSpeedChange(network::Packet& packet);
     network::Packet buildForceAck(Opcode ackOpcode, uint32_t counter);
@@ -334,6 +339,8 @@ private:
 
     // Other-player movement smoothing
     std::unordered_map<uint64_t, uint32_t> otherPlayerMoveTimeMs_;
+    std::unordered_map<uint64_t, SenderClock> otherPlayerClocks_;
+    std::unordered_map<uint64_t, UnitSpeeds> otherPlayerSpeeds_;
     std::unordered_map<uint64_t, float>    otherPlayerSmoothedIntervalMs_;
 
     // --- Taxi / Flight Path state ---

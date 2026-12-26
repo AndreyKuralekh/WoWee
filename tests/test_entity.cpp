@@ -1,6 +1,7 @@
 // Entity, Unit, Player, GameObject, EntityManager tests
 #include <catch_amalgamated.hpp>
 #include "game/entity.hpp"
+#include "game/unit_course.hpp"
 #include <algorithm>
 #include <memory>
 
@@ -404,4 +405,100 @@ TEST_CASE("the body turns to the new way over a few frames, the short way round"
     CHECK(e.getBodyOrientation() > 3.0f);
     for (int i = 0; i < 72; ++i) e.turnBody(1.0f / 72);
     CHECK(e.getBodyOrientation() == -3.0f);
+}
+
+// ── Other players, between two of their messages ────────────────────
+
+namespace {
+MovementInfo said(MovementFlags a, MovementFlags b = MovementFlags::NONE) {
+    MovementInfo info{};
+    info.flags = static_cast<uint32_t>(a) | static_cast<uint32_t>(b);
+    return info;
+}
+UnitCourse course(const MovementInfo& info, float yaw = 0.0f) {
+    return unitCourseFrom(info, {}, glm::vec3(0.0f), yaw, kStart);
+}
+}
+
+TEST_CASE("a runner goes on at its speed, whichever way it steps", "[unitcourse]") {
+    CHECK(course(said(MovementFlags::FORWARD)).where(kStart + 0.5).position.x == Catch::Approx(3.5f));
+    // Canonical y is north turned over: facing a quarter left is down it.
+    const auto north = course(said(MovementFlags::FORWARD), 1.5707963f).where(kStart + 0.5).position;
+    CHECK(std::abs(north.x) < 0.001f);
+    CHECK(north.y == Catch::Approx(-3.5f));
+    const auto left = course(said(MovementFlags::STRAFE_LEFT)).where(kStart + 0.5).position;
+    CHECK(left.y == Catch::Approx(-3.5f));
+    CHECK(course(said(MovementFlags::BACKWARD)).where(kStart + 1).position.x == Catch::Approx(-4.5f));
+    CHECK(course(said(MovementFlags::FORWARD, MovementFlags::WALKING)).where(kStart + 1).position.x == Catch::Approx(2.5f));
+    const auto both = course(said(MovementFlags::FORWARD, MovementFlags::STRAFE_LEFT)).where(kStart + 1).position;
+    CHECK(glm::length(both) == Catch::Approx(7.0f));  // no faster for two keys
+    CHECK_FALSE(course(said(MovementFlags::FORWARD, MovementFlags::ROOT)).goes());
+}
+
+TEST_CASE("a turn on the run is an arc", "[unitcourse]") {
+    const auto c = course(said(MovementFlags::FORWARD, MovementFlags::TURN_LEFT));
+    glm::vec2 p(0.0f);
+    for (int i = 0; i < 1000; ++i) {
+        const float yaw = 3.14159265f * (i + 0.5f) / 1000.0f;
+        p += glm::vec2(std::cos(yaw), -std::sin(yaw)) * 0.007f;
+    }
+    const auto place = c.where(kStart + 1);
+    CHECK(glm::distance(glm::vec2(place.position), p) < 0.01f);
+    CHECK(place.yaw == Catch::Approx(3.14159f));
+}
+
+TEST_CASE("in the air and in the water", "[unitcourse]") {
+    auto jump = said(MovementFlags::FORWARD, MovementFlags::FALLING);
+    jump.jumpXYSpeed = 5.0f;
+    CHECK(course(jump).where(kStart + 1).position.x == Catch::Approx(5.0f));
+    auto dive = said(MovementFlags::FORWARD, MovementFlags::SWIMMING);
+    dive.pitch = -1.5707963f;
+    const auto down = course(dive).where(kStart + 1).position;
+    CHECK(down.z == Catch::Approx(-4.722222f));
+    CHECK(std::abs(down.x) < 0.001f);
+}
+
+TEST_CASE("a player unheard of stops, and one that stopped is let go", "[unitcourse]") {
+    Player e(1);
+    e.setCourse(course(said(MovementFlags::FORWARD)), kStart);
+    CHECK(e.isStriding());
+    e.updateCourse(kStart + 1.0);
+    CHECK(e.getX() == Catch::Approx(7.0f));
+    CHECK(e.getLatestX() == Catch::Approx(7.0f));
+    e.updateCourse(kStart + 5.0);
+    CHECK_FALSE(e.isStriding());
+    CHECK(e.getX() == Catch::Approx(7.0f * static_cast<float>(UnitCourse::kLongest)));
+    e.updateCourse(kStart + 5.1);
+    CHECK_FALSE(e.holdsCourse());
+
+    e.setPosition(0.5f, 0, 0, 0);
+    e.setCourse(course(said(MovementFlags::NONE), 1.0f), kStart);
+    CHECK_FALSE(e.isStriding());
+    CHECK(e.getX() == Catch::Approx(0.5f));  // eased back, not thrown
+    e.updateCourse(kStart + 1.0);
+    e.setOrientation(2.0f);
+    e.updateCourse(kStart + 1.1);
+    CHECK(e.getX() == 0.0f);
+    CHECK(e.getOrientation() == 2.0f);
+}
+
+TEST_CASE("another message does not hold a runner for a frame", "[unitcourse]") {
+    Player e(1);
+    e.setCourse(course(said(MovementFlags::FORWARD)), kStart);
+    e.updateCourse(kStart + 0.49);
+    auto next = course(said(MovementFlags::FORWARD));
+    next.position.x = 3.0f;  // half a yard short of where it was thought
+    next.at = kStart + 0.5;
+    e.setCourse(next, kStart + 0.5);
+    CHECK(e.getX() == Catch::Approx(3.5f));
+    e.updateCourse(kStart + 1.0);
+    CHECK(e.getX() == Catch::Approx(6.5f));
+}
+
+TEST_CASE("a message late by chance is dated by its sender", "[unitcourse]") {
+    SenderClock clock;
+    CHECK(clock.sentAt(1000, 50.0) == Catch::Approx(50.0));
+    CHECK(clock.sentAt(1500, 50.56) == Catch::Approx(50.502));
+    CHECK(clock.sentAt(2000, 50.98) == Catch::Approx(50.98));   // quicker than ever
+    CHECK(clock.sentAt(900000, 51.5) == Catch::Approx(51.5));  // another clock
 }
