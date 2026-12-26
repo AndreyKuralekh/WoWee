@@ -151,6 +151,16 @@ std::string castFailureMessage(const GameHandler& owner, uint32_t spellId,
         return "Requires a crafting tool you don't have (blacksmith hammer, mining pick, ...).";
     }
 
+    // The server's own reasons, a number each; the interface has the words. A
+    // few it keeps under a name with _NONE after it.
+    if (result == kCastResultCustomError && miscArg != 0) {
+        const std::string name = "SPELL_FAILED_CUSTOM_ERROR_" + std::to_string(miscArg);
+        std::string text = owner.interfaceText(name);
+        if (text.empty()) text = owner.interfaceText(name + "_NONE");
+        LOG_INFO("Cast refused for reason ", miscArg, ": ", text.empty() ? "no words for it" : text);
+        if (!text.empty()) return text;
+    }
+
     // "Target aurastate" (111) means the target isn't in the state the ability needs.
     // Translate the spell's required Spell.dbc TargetAuraState into actionable text -
     // Execute and Hammer of Wrath want a low-health target, etc.

@@ -1231,7 +1231,8 @@ bool CastFailedParser::parse(network::Packet& packet, CastFailedData& data) {
     // Spell-focus and totem failures append ids naming the missing
     // station/tool so the client can surface them.
     readCastResultArgs(packet, data.result, data.miscArg, data.miscArg2);
-    LOG_INFO("Cast failed: spell=", data.spellId, " result=", static_cast<int>(data.result));
+    LOG_INFO("Cast failed: spell=", data.spellId, " result=", static_cast<int>(data.result),
+             " arg=", data.miscArg);
     return true;
 }
 

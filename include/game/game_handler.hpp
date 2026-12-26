@@ -2962,6 +2962,9 @@ public:
     /// language it is in; empty when it has none.
     using InterfaceTextCallback = std::function<std::string(const char* name)>;
     void setInterfaceTextCallback(InterfaceTextCallback cb) { interfaceTextCallback_ = std::move(cb); }
+    [[nodiscard]] std::string interfaceText(const std::string& name) const {
+        return interfaceTextCallback_ ? interfaceTextCallback_(name.c_str()) : std::string();
+    }
     void addUIError(const std::string& msg) {
         if (uiErrorCallback_) uiErrorCallback_(msg);
         fireAddonEvent("UI_ERROR_MESSAGE", {msg});

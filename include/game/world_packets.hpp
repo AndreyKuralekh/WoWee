@@ -2231,9 +2231,12 @@ public:
 //  - totems / totem-category: up to two ids naming the missing crafting tool -
 //    item ids for totems, TotemCategory.dbc ids (Blacksmith Hammer, Mining
 //    Pick, ...) for totem-category.
+//  - custom error: one number, whose words the interface has as
+//    SPELL_FAILED_CUSTOM_ERROR_<n> (66: level 58 for the Dark Portal's portal).
 inline constexpr uint8_t kCastResultRequiresSpellFocus = 102;
 inline constexpr uint8_t kCastResultTotemCategory = 130;
 inline constexpr uint8_t kCastResultTotems = 131;
+inline constexpr uint8_t kCastResultCustomError = 172;
 
 /// Read the optional trailing ids of a cast failure payload (see above).
 inline void readCastResultArgs(network::Packet& packet, uint8_t result,
@@ -2242,6 +2245,7 @@ inline void readCastResultArgs(network::Packet& packet, uint8_t result,
     arg2 = 0;
     switch (result) {
         case kCastResultRequiresSpellFocus:
+        case kCastResultCustomError:
             if (packet.hasRemaining(4)) arg1 = packet.readUInt32();
             break;
         case kCastResultTotems:
