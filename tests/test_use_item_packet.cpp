@@ -317,3 +317,16 @@ TEST_CASE("A monster chat line cannot skip past the end of its own packet", "[ch
         REQUIRE_FALSE(MessageChatParser::parse(packet, parsed));
     }
 }
+
+TEST_CASE("A cast refused for the server's own reason keeps its number", "[cast_failed]") {
+    wowee::network::Packet p(1);
+    p.writeUInt32(66);   // level 58 for the portal to the Blasted Lands
+    uint32_t arg = 0, arg2 = 0;
+    wowee::game::readCastResultArgs(p, wowee::game::kCastResultCustomError, arg, arg2);
+    CHECK(arg == 66);
+    CHECK(arg2 == 0);
+
+    wowee::network::Packet cut(1);
+    wowee::game::readCastResultArgs(cut, wowee::game::kCastResultCustomError, arg, arg2);
+    CHECK(arg == 0);
+}

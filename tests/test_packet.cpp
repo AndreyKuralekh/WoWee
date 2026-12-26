@@ -1,6 +1,5 @@
 // Packet read/write round-trip, packed GUID, bounds checks
 #include <catch_amalgamated.hpp>
-#include "game/world_packets.hpp"
 #include "network/packet.hpp"
 
 #include <string>
@@ -234,17 +233,4 @@ TEST_CASE("Packet sized string, length-prefixed with a terminator", "[packet]") 
         std::string out;
         CHECK_FALSE(q.readSizedString(out));
     }
-}
-
-TEST_CASE("A cast refused for the server's own reason keeps its number", "[packet]") {
-    Packet p(1);
-    p.writeUInt32(66);   // level 58 for the portal to the Blasted Lands
-    uint32_t arg = 0, arg2 = 0;
-    wowee::game::readCastResultArgs(p, wowee::game::kCastResultCustomError, arg, arg2);
-    CHECK(arg == 66);
-    CHECK(arg2 == 0);
-
-    Packet cut(1);
-    wowee::game::readCastResultArgs(cut, wowee::game::kCastResultCustomError, arg, arg2);
-    CHECK(arg == 0);
 }
