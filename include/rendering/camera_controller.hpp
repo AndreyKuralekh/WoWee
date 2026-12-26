@@ -192,10 +192,19 @@ public:
         }
     }
     /// The server has just placed the character at this height (a teleport):
-    /// applyServerStandState holds a seat to it.
+    /// applyServerStandState holds a seat to it, and it is the ground now. The
+    /// floor is looked for near the last ground: a storey further down, from
+    /// the top of the mage tower to the hall under it, that was a ceiling out
+    /// of reach, and the player fell through the hall's own floor.
     void noteServerPlacement(float z) {
         serverPlacedZ_ = z;
         serverPlacedAge_ = 0.0f;
+        lastGroundZ = z;
+        grounded = true;
+        verticalVelocity = 0.0f;
+        noGroundTimer_ = 0.0f;
+        continuousFallTime_ = 0.0f;
+        hasCachedFloor_ = false;
     }
     [[nodiscard]] bool isSeatedInChair() const { return seatedInChair_; }
 

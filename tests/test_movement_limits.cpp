@@ -195,6 +195,21 @@ TEST_CASE("the floor pick anchors where the player actually stands", "[movement]
         CHECK(std::abs(landing - anchor) < std::abs(hallFloor - anchor));
     }
 
+    SECTION("from the top of the mage tower to the hall under it") {
+        // The floors over the hall where the portal sets the player down.
+        const float floors[] = {135.33f, 105.46f, 78.23f, 29.62f};
+        constexpr float feet = 29.6273f;
+        const auto nearest = [&](float anchor) {
+            float best = floors[0];
+            for (float z : floors) if (std::abs(z - anchor) < std::abs(best - anchor)) best = z;
+            return best;
+        };
+        // By the ground of the storey they left it is a ceiling...
+        CHECK(nearest(floorArbitrationAnchor(true, feet, 148.617f)) == Catch::Approx(135.33f));
+        // ...by the height the server gave, the hall's floor.
+        CHECK(nearest(floorArbitrationAnchor(true, feet, 29.63f)) == Catch::Approx(29.62f));
+    }
+
     SECTION("airborne is unchanged") {
         CHECK(floorArbitrationAnchor(false, 5.0f, 10.0f) == Catch::Approx(10.0f));
         CHECK(floorArbitrationAnchor(false, 12.0f, 10.0f) == Catch::Approx(10.0f));
