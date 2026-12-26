@@ -18,10 +18,25 @@ struct TargetTrial {
     unsigned phase = 0;
     ImVec2 cursor{};
     bool aimed = false;
+    unsigned pageStep = 0;
+    bool paging = false;
 
     // Exercise FrameXML and ImGui through the same down/up events as a ray.
     // Only aim at known live button rectangles, never at a fixed screen point.
     void aimAtMenu(const ui::WidgetTree& tree, bool open) {
+        // The disposable profile starts at page 1. Step forwards twice and
+        // back twice through actual arrow clicks before the target trial.
+        if (elapsed >= 6 && elapsed < 13 && !finished && !open && system().fakeHeadset() && twoRowsRequested() &&
+            pageStep < 4 && elapsed >= 6.0 + pageStep * 1.5) {
+            const auto* arrow = tree.findByName(pageStep < 2 ? "ActionBarUpButton" : "ActionBarDownButton");
+            if (!arrow || !arrow->visible) return;
+            const float x = arrow->left + arrow->rectW * 0.5f;
+            const float y = arrow->bottom + arrow->rectH * 0.5f;
+            if (tree.hitTest(x, y) != arrow->id) return;
+            cursor = {x * tree.uiScale(), ImGui::GetIO().DisplaySize.y - y * tree.uiScale()};
+            paging = aimed = true;
+            return;
+        }
         if (!selected || finished || open || (step != 0 && step != 2) ||
             elapsed < (step == 0 ? 19.0 : 24.5)) return;
         const auto* button = tree.findByName("MainMenuMicroButton");
@@ -48,8 +63,14 @@ struct TargetTrial {
         if (phase == 1 && aimed && !finished) io.AddMouseButtonEvent(0, true);
         if (phase == 2) {
             io.AddMouseButtonEvent(0, false);
-            LOG_INFO("VR target trial: release step=", step, " x=", cursor.x, " y=", cursor.y);
-            ++step;
+            if (paging) {
+                LOG_INFO("VR paging trial: release step=", pageStep, " x=", cursor.x, " y=", cursor.y);
+                ++pageStep;
+                paging = false;
+            } else {
+                LOG_INFO("VR target trial: release step=", step, " x=", cursor.x, " y=", cursor.y);
+                ++step;
+            }
         }
         phase = (phase + 1) % 3;
         aimed = false;

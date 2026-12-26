@@ -1092,6 +1092,10 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     float barDistance = 0.0f;
     int windowHit = -1;
     const char* surface = "none";  // what the pointer is on, for the log
+    int actionRow = 0;
+    int nearRow = 0;
+    float nearMm = 12.0f;
+    glm::vec2 nearUv(0.0f);
     if (menuTaken) {
         surface = in.menuRay ? "menu by the other ray" : "menu by the finger";
         onPanel = true;
@@ -1113,8 +1117,22 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             XrRect2Di crop{};
             float distance = 0.0f;
             glm::vec2 uv(0.0f);
-            if (handPanelQuad(which, space, quad, size, crop) && aimRay(space, frameTime(), origin, direction) &&
-                meet(quad, size, distance, uv) && distance < nearest) {
+            if (!handPanelQuad(which, space, quad, size, crop) || !aimRay(space, frameTime(), origin, direction))
+                continue;
+            const bool hit = meet(quad, size, distance, uv);
+            const bool actions = which == 0 || actionRows_.active;
+            // Observe edge misses without extending a hit area into the world.
+            if (debug_ && actions && !hit && distance > 0) {
+                const glm::vec2 outside = uv - glm::clamp(uv, glm::vec2(0), glm::vec2(1));
+                const float mm = 1000 * glm::length(outside * glm::vec2(size.width, size.height));
+                if (mm < nearMm) {
+                    nearMm = mm;
+                    nearRow = static_cast<int>(which) + 1;
+                    nearUv = uv;
+                }
+            }
+            if (hit && distance < nearest) {
+                actionRow = actions ? static_cast<int>(which) + 1 : 0;
                 if (actionRows_.active) {
                     take(distance, actionRows_.row[which].source, handPanelWindow_, uv);
                     surface = which == 0 ? "actions 1-6" : "actions 7-12";
@@ -1184,6 +1202,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         }
     }
 
+    if (!onPanel || windowHit >= 0 || moving) actionRow = 0;
     if (in.pinned && anyHeld && onPanel) {
         // Some twenty pixels of the window: more than a hand shakes on the
         // small wrist panel, less than any drag that means it.
@@ -1232,7 +1251,10 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     // squeezed on an action bar button puts that button in the glowing frame.
     // Either keeps the grip until it is let go.
     const bool pointGrip = button(session_, leftHanded_ ? leftGrip : in.grab);
-    if (pointGrip && !in.gripWasDown && !menuTaken && !in.mouseHeld[1]) {
+    const bool gripPressed = pointGrip && !in.gripWasDown;
+    const char* result = nullptr;
+    int selected = -1;
+    if (gripPressed && !menuTaken && !in.mouseHeld[1]) {
         // Not in the saddle, on a taxi or in a vehicle: no weapon is drawn
         // there, and the grip stays the right button.
         game::GameHandler* game = core::Application::getInstance().getGameHandler();
@@ -1251,17 +1273,26 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         if (drawByReach_ && inWorld && !riding && handAtSheath() && !onSomeone()) {
             sheathToggle_ = true;
             in.gripTaken = true;
+            result = "weapon";
         } else if (onPanel) {
-            for (int i = 0; i < static_cast<int>(actionButtonRects_.size()); ++i) {
-                const glm::vec4& r = actionButtonRects_[static_cast<size_t>(i)];
-                if (r.z > 0.0f && at.x >= r.x && at.x < r.x + r.z && at.y >= r.y && at.y < r.y + r.w) {
-                    loadedSlot_ = i;
-                    if (debug_ && actionRows_.active) LOG_INFO("VR action grip: slot=", i + 1);
-                    in.gripTaken = true;
-                    break;
-                }
+            selected = actionAt(actionButtonRects_, at);
+            if (selected >= 0) {
+                loadedSlot_ = selected;
+                in.gripTaken = true;
+                result = "selected";
             }
         }
+    }
+    if (debug_ && inWorld && gripPressed) {
+        if (!result) result = menuTaken ? "menu" : in.mouseHeld[1] ? "held" :
+                              actionRow ? actionGrid_.miss(at) : nearRow ? "edge" : "outside";
+        const int cell = actionRow ? actionAt(actionGrid_.cells, at) : -1;
+        const bool edge = !actionRow && nearRow && !menuTaken;
+        LOG_INFO("VR action grip: slot=", selected + 1, " page=", actionGrid_.page,
+                 " rows=", actionRows_.active ? 2 : 1, " row=", actionRow, " cell=", cell + 1,
+                 " result=", result, " xy=", at.x, ",", at.y, " surface=", surface,
+                 " nearRow=", edge ? nearRow : 0, " edgeMm=", edge ? nearMm : 0,
+                 " nearUV=", edge ? nearUv.x : 0, ",", edge ? nearUv.y : 0);
     }
     if (!pointGrip) in.gripTaken = false;
     in.gripWasDown = pointGrip;
