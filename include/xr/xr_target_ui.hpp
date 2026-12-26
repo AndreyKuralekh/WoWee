@@ -39,9 +39,11 @@ struct TargetPresentation {
         previous = active ? target : 0;
         if (!active || target != details || !frameAvailable) details = 0;
         if (!active || !target) return view = TargetView::Original;
+        // An open conversation with this unit supersedes a lingering dropdown
+        // (including unrelated menus) and the explicitly expanded portrait.
+        if (speaker == target && !info.encounter) return view = TargetView::Dialog;
         if (details || (same && menuOpen && view == TargetView::Frame && frameAvailable))
             return view = TargetView::Frame;
-        if (speaker == target && !info.encounter) return view = TargetView::Dialog;
         if (info.dead || (!info.encounter && frameAvailable)) return view = TargetView::Frame;
         return view = TargetView::Plate;
     }
