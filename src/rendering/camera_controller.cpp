@@ -3438,6 +3438,12 @@ void CameraController::resetAngles() {
     camera->setRotation(yaw, pitch);
 }
 
+void CameraController::turnTo(float yawDeg) {
+    yaw = yawDeg;
+    facingYaw = yawDeg;
+    if (camera) camera->setRotation(yaw, pitch);
+}
+
 void CameraController::reset() {
     if (!camera) {
         return;

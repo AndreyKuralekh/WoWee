@@ -311,6 +311,10 @@ public:
     void setExternalFollow(bool enabled) { externalFollow_ = enabled; }
     void setExternalMoving(bool moving) { externalMoving_ = moving; }
     void setFacingYaw(float yaw) { facingYaw = yaw; }  // For taxi/scripted movement
+    /// Turn the character and the view with them, as a teleport does. The
+    /// facing alone does not last: whatever steers by the view - a headset, the
+    /// right mouse button - turns the character back to it the next frame.
+    void turnTo(float yawDeg);
     void clearMovementInputs();
     void suppressMovementFor(float seconds) { movementSuppressTimer_ = seconds; }
     void suspendGravityFor(float seconds) { gravitySuspendTimer_ = seconds; }

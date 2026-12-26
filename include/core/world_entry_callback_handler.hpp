@@ -54,6 +54,8 @@ private:
     [[nodiscard]] std::optional<float> sampleBestFloorAt(float x, float y, float probeZ) const;
 
     /// Clear stuck movement state on player
+    /// Turn the character and the view the way the server set the player down.
+    void faceAsPlaced();
     void clearStuckMovement();
 
     /// Dismount and remove the local mount before an unstuck teleport.

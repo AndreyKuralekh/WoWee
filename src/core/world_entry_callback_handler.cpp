@@ -169,6 +169,20 @@ static void precacheNearbyTiles(rendering::TerrainManager* terrainMgr,
 
 // ── callbacks ────────────────────────────────────────────────────
 
+// Stand the way the server set the player down: a portal puts them with their
+// back to it. The renderer owns the facing and writes its own over the server's
+// every frame, so it has to be told. Not for a heading that is ours a moment old
+// (Blink), where the view would only twitch.
+void WorldEntryCallbackHandler::faceAsPlaced() {
+    constexpr float kSameHeadingDeg = 10.0f;
+    const float yawDeg = core::coords::canonicalToCharacterYawDeg(gameHandler_.getMovementInfo().orientation);
+    const float turn = std::remainder(yawDeg - renderer_.getCharacterYaw(), 360.0f);
+    if (std::abs(turn) <= kSameHeadingDeg) return;
+    LOG_INFO("Teleport turns the player ", turn, " degrees, to ", yawDeg);
+    renderer_.setCharacterYaw(yawDeg);
+    if (auto* camera = renderer_.getCameraController()) camera->turnTo(yawDeg);
+}
+
 void WorldEntryCallbackHandler::setupCallbacks() {
     // World entry callback (online mode) - load terrain when entering world
     gameHandler_.setWorldEntryCallback([this](uint32_t mapId, float x, float y, float z, bool isInitialEntry) {
@@ -224,6 +238,8 @@ void WorldEntryCallbackHandler::setupCallbacks() {
             glm::vec3 renderPos = core::coords::canonicalToRender(canonical);
             float teleportDistSq = glm::dot(renderPos - oldPos, renderPos - oldPos);
             bool farTeleport = (teleportDistSq > 500.0f * 500.0f);
+            constexpr float kStepAside = 5.0f;  // to a chair, say: that is no turn
+            if (teleportDistSq > kStepAside * kStepAside) faceAsPlaced();
 
             if (farTeleport) {
                 // Far same-map teleport (hearthstone, etc.): defer full world reload
@@ -276,6 +292,11 @@ void WorldEntryCallbackHandler::setupCallbacks() {
             }
             return;
         }
+
+        // Another map: said now, because the load is a frame away and reads the
+        // heading only then. A ship crossing over keeps the deck underfoot, and
+        // the heading in its message is not one in the world.
+        if (!isInitialEntry && !gameHandler_.hasPendingPlayerTransportWorldTransfer()) faceAsPlaced();
 
         // If a world load is already in progress (re-entrant call from
         // gameHandler->update() processing SMSG_NEW_WORLD during warmup),
