@@ -526,13 +526,12 @@ const double now = pathClock();
 const float sinceLast = lastInterpolationAt_ > 0.0 ? static_cast<float>(now - lastInterpolationAt_) : 0.0f;
 lastInterpolationAt_ = now;
 for (const auto& [guid, entity] : entityController_->getEntityManager().getEntities()) {
-    (void)guid;
     if (!entity || !entity->isUnit()) continue;
     if (!followsServerPaths()) {
         entity->updateMovement(deltaTime);
         continue;
     }
-    if (entity->getType() != ObjectType::UNIT) {
+    if (guid == getPlayerGuid()) {
         entity->updateMovement(deltaTime);
         continue;
     }

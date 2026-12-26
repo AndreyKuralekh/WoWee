@@ -1679,7 +1679,9 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
     // WotLK says it by how fast the path is gone along - a patrolling guard, a
     // woodcutter going to his tree: a run on the spot at walking pace otherwise.
     // Only the walking bit is touched, and not of what falls or is thrown.
-    else if (!usesPreWotlkSplineFlags && data.hasDest && entity->getType() == ObjectType::UNIT &&
+    else if (!usesPreWotlkSplineFlags && data.hasDest &&
+             (entity->getType() == ObjectType::UNIT ||
+              (entity->isUnit() && data.guid != owner_.getPlayerGuid() && GameHandler::followsServerPaths())) &&
              !(data.splineFlags & (SplineFlagWotlk::FALLING | SplineFlagWotlk::PARABOLIC)) &&
              owner_.unitMoveFlagsCallbackRef()) {
         const auto unit = std::static_pointer_cast<Unit>(entity);
@@ -1699,7 +1701,9 @@ void MovementHandler::handleMonsterMove(network::Packet& packet) {
         }
     }
 
-    if (isActiveExpansion("wotlk") && entity->getType() == ObjectType::UNIT && GameHandler::followsServerPaths()) {
+    // Bots too: the server moves them as it does its creatures.
+    if (isActiveExpansion("wotlk") && entity->isUnit() && data.guid != owner_.getPlayerGuid() &&
+        GameHandler::followsServerPaths()) {
         followServerPath(data, *entity);
         return;
     }

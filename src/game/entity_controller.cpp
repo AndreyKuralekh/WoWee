@@ -209,8 +209,8 @@ void EntityController::handleUpdateObject(network::Packet& packet) {
 }
 
 float EntityController::joinServerPath(const UpdateBlock& block, Entity& entity) const {
-    // Not of a ship's passenger: its path is on the deck. Nor of a player.
-    if (!block.spline || block.onTransport || entity.getType() != ObjectType::UNIT ||
+    // Not of a ship's passenger: its path is on the deck. Nor of the player's own.
+    if (!block.spline || block.onTransport || !entity.isUnit() || block.guid == owner_.getPlayerGuid() ||
         !isActiveExpansion("wotlk") || !GameHandler::followsServerPaths()) {
         return 0.0f;
     }
