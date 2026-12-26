@@ -5982,9 +5982,7 @@ void Application::render() {
                                                    y1 - y0 + 2.0f * kMargin)
                                        : glm::vec4(0.0f);
                     };
-                    const glm::vec4 bar = unionOf(barButtons);
-                    xr::system().setHandPanelRects(bar, unionOf(targetFrames), unionOf(menuButtons),
-                                                   io.DisplaySize.x, io.DisplaySize.y);
+                    glm::vec4 bar = unionOf(barButtons);
                     xr::system().setBarsRect(unionOf(bottomBars));
                     // The main bar's twelve buttons one by one, for the grip
                     // that loads one, and the glowing frame round the one
@@ -5995,12 +5993,14 @@ void Application::render() {
                         actionButtons[i] = unionOf(one);
                         barButtons[i] = one[0];
                     }
-                    xr::updateActionRows(widgets, barButtons, bar, io.DisplaySize.y, actionButtons);
+                    const int page = uiManager ? uiManager->getGameScreen().actionBarPanel().getMainActionBarPage() : 1;
+                    xr::updateActionRows(widgets, barButtons, bar, io.DisplaySize.y, actionButtons, page, gameHandler.get());
+                    xr::system().setHandPanelRects(bar, unionOf(targetFrames), unionOf(menuButtons),
+                                                   io.DisplaySize.x, io.DisplaySize.y);
                     // The slot its key casts, as the number keys find it.
                     if (uiManager) {
                         xr::system().setLoadedBarSlot(ui::ActionBarPanel::actionSlotForPage(
-                            uiManager->getGameScreen().actionBarPanel().getMainActionBarPage(),
-                            xr::system().loadedSlot()));
+                            page, xr::system().loadedSlot()));
                     }
                     const glm::vec4 loaded = actionButtons[static_cast<size_t>(xr::system().loadedSlot())];
                     if (loaded.z > 0.0f) {

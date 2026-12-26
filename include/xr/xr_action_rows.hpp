@@ -2,6 +2,7 @@
 
 #include "xr/xr_target_ui.hpp"
 #include <glm/glm.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <array>
 #include <cmath>
 #include <cstdlib>
@@ -16,6 +17,48 @@ inline bool twoRowsRequested() {
     }();
     return enabled;
 }
+
+// X reads from elbow to fingers on the left, fingers to elbow on the
+// right. Rotate within the panel plane so its normal still faces the eyes.
+inline glm::quat actionPanelTilt(bool split, bool rightWrist) {
+    const auto tilt = glm::angleAxis(glm::radians(-50.0f), glm::vec3(1, 0, 0));
+    if (!split) return tilt;
+    return tilt * glm::angleAxis(glm::radians(rightWrist ? -90.0f : 90.0f), glm::vec3(0, 0, 1));
+}
+
+using ActionRects = std::array<glm::vec4, 12>;
+
+inline int actionAt(const ActionRects& rects, glm::vec2 p) {
+    for (int i = 0; i < 12; ++i) {
+        const auto& r = rects[i];
+        if (r.z > 0 && p.x >= r.x && p.x < r.x + r.z && p.y >= r.y && p.y < r.y + r.w)
+            return i;
+    }
+    return -1;
+}
+
+// Actual FrameXML anchors, including hidden buttons. The page number is a
+// variable-width font string, so reserve space by the fixed arrows instead.
+struct ActionGrid {
+    ActionRects cells{};
+    glm::vec4 up{}, down{};
+    int page = 0;
+
+    glm::vec4 bounds(float height) const {
+        const auto& a = cells.front();
+        if (!(a.z > 1 && up.z > 1 && down.z > 1)) return {};
+        const float left = a.x - 3;
+        const float top = a.y - a.w * 0.12f;
+        const float right = std::max(up.x + up.z * 1.25f, down.x + down.z * 1.25f) + 3;
+        const float bottom = std::min(height, a.y + a.w * 1.12f);
+        return {left, top, right - left, bottom - top};
+    }
+
+    const char* miss(glm::vec2 p) const {
+        if (actionAt(cells, p) >= 0) return "empty";
+        return p.x >= cells.back().x + cells.back().z ? "paging" : "gap";
+    }
+};
 
 // The original pixels stay in the bar sheet. Two crops share one physical
 // scale, so page controls at the end of row 2 don't shrink its buttons.
@@ -41,24 +84,17 @@ struct ActionRows {
             const auto& b = buttons[i];
             return glm::vec2(b) + glm::vec2(b.z, b.w) * 0.5f;
         };
-        // Empty actions have no visible FrameXML button. Keep their columns
-        // empty, without inventing clickable rectangles or renumbering spells.
-        int first = 0, last = 11;
-        while (first < 12 && buttons[first].z == 0) ++first;
-        while (last >= 0 && buttons[last].z == 0) --last;
-        if (first >= 6 || last < 6) return {};
-        const float pitch = (centre(last).x - centre(first).x) / (last - first);
-        const float start = centre(first).x - first * pitch;
+        const float pitch = (centre(11).x - centre(0).x) / 11;
+        const float start = centre(0).x;
         // Custom layouts and partially loaded bars stay in their original form.
         if (!(pitch > 1 && bar.w < 1.6f * pitch && bar.z < 15 * pitch)) return {};
         const float split = start + 5.5f * pitch;
         for (int i = 0; i < 12; ++i) {
             const auto b = buttons[i];
-            if (b.z == 0 && b.w == 0) continue;
             if (!(b.z > 1 && b.w > 1 && b.z <= pitch && b.x >= bar.x && b.x + b.z <= bar.x + bar.z &&
                   b.y >= bar.y && b.y + b.w <= bar.y + bar.w &&
                   std::abs(centre(i).x - start - pitch * i) < 0.08f * pitch &&
-                  std::abs(centre(i).y - centre(first).y) < 0.08f * pitch)) return {};
+                  std::abs(centre(i).y - centre(0).y) < 0.08f * pitch)) return {};
             if (i < 6 ? b.x + b.z > split : b.x < split) return {};
         }
         const float scale = kWidth / bar.z;

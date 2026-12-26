@@ -640,6 +640,22 @@ void XrSystem::recordEyeCopy(VkCommandBuffer cmd, uint32_t eye, VkImage image) {
     transition(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
+void XrSystem::setActionButtonRects(const ActionRects& rects, const ActionRows& rows, const ActionGrid& grid) {
+    const bool pageChanged = grid.page != actionGrid_.page;
+    const bool changed = rows.active != actionRows_.active;
+    if (debug_) {
+        const auto count = [](const auto& cells) {
+            return std::count_if(cells.begin(), cells.end(), [](const auto& b) { return b.z > 0; });
+        };
+        if (pageChanged || changed || count(rects) != count(actionButtonRects_))
+            LOG_INFO("VR action page: page=", grid.page, " rows=", rows.active ? 2 : 1, " visible=", count(rects));
+        if (changed || (pageChanged && rows.active)) reportActionRows(rows);
+    }
+    actionRows_ = rows;
+    actionGrid_ = grid;
+    actionButtonRects_ = rects;
+}
+
 void XrSystem::reportActionRows(const ActionRows& rows) const {
     if (!debug_) return;
     if (!rows.active) {
@@ -723,7 +739,7 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
     constexpr float kTargetWidth = 0.14f;
     constexpr float kGap = 0.01f;
     const glm::vec3 base(0.0f, 0.07f, 0.10f);
-    const glm::quat tilt = glm::angleAxis(glm::radians(-50.0f), glm::vec3(1.0f, 0.0f, 0.0f));
+    const glm::quat tilt = actionPanelTilt(split, leftHanded_);
     const glm::vec3 up = tilt * glm::vec3(0.0f, 1.0f, 0.0f);
     const auto heightOf = [](const XrRect2Di& c, float width) {
         return width * static_cast<float>(c.extent.height) / static_cast<float>(c.extent.width);
@@ -770,9 +786,7 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
         const glm::vec3 at(wrist[3]);
         const glm::vec3 outOfBack = glm::normalize(glm::vec3(wrist[1]));
         const glm::vec3 towardElbow = glm::normalize(glm::vec3(wrist[2]));
-        // Two rows run across the forearm. Top points to the fingers on either hand.
-        const glm::vec3 across = split ? glm::normalize(glm::cross(-towardElbow, outOfBack))
-                                       : (hand == 0 ? -towardElbow : towardElbow);
+        const glm::vec3 across = hand == 0 ? -towardElbow : towardElbow;
         const glm::vec3 top = glm::cross(outOfBack, across);               // the quad's +Y
         constexpr float kAboveSkin = 0.035f;  // metres off the joint, which is inside the wrist
         constexpr float kAlongArm = 0.09f;    // from the wrist joint towards the elbow

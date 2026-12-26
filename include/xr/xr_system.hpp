@@ -408,11 +408,7 @@ public:
     /// frame, in window pixels as x, y, width, height; a zero size where one
     /// is not shown. The grip of the hand that points, squeezed on one, puts
     /// it in the glowing frame.
-    void setActionButtonRects(const std::array<glm::vec4, 12>& rects, const ActionRows& rows) {
-        actionButtonRects_ = rects;
-        if (actionRows_.active != rows.active) reportActionRows(rows);
-        actionRows_ = rows;
-    }
+    void setActionButtonRects(const ActionRects& rects, const ActionRows& rows, const ActionGrid& grid);
     /// Which of them is in the glowing frame, 0 to 11: what the loaded action
     /// (the left trigger, unless rebound) fires.
     [[nodiscard]] int loadedSlot() const { return loadedSlot_; }
@@ -686,6 +682,7 @@ private:
     bool sheathToggle_ = false;
     void reportActionRows(const ActionRows& rows) const;
     ActionRows actionRows_{};
+    ActionGrid actionGrid_{};
     std::array<glm::vec4, 12> actionButtonRects_{};
     int loadedSlot_ = 0;
     bool pointerHasMouse_ = false;
