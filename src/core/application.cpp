@@ -3719,7 +3719,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             // WMO overlap regions (tunnels, buildings, bridges).
             const bool groundPlayer = !_pCreatureFlyingState.count(guid) &&
                                       !_pCreatureSwimmingState.count(guid);
-            if (entity->isActivelyMoving() && groundPlayer) {
+            if (entity->isStriding() && groundPlayer) {
                 if (auto floorZ = movingEntityFloor(renderer.get(), renderPos,
                                                     previousMountPos, playerDistSq)) {
                     renderPos.z = *floorZ;
@@ -3745,13 +3745,15 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                 auto unitPtr = std::static_pointer_cast<game::Unit>(entity);
                 const bool deadOrCorpse = unitPtr->getHealth() == 0;
                 const bool largeCorrection = (planarDistSq > 36.0f) || (dz > 3.0f);
-                const bool entityIsMoving = entity->isActivelyMoving();
+                const bool entityIsMoving = entity->isStriding();
                 constexpr float kMoveThreshSq2 = 0.03f * 0.03f;
                 const bool posChanging2 = planarDistSq > kMoveThreshSq2 || dz > 0.08f;
+                const bool everyStep = game::GameHandler::followsServerPaths();
                 const bool transportAttached =
                     gameHandler->transportAttachmentsRef().count(guid) != 0;
                 const bool positionOnlyLocomotion =
-                    posChanging2 && !entity->isEntityMoving() && !transportAttached;
+                    (everyStep ? planarDistSq > kMoveThreshSq2 && !largeCorrection : posChanging2) &&
+                    !entity->isEntityMoving() && !transportAttached;
                 const bool isMovingNow =
                     !deadOrCorpse && (entityIsMoving || positionOnlyLocomotion);
 
@@ -3760,7 +3762,14 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
                     if (remoteMount) {
                         charRenderer->setInstancePosition(remoteMount->instanceId, mountRenderPos);
                     }
-                } else if (planarDistSq > kMoveThreshSq2 || dz > 0.08f) {
+                } else if (everyStep) {
+                    // Where the entity is, as for the creatures: smoothing it
+                    // again here only drew them later.
+                    if (renderPos != prevPos) {
+                        charRenderer->setInstancePosition(instanceId, renderPos);
+                        if (remoteMount) charRenderer->setInstancePosition(remoteMount->instanceId, mountRenderPos);
+                    }
+                } else if (posChanging2) {
                     float planarDist = std::sqrt(planarDistSq);
                     float duration = std::clamp(planarDist / 5.5f, 0.05f, 0.22f);
                     charRenderer->moveInstanceTo(instanceId, renderPos, duration);
@@ -3841,7 +3850,7 @@ void Application::syncRenderInstancesToEntities(float deltaTime) {
             }
 
             // Orientation sync
-            float renderYaw = entity->getOrientation() + glm::radians(90.0f);
+            float renderYaw = entity->getBodyOrientation() + glm::radians(90.0f);
             charRenderer->setInstanceRotation(instanceId, glm::vec3(0.0f, 0.0f, renderYaw));
             if (remoteMount) {
                 charRenderer->setInstanceRotation(remoteMount->instanceId,
