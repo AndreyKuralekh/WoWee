@@ -3901,6 +3901,7 @@ float swingReadiness(const game::GameHandler& game) {
 // Never used by input, the strike gate, or the spell queue.
 xr::combat::Display combatDisplay;
 xr::combat::TargetPanel targetPanel;
+xr::combat::TargetTrial targetTrial;
 
 xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui, bool weaponOut, bool realTarget) {
     using namespace xr::combat;
@@ -4480,10 +4481,9 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         if (xr::combat::layout() != xr::combat::Layout::Off) {
             const bool weaponOut = appearanceComposer_ && !appearanceComposer_->isWeaponsSheathed() &&
                 !gameHandler->getInventory().getEquipSlot(game::EquipSlot::MAIN_HAND).empty();
-            static xr::combat::TargetTrial trial;
-            const bool realTarget = trial.run(*gameHandler, targetPanel.selection);
+            const bool realTarget = targetTrial.run(*gameHandler);
             combatDisplay = readCombatDisplay(*gameHandler, uiManager.get(), weaponOut, realTarget);
-            if (realTarget && !trial.finished && trial.elapsed >= 17) combatDisplay.info.encounter = true;
+            if (realTarget && !targetTrial.finished && targetTrial.elapsed >= 17) combatDisplay.info.encounter = true;
             xr::combat::resolveIcons(combatDisplay.effects,
                                      [this](uint32_t spell) { return gameHandler->getSpellIconPath(spell); },
                                      assetManager.get(), window->getVkContext());
@@ -4761,6 +4761,9 @@ void Application::update(float deltaTime) {
     if (uiManager) {
         const auto uiUpdateStart = std::chrono::steady_clock::now();
         try {
+#ifdef WOWEE_VR
+            targetTrial.sendInput();
+#endif
             uiManager->update(deltaTime);
             noteStageTime("uiManager->update", std::chrono::duration<float, std::milli>(
                                                    std::chrono::steady_clock::now() - uiUpdateStart).count());
@@ -5642,6 +5645,15 @@ void Application::render() {
                 buttons.left   = ImGui::IsMouseDown(ImGuiMouseButton_Left);
                 buttons.right  = ImGui::IsMouseDown(ImGuiMouseButton_Right);
                 buttons.middle = ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+#ifdef WOWEE_VR
+                if (xr::combat::singleTarget() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                    auto& tree = engine->widgets();
+                    const auto* hit = tree.get(tree.hitTest(io.MousePos.x / tree.uiScale(),
+                        (io.DisplaySize.y - io.MousePos.y) / tree.uiScale()));
+                    if (hit && hit->name == "MainMenuMicroButton")
+                        LOG_INFO("VR target menu: micro button released guid=", combatDisplay.target);
+                }
+#endif
                 engine->dispatchMouse(io.MousePos.x, io.MousePos.y,
                                       io.DisplaySize.y, buttons);
 
@@ -5728,6 +5740,14 @@ void Application::render() {
                         menu = widgets.findByName("GameMenuFrame");
                         menuId = menu ? menu->id : 0;
                     }
+                    const bool menuShown = menu && menu->visible && menu->shown;
+                    if (xr::combat::singleTarget() && menuShown != targetPanel.gameMenuShown) {
+                        targetPanel.gameMenuShown = menuShown;
+                        targetPanel.pressedTarget = 0;
+                        LOG_INFO("VR target menu: open=", menuShown, " inspect=", inspect,
+                                 " guid=", gameHandler->getTargetGuid());
+                    }
+                    targetTrial.aimAtMenu(widgets, menuShown);
                     const auto openChat = [&] {
                         gameHandler->runInterfaceCommand("GameMenuFrame:Hide() ChatFrame_OpenChat(\"\")");
                     };
@@ -5788,7 +5808,7 @@ void Application::render() {
                         static const bool logged = [] { LOG_INFO("VR chat: pointer guard active"); return true; }();
                         (void)logged;
                     }
-                    if (menu && menu->visible && menu->rectW > 0 && menu->rectH > 0) {
+                    if (menu && menu->visible && menu->shown && menu->rectW > 0 && menu->rectH > 0) {
                         const float scale = widgets.uiScale();
                         const float width = std::max(inspect ? 230.0f : 150.0f, menu->rectW * scale * 0.78f);
                         const float x = (menu->left + menu->rectW * 0.5f) * scale;
@@ -5811,14 +5831,23 @@ void Application::render() {
                         const char* caption = targetPanel.selection.details
                             ? (russian ? "Свернуть цель" : "Compact target")
                             : (russian ? "Подробности цели" : "Target details");
-                        const bool toggle = visible && inspect && ImGui::Button(caption, ImVec2(-1, -1));
+                        bool toggle = false;
+                        if (visible && inspect) {
+                            const bool released = ImGui::Button(caption, ImVec2(-1, -1));
+                            if (ImGui::IsItemActivated()) targetPanel.pressedTarget = combatDisplay.target;
+                            targetTrial.aimAtCommand();
+                            toggle = released && targetPanel.pressedTarget == combatDisplay.target &&
+                                     combatDisplay.target && combatDisplay.target == gameHandler->getTargetGuid();
+                        }
                         ImGui::PopStyleVar();
                         ImGui::PopStyleColor(4);
                         ImGui::End();
                         if (open) openChat();
                         if (toggle) {
                             targetPanel.selection.details = targetPanel.selection.details ? 0 : combatDisplay.target;
-                            gameHandler->runInterfaceCommand("GameMenuFrame:Hide()");
+                            LOG_INFO("VR target command: details=", targetPanel.selection.details != 0,
+                                     " guid=", combatDisplay.target);
+                            gameHandler->runInterfaceCommand("HideUIPanel(GameMenuFrame)");
                         }
                     }
                 }
@@ -5919,6 +5948,7 @@ void Application::render() {
                         float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
                         const auto add = [&](const ui::Widget* w, const glm::vec4& inset, bool evenHidden = false) {
                             if (!w || w->rectW <= 0.0f || w->rectH <= 0.0f) return;
+                            if (w->visible && !w->visibleSlot) return; // VR-only presentation mask
                             if (!w->visible) {
                                 const ui::Widget* parent = evenHidden ? widgets.get(w->parent) : nullptr;
                                 if (!parent || !parent->visible) return;
