@@ -3486,6 +3486,7 @@ void MovementHandler::checkAreaTriggers() {
 
     // On first check after map transfer, just mark which triggers we're inside
     // without firing them - prevents exit portal from immediately sending us back
+    bool saidWhereWeAre = false;
     bool suppressFirst = owner_.areaTriggerSuppressFirstRef();
     if (suppressFirst) {
         owner_.areaTriggerSuppressFirstRef() = false;
@@ -3638,6 +3639,18 @@ void MovementHandler::checkAreaTriggers() {
                         pendingAreaTriggerDestinationServerPos_ =
                             glm::vec3(dest->serverX, dest->serverY, dest->serverZ);
                         pendingAreaTriggerDestinationServerO_ = dest->serverO;
+                    }
+                    // Where we are first. The server checks the trigger against
+                    // the last position it was sent, up to half a second old:
+                    // still outside for a portal three yards across, it says
+                    // nothing, and this is not sent again until the player has
+                    // left and come back.
+                    if (!saidWhereWeAre) {
+                        saidWhereWeAre = true;
+                        const float behind = hasSentMovement_
+                            ? glm::length(glm::vec3(checkedPx, checkedPy, checkedPz) - lastSentPos_) : 0.0f;
+                        LOG_INFO("AreaTrigger: the server had us ", behind, " yards from here");
+                        sendMovement(Opcode::MSG_MOVE_HEARTBEAT);
                     }
                     owner_.getSocket()->send(pkt);
                     const float dx = checkedPx - at.x;
