@@ -629,6 +629,10 @@ wowee_add_test(test_monster_move_facing
             ${CMAKE_SOURCE_DIR}/src/network/packet.cpp
             ${CMAKE_SOURCE_DIR}/src/game/spline_packet.cpp)
 
+# ── test_npc_hello ───────────────────────────────────────────
+# A conversation the server refused in silence, asked for again on getting there.
+wowee_add_test(test_npc_hello SOURCES test_npc_hello.cpp)
+
 # ── test_packet ──────────────────────────────────────────────
 add_executable(test_packet
     test_packet.cpp

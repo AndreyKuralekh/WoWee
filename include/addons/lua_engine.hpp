@@ -240,6 +240,9 @@ public:
     ui::WidgetTree& widgets() { return widgets_; }
 
     lua_State* getState() { return L_; }
+    /// A global that is a string, such as one of globalstrings' messages;
+    /// empty when there is none by that name.
+    [[nodiscard]] std::string globalString(const char* name) const;
     [[nodiscard]] bool isInitialized() const { return L_ != nullptr; }
 
     /// Abort a chunk that runs longer than this many milliseconds, naming the

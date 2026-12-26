@@ -5796,6 +5796,14 @@ bool LuaEngine::initialize() {
     return true;
 }
 
+std::string LuaEngine::globalString(const char* name) const {
+    if (!L_) return {};
+    lua_getglobal(L_, name);
+    std::string text = lua_type(L_, -1) == LUA_TSTRING ? lua_tostring(L_, -1) : "";
+    lua_pop(L_, 1);
+    return text;
+}
+
 void LuaEngine::shutdown() {
     // Inside the guard, not above it. The report asks _G whether each recorded
     // name is still absent, so it needs the state it is asking about. Shutdown

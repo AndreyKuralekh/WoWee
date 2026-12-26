@@ -57,6 +57,7 @@
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include "core/env_flag.hpp"
 #include <functional>
 #include <array>
 #include <cstdlib>
@@ -2874,25 +2875,112 @@ void GameHandler::interactWithNpc(uint64_t guid) {
         }
     }
 
-    auto packet = GossipHelloPacket::build(guid);
-    socket->send(packet);
-
-    pendingNpcHello_ = PendingNpcHello{};
+    pendingNpcHello_ = NpcHello{};
     pendingNpcHello_.guid = guid;
-    pendingNpcHello_.sentAt = std::chrono::steady_clock::now();
+    pendingNpcHello_.wasAlive = !isPlayerDead() && !isPlayerGhost();
+    pendingNpcHello_.wasInCombat = isInCombat();
     if (auto entity = getEntityManager().getEntity(guid)) {
-        const float dx = movementInfo.x - entity->getX();
-        const float dy = movementInfo.y - entity->getY();
-        const float dz = movementInfo.z - entity->getZ();
-        pendingNpcHello_.distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const glm::vec3 npc(entity->getX(), entity->getY(), entity->getZ());
+        pendingNpcHello_.distance = glm::length(glm::vec3(movementInfo.x, movementInfo.y, movementInfo.z) - npc);
+        // Where the server has the player: the last movement packet sent. Far
+        // from the NPC while the client stands beside it means the server never
+        // heard the walk over.
+        if (glm::vec3 sent; movementHandler_ && movementHandler_->lastSentPosition(sent)) {
+            pendingNpcHello_.serverDistance = glm::length(sent - npc);
+        }
         if (auto* unit = dynamic_cast<Unit*>(entity.get())) {
             pendingNpcHello_.name = unit->getName();
             pendingNpcHello_.reaction = unitReactionToPlayer(*unit);
             pendingNpcHello_.npcFlags = unit->getNpcFlags();
         }
     }
+    npcHelloClickedAt_ = std::chrono::steady_clock::now();
+    sendNpcHello();
     LOG_DEBUG("interactWithNpc: hello to ", pendingNpcHello_.name, " at ",
               pendingNpcHello_.distance, " yards");
+}
+
+// WOWEE_TALK_RETRY=0: a hello is sent once, from wherever the server last heard
+// the player was, and a refusal is only logged.
+static bool retriesNpcHello() {
+    static const bool on = core::envFlagEnabled("WOWEE_TALK_RETRY", true);
+    return on;
+}
+
+void GameHandler::sendNpcHello() {
+    // Where the player is, first: the server measures from the last position
+    // it was told, which on a run is up to half a second behind.
+    if (retriesNpcHello() && movementHandler_ && !movementHandler_->isOnTaxiFlight()) {
+        sendMovement(Opcode::MSG_MOVE_HEARTBEAT);
+    }
+    auto packet = GossipHelloPacket::build(pendingNpcHello_.guid);
+    socket->send(packet);
+    npcHelloAskedAt_ = std::chrono::steady_clock::now();
+}
+
+// A hello the server never answered. It says nothing when it refuses, so this
+// is the only place the refusal can be seen.
+void GameHandler::updateNpcHello() {
+    if (pendingNpcHello_.guid == 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    const auto since = [now](std::chrono::steady_clock::time_point then) {
+        return static_cast<int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(now - then).count());
+    };
+    NpcHello::Sight sight;
+    sight.sinceClickMs = since(npcHelloClickedAt_);
+    sight.sinceAskedMs = since(npcHelloAskedAt_);
+    const auto npc = getEntityManager().getEntity(pendingNpcHello_.guid);
+    sight.npcThere = npc != nullptr;
+    if (npc) {
+        sight.distance = glm::length(glm::vec3(movementInfo.x, movementInfo.y, movementInfo.z) -
+                                     glm::vec3(npc->getX(), npc->getY(), npc->getZ()));
+    }
+    sight.stillTarget = getTargetGuid() == pendingNpcHello_.guid;
+    sight.alive = !isPlayerDead() && !isPlayerGhost();
+    sight.inCombat = isInCombat();
+
+    NpcHello::Step step = pendingNpcHello_.next(sight);
+    if (!retriesNpcHello()) {
+        step = sight.sinceAskedMs > NpcHello::kSilenceMs ? NpcHello::Step::Silent : NpcHello::Step::Wait;
+    }
+    const std::string name = pendingNpcHello_.name.empty() ? "an NPC" : pendingNpcHello_.name;
+    switch (step) {
+        case NpcHello::Step::Wait:
+            return;
+        case NpcHello::Step::AskAgain:
+            LOG_INFO("Talk: asking ", name, " again from ", sight.distance, " yards; the click ",
+                     sight.sinceClickMs, " ms ago was from ", pendingNpcHello_.distance);
+            pendingNpcHello_.askedAgain = true;
+            sendNpcHello();
+            return;
+        case NpcHello::Step::Drop:
+            LOG_INFO("Talk: the click on ", name, " from ", pendingNpcHello_.distance,
+                     " yards is dropped", !sight.npcThere ? ": it is gone"
+                     : !sight.stillTarget ? ": another target" : ": a fight or a death");
+            break;
+        case NpcHello::Step::TooFar:
+        case NpcHello::Step::Silent: {
+            const int reaction = pendingNpcHello_.reaction;
+            LOG_WARNING("Talk: ", name, " (guid 0x", std::hex, pendingNpcHello_.guid, std::dec,
+                        ") did not answer. Clicked from ", pendingNpcHello_.distance, " yards here and ",
+                        pendingNpcHello_.serverDistance, " from the last position sent to the server (3D); now ",
+                        sight.distance, "; asked again=", pendingNpcHello_.askedAgain, "; npc flags 0x",
+                        std::hex, pendingNpcHello_.npcFlags, std::dec,
+                        "; movement allowed=", movementHandler_ && movementHandler_->isServerMovementAllowed(),
+                        " taxi=", movementHandler_ && movementHandler_->isOnTaxiFlight(),
+                        " taxi mount=", movementHandler_ && movementHandler_->isTaxiMountActive(),
+                        "; it regards you as ",
+                        reaction >= 1 && reaction <= 8 ? kReputationStandings[reaction - 1].name : "?",
+                        ". The server refuses in silence when the NPC is out of reach, busy, "
+                        "or regards you as Unfriendly or worse");
+            if (step == NpcHello::Step::TooFar) {
+                std::string text = interfaceTextCallback_ ? interfaceTextCallback_("ERR_OUT_OF_RANGE") : "";
+                raiseUiError(text.empty() ? "Too far away." : text);
+            }
+            break;
+        }
+    }
+    pendingNpcHello_.guid = 0;
 }
 
 void GameHandler::queryAreaSpiritHealer(uint64_t guid) {

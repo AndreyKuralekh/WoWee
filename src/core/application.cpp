@@ -944,6 +944,10 @@ bool Application::initialize() {
                 // script, which is how a script error came to report itself.
                 if (gh) gh->addScriptError(err);
             });
+            gameHandler->setInterfaceTextCallback([this](const char* name) {
+                auto* engine = addonManager_ ? addonManager_->getLuaEngine() : nullptr;
+                return engine ? engine->globalString(name) : std::string();
+            });
             // The game-menu button opens this client's settings panel.
             addonManager_->getLuaEngine()->setOpenSettingsCallback([this] {
                 if (auto* uim = uiManager.get()) uim->getGameScreen().openSettings();
