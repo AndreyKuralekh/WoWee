@@ -244,6 +244,7 @@ struct M2ModelGPU {
     /// day for a "full day" sky whose one sequence is given no duration.
     float trackSpanMs = 0.0f;
     bool isInstancePortal = false; // Instance portal model (spin + glow)
+    bool isPicturePortal = false;  // Its card is what is seen, not a stand-in for its sparks
     bool disableAnimation = false; // Keep foliage/tree doodads visually stable
     bool shadowWindFoliage = false; // Apply wind sway in shadow pass for foliage/tree cards
     bool isHangingCloth = false;    // Banner/flag/tapestry: sways from the end it is held by
@@ -1555,7 +1556,7 @@ private:
     /// or two batches used to be the whole test, and a Blizzard shard - one
     /// batch, 276 triangles of falling ice - was never drawn either.
     [[nodiscard]] static bool isEmissionOnlyMesh(const M2ModelGPU& model) {
-        if (model.batches.size() > 2) return false;
+        if (model.batches.size() > 2 || model.isPicturePortal) return false;
         uint32_t indices = 0;
         for (const auto& batch : model.batches) indices += batch.indexCount;
         return indices <= 36;

@@ -592,8 +592,11 @@ void M2Renderer::update(float deltaTime, const glm::vec3& cameraPos, const glm::
             }
         }
 
-        // Idle variation timer
+        // Idle variation timer. Only from the idle: an object resting in CLOSED
+        // has no variation to play among the stands.
         if (!instance.playingVariation && !instance.holdAtEnd &&
+            instance.currentSequenceIndex < static_cast<int>(model.sequences.size()) &&
+            model.sequences[instance.currentSequenceIndex].id == 0 &&
             model.idleVariationIndices.size() > 1) {
             instance.variationTimer -= dtMs;
             if (instance.variationTimer <= 0.0f) {
@@ -2427,6 +2430,12 @@ void M2Renderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet, const 
             // the ground. Everything else keeps the alpha it was given at load.
             // A sky on the day clock likewise: its stars and moon go out at
             // dawn by their weight tracks.
+            //
+            // An effect standing in the world as an object - a mage portal -
+            // has its still layers at their own strength as well: the portal's
+            // backing is authored at one hundredth, and was a solid white disc.
+            const bool effectObject = instance.isGameObject && model.isSpellEffect && !model.isInstancePortal;
+            if (effectObject) e.fadeAlpha *= batch.restAlpha;
             if ((model.isSpellEffect || instance.dayClock) && (batch.alphaTrack || batch.weightTrack)) {
                 float animated = 1.0f;
                 if (batch.alphaTrack) {

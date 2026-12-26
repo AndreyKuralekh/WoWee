@@ -201,6 +201,8 @@ void M2Renderer::setInstanceAnimation(uint32_t instanceId, uint32_t animationId,
             inst.animDuration = static_cast<float>(seqs[i].duration);
             inst.animTime = 0.0f;
             inst.animSpeed = 1.0f;
+            // A loop is what a one-shot after it comes back to.
+            if (loop) inst.idleSequenceIndex = i;
             // Use playingVariation=true for one-shot (returns to idle when done)
             inst.playingVariation = !loop;
             inst.holdAtEnd = false;

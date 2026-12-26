@@ -2222,6 +2222,18 @@ void EntitySpawner::applyGameObjectState(uint64_t guid, uint8_t goState) {
             return;
         }
     }
+    // No CLOSE to play, but a CLOSED to rest in: what an object that is neither
+    // opening nor shutting looks like, and for most of the server's objects the
+    // only state they are ever in. It is not always the bind pose - the mage
+    // portals are built at a seventh of their size and are full grown only in
+    // CLOSED, so held in the bind pose they were a white spot on the wall.
+    if (m2->hasAnimation(instanceId, rendering::anim::CLOSED)) {
+        if (goState == 1) {
+            m2->setInstanceAnimation(instanceId, rendering::anim::CLOSED, true);
+            return;
+        }
+        m2->setInstanceAnimation(instanceId, rendering::anim::STAND, true);
+    }
     // The closed pose is the bind pose.
     m2->setInstanceAnimationFrozen(instanceId, goState != 0);
 }

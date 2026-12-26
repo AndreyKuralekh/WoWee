@@ -2414,6 +2414,7 @@ bool M2Renderer::loadModel(const pipeline::M2Model& model, uint32_t modelId, Loa
     gpuModel.isSpellEffect               = cls.isSpellEffect;
     gpuModel.isLavaModel                 = cls.isLavaModel;
     gpuModel.isInstancePortal            = cls.isInstancePortal;
+    gpuModel.isPicturePortal             = cls.isPicturePortal;
     gpuModel.isWaterVegetation           = cls.isWaterVegetation;
     gpuModel.isElvenLike                 = cls.isElvenLike;
     gpuModel.isLanternLike               = cls.isLanternLike;

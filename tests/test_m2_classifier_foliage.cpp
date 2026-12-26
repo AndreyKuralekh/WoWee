@@ -511,3 +511,9 @@ TEST_CASE("a lit pile of firewood is a fire, its wood is not a flame", "[m2][cla
     CHECK_FALSE(wowee::rendering::assetNameLooksLikeFlame(
         "world\\generic\\human\\passive doodads\\firewood\\firewoodburned01.blp"));
 }
+
+TEST_CASE("a mage portal's card is the picture of where it leads", "[m2][classifier][portal]") {
+    CHECK(classify("World\\Generic\\ActiveDoodads\\SpellPortals\\MagePortal_StairOfDestiny.m2").isPicturePortal);
+    CHECK(classify("world/generic/activedoodads/spellportals/portal_warsonggulchhorde.m2").isPicturePortal);
+    CHECK_FALSE(classify("World\\Generic\\ActiveDoodads\\InstancePortal\\InstancePortal.m2").isPicturePortal);
+}

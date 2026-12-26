@@ -272,6 +272,11 @@ M2ClassificationResult classifyM2Model(
     r.isInstancePortal  = has(n, "instanceportal") || has(n, "instancenewportal")
                         || has(n, "portalfx")       || has(n, "spellportal");
 
+    // The mage and battleground portals: one card with a picture of where they
+    // lead and sparks round it, by shape the same as an effect whose card only
+    // holds its emitters - and dropped as one, leaving the sparks on a wall.
+    r.isPicturePortal   = has(fullPath, "\\spellportals\\") || has(fullPath, "/spellportals/");
+
     r.isWaterVegetation = has(n, "cattail") || has(n, "reed")     || has(n, "bulrush")
                         || has(n, "seaweed") || has(n, "kelp")    || has(n, "lilypad")
                         || has(n, "waterlily");
