@@ -640,6 +640,20 @@ void XrSystem::recordEyeCopy(VkCommandBuffer cmd, uint32_t eye, VkImage image) {
     transition(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 }
 
+void XrSystem::reportActionRows(const ActionRows& rows) const {
+    if (!debug_) return;
+    if (!rows.active) {
+        LOG_INFO("VR action rows: original bar");
+        return;
+    }
+    for (unsigned i = 0; i < rows.row.size(); ++i) {
+        const auto& r = rows.row[i];
+        LOG_INFO("VR action rows: row=", i + 1, " source=", r.source.x, ",", r.source.y, ",",
+                 r.source.z, ",", r.source.w, " width_mm=", r.size.x * handPanelSize_ * 1000,
+                 " height_mm=", r.size.y * handPanelSize_ * 1000);
+    }
+}
+
 void XrSystem::setHandPanelRects(const glm::vec4& actionBar, const glm::vec4& target, const glm::vec4& menu,
                                  float windowWidth, float windowHeight) {
     // Said when one changes size, and every ten seconds besides.
@@ -692,7 +706,8 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
                              XrRect2Di& crop) const {
     if (!handPanels_ || !frame_ || which > 2 || handPanelWindow_.x <= 0.0f || handPanelWindow_.y <= 0.0f) return false;
     // Shared by submission and ray picking: no invisible target over the action bar.
-    if (which == 1 && combat::singleTarget()) return false;
+    const bool split = which < 2 && actionRows_.active;
+    if (which == 1 && !split && combat::singleTarget()) return false;
     const FrameData& f = *frame_;
     space = which == 2 ? pointingHandSpace() : offHandSpace();
     if (space == XR_NULL_HANDLE || f.panelExtent.width == 0 || f.panelExtent.height == 0) return false;
@@ -703,9 +718,8 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
     const bool bar = panelCrop(handPanelRect_[0], handPanelWindow_, barCrop);
     const bool target = panelCrop(handPanelRect_[1], handPanelWindow_, targetCrop);
     const bool menu = panelCrop(handPanelRect_[2], handPanelWindow_, menuCrop);
-    if (which == 0 ? !bar : (which == 1 ? !target : !menu)) return false;
+    if (split ? !bar : (which == 0 ? !bar : (which == 1 ? !target : !menu))) return false;
 
-    constexpr float kBarWidth = 0.30f;     // metres, at size 1
     constexpr float kTargetWidth = 0.14f;
     constexpr float kGap = 0.01f;
     const glm::vec3 base(0.0f, 0.07f, 0.10f);
@@ -714,10 +728,17 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
     const auto heightOf = [](const XrRect2Di& c, float width) {
         return width * static_cast<float>(c.extent.height) / static_cast<float>(c.extent.width);
     };
-    const float barWidth = kBarWidth * handPanelSize_;
+    const float barWidth = ActionRows::kWidth * handPanelSize_;
     const float barHeight = bar ? heightOf(barCrop, barWidth) : 0.0f;
     glm::vec3 centre = base;
-    if (which == 0) {
+    glm::vec2 offset(0.0f);
+    if (split) {
+        const auto& row = actionRows_.row[which];
+        if (!panelCrop(row.source, handPanelWindow_, crop)) return false;
+        size = {row.size.x * handPanelSize_, row.size.y * handPanelSize_};
+        offset = row.offset * handPanelSize_;
+        centre += tilt * glm::vec3(offset, 0.0f);
+    } else if (which == 0) {
         crop = barCrop;
         size = {barWidth, barHeight};
     } else if (which == 2) {
@@ -749,12 +770,14 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
         const glm::vec3 at(wrist[3]);
         const glm::vec3 outOfBack = glm::normalize(glm::vec3(wrist[1]));
         const glm::vec3 towardElbow = glm::normalize(glm::vec3(wrist[2]));
-        const glm::vec3 across = hand == 0 ? -towardElbow : towardElbow;  // the quad's +X
+        // Two rows run across the forearm. Top points to the fingers on either hand.
+        const glm::vec3 across = split ? glm::normalize(glm::cross(-towardElbow, outOfBack))
+                                       : (hand == 0 ? -towardElbow : towardElbow);
         const glm::vec3 top = glm::cross(outOfBack, across);               // the quad's +Y
         constexpr float kAboveSkin = 0.035f;  // metres off the joint, which is inside the wrist
         constexpr float kAlongArm = 0.09f;    // from the wrist joint towards the elbow
         glm::vec3 face = at + outOfBack * kAboveSkin + towardElbow * kAlongArm;
-        if (which == 1 && bar) face += top * (0.5f * barHeight + kGap + 0.5f * size.height);
+        if (!split && which == 1 && bar) face += top * (0.5f * barHeight + kGap + 0.5f * size.height);
         // Only while the back of the wrist faces the eyes: turned away, the
         // panel would be behind the hand and is drawn over it all the same.
         const glm::vec3 head = 0.5f * (glm::vec3(f.views[0].pose.position.x, f.views[0].pose.position.y,
@@ -763,6 +786,7 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
                                                  f.views[1].pose.position.z));
         constexpr float kMinFacing = 0.15f;  // cosine: hidden when seen within ~9 degrees of edge-on or from below
         if (glm::dot(outOfBack, glm::normalize(head - face)) < kMinFacing) return false;
+        if (split) face += across * offset.x + top * offset.y;
         const glm::quat turn = glm::quat_cast(glm::mat3(across, top, outOfBack));
         space = localSpace_;
         pose.orientation = {turn.x, turn.y, turn.z, turn.w};
@@ -1857,7 +1881,8 @@ void XrSystem::endFrame(bool submitted) {
         quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
         // The bars from where they were lifted to, the target frame from the
         // panel, which keeps it.
-        quad.subImage.swapchain = f.barsLifted && i != 1 ? f.windowSheet.handle : f.panel.handle;
+        const bool usesBars = i != 1 || actionRows_.active;
+        quad.subImage.swapchain = f.barsLifted && usesBars ? f.windowSheet.handle : f.panel.handle;
         layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
 

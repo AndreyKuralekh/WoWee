@@ -30,6 +30,7 @@
 #include "xr/xr_chat_gate.hpp"
 #include "xr/xr_combat_crescents.hpp"
 #include "xr/xr_target_panel.hpp"
+#include "xr/xr_action_panel.hpp"
 #include "xr/xr_target_probe.hpp"
 #include "xr/xr_effect_icons.hpp"
 #include "xr/xr_combat_hud.hpp"
@@ -5981,7 +5982,8 @@ void Application::render() {
                                                    y1 - y0 + 2.0f * kMargin)
                                        : glm::vec4(0.0f);
                     };
-                    xr::system().setHandPanelRects(unionOf(barButtons), unionOf(targetFrames), unionOf(menuButtons),
+                    const glm::vec4 bar = unionOf(barButtons);
+                    xr::system().setHandPanelRects(bar, unionOf(targetFrames), unionOf(menuButtons),
                                                    io.DisplaySize.x, io.DisplaySize.y);
                     xr::system().setBarsRect(unionOf(bottomBars));
                     // The main bar's twelve buttons one by one, for the grip
@@ -5993,7 +5995,7 @@ void Application::render() {
                         actionButtons[i] = unionOf(one);
                         barButtons[i] = one[0];
                     }
-                    xr::system().setActionButtonRects(actionButtons);
+                    xr::updateActionRows(widgets, barButtons, bar, io.DisplaySize.y, actionButtons);
                     // The slot its key casts, as the number keys find it.
                     if (uiManager) {
                         xr::system().setLoadedBarSlot(ui::ActionBarPanel::actionSlotForPage(

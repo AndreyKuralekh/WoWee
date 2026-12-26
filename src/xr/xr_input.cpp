@@ -1115,8 +1115,13 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             glm::vec2 uv(0.0f);
             if (handPanelQuad(which, space, quad, size, crop) && aimRay(space, frameTime(), origin, direction) &&
                 meet(quad, size, distance, uv) && distance < nearest) {
-                take(distance, handPanelRect_[which], handPanelWindow_, uv);
-                surface = which == 0 ? "action bar" : "target";
+                if (actionRows_.active) {
+                    take(distance, actionRows_.row[which].source, handPanelWindow_, uv);
+                    surface = which == 0 ? "actions 1-6" : "actions 7-12";
+                } else {
+                    take(distance, handPanelRect_[which], handPanelWindow_, uv);
+                    surface = which == 0 ? "action bar" : "target";
+                }
             }
         }
         if (aimRay(localSpace_, frameTime(), origin, direction)) {
@@ -1251,6 +1256,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                 const glm::vec4& r = actionButtonRects_[static_cast<size_t>(i)];
                 if (r.z > 0.0f && at.x >= r.x && at.x < r.x + r.z && at.y >= r.y && at.y < r.y + r.w) {
                     loadedSlot_ = i;
+                    if (debug_ && actionRows_.active) LOG_INFO("VR action grip: slot=", i + 1);
                     in.gripTaken = true;
                     break;
                 }

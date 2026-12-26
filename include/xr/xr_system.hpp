@@ -31,6 +31,7 @@
  */
 
 #include "xr/xr_controls.hpp"
+#include "xr/xr_action_rows.hpp"
 #include "xr/xr_body_capture.hpp"
 #include "xr/xr_hands.hpp"
 #include <glm/glm.hpp>
@@ -407,7 +408,11 @@ public:
     /// frame, in window pixels as x, y, width, height; a zero size where one
     /// is not shown. The grip of the hand that points, squeezed on one, puts
     /// it in the glowing frame.
-    void setActionButtonRects(const std::array<glm::vec4, 12>& rects) { actionButtonRects_ = rects; }
+    void setActionButtonRects(const std::array<glm::vec4, 12>& rects, const ActionRows& rows) {
+        actionButtonRects_ = rects;
+        if (actionRows_.active != rows.active) reportActionRows(rows);
+        actionRows_ = rows;
+    }
     /// Which of them is in the glowing frame, 0 to 11: what the loaded action
     /// (the left trigger, unless rebound) fires.
     [[nodiscard]] int loadedSlot() const { return loadedSlot_; }
@@ -590,7 +595,7 @@ private:
     /// Where the panel stands: the space it is placed in, its pose there and
     /// its size in metres. False before there is a panel.
     [[nodiscard]] bool panelQuad(XrSpace& space, XrPosef& pose, XrExtent2Df& size) const;
-    /// A panel on the hand: 0 the action bar, 1 the target frame. The space is
+    /// A panel on the hand: 0 the action bar, 1 its second row or the target frame. The space is
     /// the off hand's own, so the compositor keeps it on the hand; `crop` is
     /// the part of the panel's image it shows. False while it is not shown.
     [[nodiscard]] bool handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrExtent2Df& size,
@@ -679,6 +684,8 @@ private:
     float waterCaustics_ = 1.0f;
     bool waterfallMist_ = true;
     bool sheathToggle_ = false;
+    void reportActionRows(const ActionRows& rows) const;
+    ActionRows actionRows_{};
     std::array<glm::vec4, 12> actionButtonRects_{};
     int loadedSlot_ = 0;
     bool pointerHasMouse_ = false;
