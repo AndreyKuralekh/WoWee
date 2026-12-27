@@ -34,7 +34,7 @@ public:
     /// Draws what was set and forgets it. `cmd` is outside any render pass;
     /// the image is left in TRANSFER_SRC. False when nothing was drawn.
     bool record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkFormat format,
-                VkImage source = VK_NULL_HANDLE, const VkImageBlit* regions = nullptr, uint32_t count = 0);
+                VkImage source = VK_NULL_HANDLE, const VkImageBlit* regions = nullptr, uint32_t count = 0, bool backing = false);
     void destroy(rendering::VkContext& ctx);
 
     [[nodiscard]] VkImage image() const { return image_.image; }

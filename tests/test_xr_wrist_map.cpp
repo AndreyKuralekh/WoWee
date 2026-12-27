@@ -2,9 +2,55 @@
 #include "xr/xr_wrist_map.hpp"
 #include <cassert>
 #include <iostream>
+#include <iomanip>
 
-int main() {
+// Optional stdin: the three rows of targetTurn and (elbow - wrist) in
+// model axes. Emit both poses relative to the joint, in metres.
+static void replay() {
     using namespace wowee::xr;
+    std::cout << std::setprecision(9);
+    glm::mat4 m(1);
+    while (std::cin >> m[0][0]) {
+        for (int i = 1; i < 9; ++i) std::cin >> m[i%3][i/3];
+        glm::vec3 elbow;
+        std::cin >> elbow.x >> elbow.y >> elbow.z;
+        assert(std::cin && glm::length(elbow) > 0);
+        auto axis = watchForearm(glm::mat3(m), elbow);
+        for (bool hybrid : {false, true}) {
+            auto p = watchPose(m,axis,hybrid);
+            assert(p.derived == hybrid);
+            assert(std::abs(glm::dot(p.along,p.back)) < 1e-4f);
+            for (auto v : {p.centre,p.along,p.back}) std::cout << v.x << ' ' << v.y << ' ' << v.z << ' ';
+        }
+        std::cout << '\n';
+    }
+}
+
+int main(int argc, char** argv) {
+    using namespace wowee::xr;
+    if (argc == 2 && std::string_view(argv[1]) == "--replay") {
+        replay();
+        return 0;
+    }
+    glm::mat4 wrist(1);
+    wrist[3] = {0.1f,0.2f,0.3f,1};
+    const auto a = watchPose(wrist,{1,0,0},false);
+    const auto b = watchPose(wrist,{1,0,0},true);
+    assert(!a.derived && b.derived);
+    assert(glm::distance(a.centre,glm::vec3(.1f,.235f,.39f)) < 1e-6f);
+    assert(std::abs(b.along.x-std::sin(glm::radians(63.f))) < 1e-5f);
+    assert(glm::distance(b.back,glm::vec3(0,1,0)) < 1e-6f);
+    assert(watchPose(wrist,{},true).centre == a.centre);
+    assert(watchPose(wrist,{0,0,-1},true).centre == a.centre);
+    const auto rotation = glm::mat4_cast(glm::angleAxis(1.3f,glm::normalize(glm::vec3(2,1,3))));
+    const auto moved = rotation*wrist;
+    const auto axis = watchForearm(glm::mat3(moved),glm::vec3(rotation[0]));
+    assert(glm::distance(watchPose(moved,axis,true).centre,glm::vec3(rotation*glm::vec4(b.centre,1))) < 1e-5f);
+    watchArms().publish(1,axis);
+    watchArms().publish(0,axis);
+    assert(watchArms().take(1) == axis);
+    assert(watchArms().take(1) == glm::vec3(0));
+    assert(watchArms().take(0) == glm::vec3(0));
     using L = WristLayout;
     for (bool left : {false,true}) {
         WristState s;

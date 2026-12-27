@@ -8,6 +8,7 @@
 #include "core/logger.hpp"
 #include "xr/frame_waits.hpp"
 #include "xr/xr_head_picture.hpp"
+#include "xr/xr_watch_trace.hpp"
 #include "xr/begin_trace.hpp"
 #include "rendering/vk_context.hpp"
 #include "rendering/vk_utils.hpp"
@@ -310,6 +311,8 @@ struct XrSystem::FrameData {
     // first time something is drawn for it.
     HeadPicture wrist{VkExtent2D{WristLayout::width, WristLayout::height}};
     WristPicture watch;
+    WatchPose watchPoseShown;
+    WatchTrace watchTrace;
     EyeSwapchain watchSheet;
     bool watchRefused = false;
     bool watchDrawn = false;
@@ -798,14 +801,12 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
     const uint32_t hand = (which == 2) != leftHanded_ ? 1 : 0;
     if (handsInWorld_.tracked[hand] && localSpace_ != XR_NULL_HANDLE) {
         const glm::mat4& wrist = handsInWorld_.joint[hand][1];
-        const glm::vec3 at(wrist[3]);
-        const glm::vec3 outOfBack = glm::normalize(glm::vec3(wrist[1]));
-        const glm::vec3 towardElbow = glm::normalize(glm::vec3(wrist[2]));
+        const auto placed = watch && opaqueWatch() ? f.watchPoseShown : watchPose(wrist, {}, false);
+        const auto outOfBack = placed.back;
+        const auto towardElbow = placed.along;
         const glm::vec3 across = hand == 0 ? -towardElbow : towardElbow;
         const glm::vec3 top = glm::cross(outOfBack, across);               // the quad's +Y
-        constexpr float kAboveSkin = 0.035f;  // metres off the joint, which is inside the wrist
-        constexpr float kAlongArm = 0.09f;    // from the wrist joint towards the elbow
-        glm::vec3 face = at + outOfBack * kAboveSkin + towardElbow * kAlongArm;
+        glm::vec3 face = placed.centre;
         if (!split && which == 1 && bar) face += top * (0.5f * barHeight + kGap + 0.5f * size.height);
         // Only while the back of the wrist faces the eyes: turned away, the
         // panel would be behind the hand and is drawn over it all the same.
@@ -1161,6 +1162,9 @@ void XrSystem::placePanel() {
 void XrSystem::recordFakePreview(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D windowExtent) {
     if (!fake_ || !frame_ || !frame_->begun) return;
     FrameData& f = *frame_;
+    // In the map probe keep the real transparent minimap pass. The usual
+    // side-by-side desktop preview overwrites it with the world from the eyes.
+    if (opaqueWatch() && core::envFlagEnabled("WOWEE_VR_UI_PROBE")) return;
     if (f.eyesCopied != (1u << kEyeCount) - 1u || windowExtent.width == 0) return;
     const VkImageSubresourceLayers whole{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .mipLevel = 0,
                                          .baseArrayLayer = 0, .layerCount = 1};
@@ -1358,7 +1362,8 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
         b.dstOffsets[0] = {int(d.x), int(d.y), 0};
         b.dstOffsets[1] = {int(d.x + d.z), int(d.y + d.w), 1};
     }
-    if (!f.wrist.record(*ctx_, cmd, format, source, regions, f.watch.count)) return;
+    if (!f.wrist.record(*ctx_, cmd, format, source, regions, f.watch.count,
+                        opaqueWatch() && !f.watch.layout.strip)) return;
     if (!fake_) {
         const auto image = f.watchSheet.images[f.watchSheet.imageIndex];
         const auto copy = copyOf({{0, 0}, {WristLayout::width, WristLayout::height}});
@@ -1804,8 +1809,32 @@ bool XrSystem::panelQuad(XrSpace& space, XrPosef& pose, XrExtent2Df& size) const
 void XrSystem::endFrame(bool submitted) {
     if (!frame_ || !frame_->begun) return;
     FrameData& f = *frame_;
+    const int side = (fake_ && wrist_.active ? wrist_.shown.left : leftHanded_) ? 0 : 1;
+    const bool located = fake_ || handsInWorld_.tracked[side];
+    const glm::mat4 joint = fake_ ? wrist_.probeWrist[side] :
+        located ? handsInWorld_.joint[side][1] : glm::mat4(1);
+    // Animation publishes before beginFrame. Consume both arms once after
+    // simulation, even on tracking loss, so no old bend carries forward.
+    const auto solved = opaqueWatch() ? watchArms().take(side) : glm::vec3(0);
+    const auto segment = located ? solved : glm::vec3(0);
+    if (opaqueWatch()) {
+        f.watchPoseShown = watchPose(joint, segment, watchMode() == WatchMode::Forearm);
+        f.watchTrace.begin(wrist_.active, fake_ ? XR_NULL_HANDLE : pointingHandSpace(), localSpace_, f.displayTime);
+    }
+    const auto saveWatch = [&](bool visible, bool sent, double duration) {
+        if (!f.watchTrace.file) return;
+        auto centre = f.views[0].pose;
+        const auto& other = f.views[1].pose.position;
+        centre.position = {(centre.position.x + other.x) * .5f, (centre.position.y + other.y) * .5f,
+                           (centre.position.z + other.z) * .5f};
+        f.watchTrace.write(f.displayTime, f.displayPeriod, duration, sent, wrist_.active,
+                           wrist_.active && wrist_.shown.strip, visible, located,
+                           wrist_.active ? f.watch.src[0] : glm::vec4(0), centre, joint,
+                           segment, f.watchPoseShown, side);
+    };
     finishDump(submitted);
     if (fake_) {
+        saveWatch(false, false, 0);
         f.begun = false;
         return;
     }
@@ -2033,6 +2062,9 @@ void XrSystem::endFrame(bool submitted) {
         f.maxEndCallMs = std::max(f.maxEndCallMs, endCallMs);
         if (showWorld && XR_SUCCEEDED(result)) ++f.stereoSubmitted;
     }
+    if (opaqueWatch())
+        saveWatch(wrist_.active && handPanels[2].subImage.swapchain != XR_NULL_HANDLE,
+                  submitted && showWorld && XR_SUCCEEDED(result), millisecondsSince(submitStart));
     if (XR_FAILED(result)) LOG_WARNING("VR: xrEndFrame failed: ", resultName(result));
     f.begun = false;
     f.worldShown = showWorld;

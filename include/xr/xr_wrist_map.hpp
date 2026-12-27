@@ -1,6 +1,6 @@
 #pragma once
 
-#include "xr/xr_target_ui.hpp"
+#include "xr/xr_wrist_anchor.hpp"
 #include <glm/glm.hpp>
 #include <cstdlib>
 #include <string_view>
@@ -8,11 +8,7 @@
 namespace wowee::xr {
 
 inline bool wristPreview() {
-    static const bool enabled = [] {
-        const char* mode = std::getenv("WOWEE_VR_RIGHT_WRIST");
-        return mode && std::string_view(mode) == "preview" && combat::singleTarget();
-    }();
-    return enabled;
+    return watchMode() != WatchMode::Off;
 }
 
 struct WristLayout {
@@ -60,6 +56,7 @@ struct WristPicture {
 
 struct WristState {
     WristLayout shown{};
+    glm::mat4 probeWrist[2]{glm::mat4(1),glm::mat4(1)};
     bool active = false;
     bool strip = false;
     bool blocked = false;

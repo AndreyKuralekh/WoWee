@@ -589,6 +589,7 @@ void Renderer::vrBeginViews() {
                 vrWristSeen_[hand] = false;
                 continue;
             }
+            if (hands.fake && xr::opaqueWatch()) xr::system().wristState().probeWrist[hand] = wrist;
             vrWristSeen_[hand] = true;
             vrWristOffset_[hand] = glm::vec3(hands.trackingToWorld * wrist[3]) - reference;
             vrWristTurn_[hand] = trackingTurn * glm::mat3(wrist);

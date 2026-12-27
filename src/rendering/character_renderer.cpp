@@ -18,6 +18,7 @@
 #include "rendering/character_renderer.hpp"
 #ifdef WOWEE_VR
 #include "xr/xr_wrist_capture.hpp"
+#include "xr/xr_wrist_anchor.hpp"
 #endif
 #include "rendering/m2_renderer.hpp"
 #include "rendering/pom_quality.hpp"
@@ -3049,6 +3050,8 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
                 LOG_INFO("VR wrist twist: active, side ", arm);
             }
         }
+        if (xr::opaqueWatch())
+            xr::watchArms().publish(arm, xr::watchForearm(instance.armReachTurn[arm], elbow - wrist));
         xr::captureWristPose({arm, upper, fore, hand, stretch, shoulder, elbow, wrist,
                               target, foreTurn, handTurn, instance.armReachTurn[arm],
                               instance.cachedModel->data, instance.activeGeosets, rig.descendants,

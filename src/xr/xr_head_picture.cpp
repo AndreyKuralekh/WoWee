@@ -102,7 +102,15 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
         !art.loadFromFile(device, "assets/shaders/vr_head_art.frag.spv")) {
         return false;
     }
-    const auto build = [&](const rendering::VkShaderModule& shade) {
+    const auto build = [&](const rendering::VkShaderModule& shade, bool under = false) {
+        auto blend = rendering::PipelineBuilder::blendAlpha();
+        if (under) {
+            // Premultiplied UI over a local solid backing. Keep every marker
+            // and leave the source window and all other wrist pixels alone.
+            blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+            blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        }
         return rendering::PipelineBuilder()
                     .setShaders(vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT),
                                 shade.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
@@ -113,14 +121,14 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
                     .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
                     .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
                     .setNoDepthTest()
-                    .setColorBlendAttachment(rendering::PipelineBuilder::blendAlpha())
+                    .setColorBlendAttachment(blend)
                     .setMultisample(VK_SAMPLE_COUNT_1_BIT)
                     .setLayout(layout_)
                     .setRenderPass(pass_)
                     .setDynamicStates(rendering::viewportAndScissorDynamic())
                     .build(device, ctx.getPipelineCache());
     };
-    pipeline_ = build(frag);
+    pipeline_ = build(frag, overlay_);
     artPipeline_ = build(art);
     vert.destroy();
     frag.destroy();
@@ -139,7 +147,7 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
 }
 
 bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkFormat format,
-                         VkImage source, const VkImageBlit* regions, uint32_t count) {
+                         VkImage source, const VkImageBlit* regions, uint32_t count, bool backing) {
     if (overlay_ && (!source || !regions || !count)) return false;
     if (failed_ || indices_.empty()) return false;
     if (pipeline_ == VK_NULL_HANDLE && !create(ctx, format)) {
@@ -203,7 +211,15 @@ bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkForma
     const VkDeviceSize zero = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame].buffer, &zero);
     vkCmdBindIndexBuffer(cmd, indexBuffer_[frame].buffer, 0, VK_INDEX_TYPE_UINT32);
-    vkCmdDrawIndexed(cmd, static_cast<uint32_t>(indices_.size()), 1, 0, 0, 0);
+    // The first two triangles are a plain rectangle exactly under the map.
+    uint32_t first = 0;
+    if (overlay_ && backing && texture_ && indices_.size() >= 6) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
+        vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, artPipeline_);
+        first = 6;
+    }
+    vkCmdDrawIndexed(cmd, static_cast<uint32_t>(indices_.size()) - first, 1, first, 0, 0);
     vkCmdEndRenderPass(cmd);
     drop();
     return true;

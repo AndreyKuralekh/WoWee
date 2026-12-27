@@ -123,9 +123,11 @@ inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::
         pic.count = 1;
         key(WristLayout::Switch,"Карта");
     } else {
+        const auto c = layout.mapCentre();
+        if (opaqueWatch())
+            dl.AddRectFilled({c.x-156,c.y-156},{c.x+156,c.y+156},ink);
         dl.AddRect({3,3},{827,377},brass,10,0,5);
         dl.AddRect({10,10},{820,370},IM_COL32(94,75,45,255),8,0,2);
-        const auto c = layout.mapCentre();
         const auto inset = [&](glm::vec4 area, float fraction) {
             return area + fraction * glm::vec4(area.z,area.w,-2*area.z,-2*area.w);
         };
