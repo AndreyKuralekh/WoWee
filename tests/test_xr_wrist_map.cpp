@@ -26,10 +26,40 @@ static void replay() {
     }
 }
 
+// Input per frame: display time (ns), visible dial, wrist xyz, quaternion
+// xyzw and solved elbow direction in wrist space. Output B and B2 for the
+// very same motion so a faster hand in one recording cannot bias the test.
+static void replayWatch() {
+    using namespace wowee::xr;
+    WatchCorrection filter;
+    int64_t ns;
+    bool active;
+    glm::vec3 w, e;
+    glm::quat q;
+    std::cout << std::setprecision(9);
+    while (std::cin >> ns >> active >> w.x >> w.y >> w.z >> q.x >> q.y >> q.z >> q.w >> e.x >> e.y >> e.z) {
+        auto m = glm::mat4_cast(glm::normalize(q));
+        m[3] = glm::vec4(w,1);
+        if (!active) filter = {};
+        for (auto ptr : {static_cast<WatchCorrection*>(nullptr), &filter}) {
+            const auto r = watchPose(m,e,true,active ? ptr : nullptr,ns);
+            assert(std::abs(glm::dot(r.along,r.back)) < 1e-5f);
+            assert(std::abs(glm::length(r.centre-w) - std::hypot(.09f,.035f)) < 1e-5f);
+            for (auto v : {r.centre,r.along,r.back}) std::cout << v.x << ' ' << v.y << ' ' << v.z << ' ';
+        }
+        std::cout << filter.filtered << '\n';
+    }
+    assert(std::cin.eof());
+}
+
 int main(int argc, char** argv) {
     using namespace wowee::xr;
     if (argc == 2 && std::string_view(argv[1]) == "--replay") {
         replay();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--watch") {
+        replayWatch();
         return 0;
     }
     glm::mat4 wrist(1);
@@ -46,10 +76,38 @@ int main(int argc, char** argv) {
     const auto moved = rotation*wrist;
     const auto axis = watchForearm(glm::mat3(moved),glm::vec3(rotation[0]));
     assert(glm::distance(watchPose(moved,axis,true).centre,glm::vec3(rotation*glm::vec4(b.centre,1))) < 1e-5f);
+    // A single abrupt elbow change takes three equal steps. Rigid motion
+    // of the wrist, even during those steps, must remain instantaneous.
+    WatchCorrection f;
+    constexpr int64_t tick = 14'000'000;
+    const glm::vec3 forward(0,0,1), sideways(1,0,0);
+    watchPose(wrist,forward,true,&f,tick);
+    for (int n = 1; n <= 3; ++n) {
+        const auto r = watchPose(moved,sideways,true,&f,(n+1)*tick);
+        const auto expected = glm::vec3(rotation * glm::vec4(std::sin(glm::radians(n*21.f)),0,
+                                                               std::cos(glm::radians(n*21.f)),0));
+        assert(glm::distance(r.along,expected) < 1e-5f);
+        assert(f.filtered == (n < 3));
+    }
+    assert(glm::distance(watchPose(wrist,forward,true,&f,4*tick+20'000'000).centre,a.centre) < 1e-6f);
+    assert(!f.filtered);
+    watchPose(wrist,sideways,true,&f,4*tick+21'000'000);
+    assert(f.filtered);
+    watchPose(wrist,{},true,&f,6*tick);
+    assert(!f.filtered && !f.lastNs);
+    assert(glm::distance(watchPose(wrist,sideways,true,&f,7*tick).centre,b.centre)<1e-6f);
+    f = {};
+    const glm::vec3 five(glm::radians(5.f),0,0);
+    f.apply({},tick);
+    assert(f.apply(five,2*tick) == five && !f.filtered);
+    assert(f.apply(3.f*five,2*tick) == 3.f*five && !f.filtered);
+    watchArms().markWrist(1,tick);
     watchArms().publish(1,axis);
+    watchArms().markWrist(1,2*tick);
     watchArms().publish(0,axis);
-    assert(watchArms().take(1) == axis);
-    assert(watchArms().take(1) == glm::vec3(0));
+    int64_t sampleNs = 0;
+    assert(watchArms().take(1,&sampleNs) == axis && sampleNs == tick);
+    assert(watchArms().take(1,&sampleNs) == glm::vec3(0) && sampleNs == 0);
     assert(watchArms().take(0) == glm::vec3(0));
     using L = WristLayout;
     for (bool left : {false,true}) {

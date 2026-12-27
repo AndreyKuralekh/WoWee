@@ -56,6 +56,8 @@ struct WristPicture {
 
 struct WristState {
     WristLayout shown{};
+    int64_t sampleNs = 0;
+    const char* stage = "no_ui";
     glm::mat4 probeWrist[2]{glm::mat4(1),glm::mat4(1)};
     bool active = false;
     bool strip = false;

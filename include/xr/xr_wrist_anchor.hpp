@@ -3,6 +3,8 @@
 #include "xr/xr_target_ui.hpp"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <algorithm>
+#include <cstdint>
 #include <cmath>
 #include <cstdlib>
 #include <mutex>
@@ -10,13 +12,14 @@
 
 namespace wowee::xr {
 
-enum class WatchMode { Off, Preview, Wrist, Forearm };
+enum class WatchMode { Off, Preview, Wrist, Forearm, B2 };
 
 inline WatchMode watchMode() {
     static const auto selected = [] {
         const char* value = std::getenv("WOWEE_VR_RIGHT_WRIST");
         if (!value || !combat::singleTarget()) return WatchMode::Off;
         const std::string_view key(value);
+        if (key == "forearm-b2") return WatchMode::B2;
         if (key == "wrist") return WatchMode::Wrist;
         if (key == "forearm") return WatchMode::Forearm;
         return key == "preview" ? WatchMode::Preview : WatchMode::Off;
@@ -25,7 +28,12 @@ inline WatchMode watchMode() {
 }
 
 inline bool opaqueWatch() {
-    return watchMode() == WatchMode::Wrist || watchMode() == WatchMode::Forearm;
+    return watchMode() == WatchMode::Wrist || watchMode() == WatchMode::Forearm || watchMode() == WatchMode::B2;
+}
+
+inline const char* watchLabel() {
+    return watchMode() == WatchMode::B2 ? "forearm-b2" :
+           watchMode() == WatchMode::Forearm ? "forearm" : "wrist";
 }
 
 // This direction is expressed in the tracked wrist basis, not world or
@@ -40,21 +48,53 @@ struct WatchPose {
     bool derived = false;
 };
 
-inline WatchPose watchPose(const glm::mat4& wrist, glm::vec3 forearm, bool hybrid) {
+// Only the local swing contributed by the elbow can be spread over three
+// frames. Use increments of the raw signal, so consecutive jumps overlap
+// additively and small motions of the controller always pass through.
+struct WatchCorrection {
+    int64_t lastNs = 0;
+    glm::vec3 previous{}, carry{};
+    bool filtered = false;
+
+    glm::vec3 apply(glm::vec3 raw, int64_t ns) {
+        const bool continuous = lastNs > 0 && ns > lastNs && ns - lastNs < 20'000'000;
+        const auto delta = raw - previous;
+        const auto jump = continuous && glm::length(delta) > glm::radians(6.f)
+                            ? delta : glm::vec3(0);
+        const auto remainder = continuous ? (2.f * jump + carry) / 3.f : glm::vec3(0);
+        previous = raw;
+        lastNs = ns;
+        carry = jump;
+        filtered = glm::length(remainder) > 1e-6f;
+        return raw - remainder;
+    }
+};
+
+inline WatchPose watchPose(const glm::mat4& wrist, glm::vec3 forearm, bool hybrid,
+                           WatchCorrection* filter = nullptr, int64_t ns = 0) {
     glm::mat3 basis(wrist);
     const float len = glm::length(forearm);
     const bool use = hybrid && len > 0.95f && len < 1.05f;
+    if (!use && filter) *filter = {};
     if (use) {
         // Swing the whole face from the hand's +Z toward the elbow. Preserve
-        // pronation and never interpolate between frames. Fade out if folded
+        // pronation and fade out if folded
         // almost back on itself, where the shortest rotation is ambiguous.
         const auto v = forearm / len;
         const glm::vec3 axis(-v.y, v.x, 0);
         const float sine = glm::length(axis);
+        glm::vec3 swing(0);
         if (sine > 1e-5f) {
             const float turn = std::min(0.70f * std::atan2(sine, v.z), glm::radians(65.f)) *
                                glm::smoothstep(-1.f, -0.50f, v.z);
-            basis *= glm::mat3_cast(glm::angleAxis(turn, axis / sine));
+            if (filter) swing = turn * (axis / sine);
+            else basis *= glm::mat3_cast(glm::angleAxis(turn, axis / sine));
+        }
+        if (filter) {
+            swing = filter->apply(swing, ns);
+            const float angle = glm::length(swing);
+            if (angle > 1e-6f)
+                basis *= glm::mat3_cast(glm::angleAxis(std::min(angle, glm::radians(65.f)), swing / angle));
         }
     }
     const auto back = glm::normalize(basis[1]);
@@ -67,14 +107,23 @@ inline WatchPose watchPose(const glm::mat4& wrist, glm::vec3 forearm, bool hybri
 class WatchArms {
     std::mutex lock_;
     glm::vec3 arms_[2]{};
+    int64_t trackedNs_[2]{}, solvedNs_[2]{};
 public:
+    // Stamp the same wrist sample that vrBeginViews cached for vrPlaceBody.
+    void markWrist(int side, int64_t ns) {
+        std::lock_guard guard(lock_);
+        trackedNs_[side] = ns;
+    }
     void publish(int side, glm::vec3 axis) {
         std::lock_guard guard(lock_);
         arms_[side] = axis;
+        solvedNs_[side] = trackedNs_[side];
     }
-    glm::vec3 take(int side) {
+    glm::vec3 take(int side, int64_t* ns = nullptr) {
         std::lock_guard guard(lock_);
         const auto result = arms_[side];
+        if (ns) *ns = solvedNs_[side];
+        solvedNs_[0] = solvedNs_[1] = 0;
         arms_[0] = arms_[1] = glm::vec3(0);
         return result;
     }

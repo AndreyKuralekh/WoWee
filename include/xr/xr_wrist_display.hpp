@@ -16,9 +16,10 @@ inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::
                       const ui::Widget* menu, const ui::WidgetTree& tree, glm::vec4 bar, bool square, bool probe) {
     auto& vr = system();
     auto& state = vr.wristState();
+    state.stage = "menu_missing";
     if (!menu || !menu->visible || menu->rectH <= 18 || bar.z <= 0 || bar.w <= 0) return;
     const auto self = std::dynamic_pointer_cast<game::Unit>(game.getEntityManager().getEntity(game.getPlayerGuid()));
-    if (!self) return;
+    if (!self) { state.stage = "player_missing"; return; }
     const float scale = tree.uiScale();
     const float h = ImGui::GetIO().DisplaySize.y;
     // Reject an unrelated frame covering the centre of the dial. Do not
@@ -43,6 +44,7 @@ inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::
     auto& layout = pic.layout;
     layout.left = !vr.rightHandPoints();
     layout.strip = state.strip;
+    state.stage = "menu_clip";
     if (!layout.clip(bar,{ImGui::GetIO().DisplaySize.x,h})) return;
     layout.menuPixel = {(menu->left + menu->rectW * 0.5f) * scale,
                         h - (menu->bottom + (menu->rectH - 18) * 0.5f) * scale};
@@ -61,7 +63,7 @@ inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::
                  " portrait=", face && face->visible && face->externalTexture ? 1 : 0);
         lastMode = mode;
     }
-    if (!mode) return;
+    if (!mode) { state.stage = "map_unavailable"; return; }
 
     ImDrawList dl(ImGui::GetDrawListSharedData());
     dl._ResetForNewFrame();

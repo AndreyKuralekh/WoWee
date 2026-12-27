@@ -312,6 +312,7 @@ struct XrSystem::FrameData {
     HeadPicture wrist{VkExtent2D{WristLayout::width, WristLayout::height}};
     WristPicture watch;
     WatchPose watchPoseShown;
+    WatchCorrection watchCorrection;
     WatchTrace watchTrace;
     EyeSwapchain watchSheet;
     bool watchRefused = false;
@@ -863,6 +864,8 @@ void XrSystem::updateCrouch(float headDropMetres) {
 }
 
 void XrSystem::beginFrame() {
+    wrist_.stage = "no_ui";
+    wrist_.sampleNs = 0;
     if (fake_) {
         FrameData& f = *frame_;
         f.begun = true;
@@ -997,6 +1000,7 @@ void XrSystem::beginFrame() {
     }
     xr::markBegin(xr::BeginPart::Locate);
     locateHands(f.displayTime);
+    wrist_.sampleNs = f.displayTime;
     if (bodyCapture_.recording()) {
         XrPosef head = f.views[0].pose;
         const auto& right = f.views[1].pose.position;
@@ -1327,15 +1331,19 @@ void XrSystem::endInterfacePass(VkCommandBuffer cmd, VkImage windowImage, VkExte
 }
 
 void XrSystem::setWristPicture(const ImDrawList& list, const WristPicture& picture, VkDescriptorSet atlas) {
+    wrist_.stage = "texture_unavailable";
     if (!atlas || !frame_ || frame_->watchRefused || frame_->wrist.failed()) return;
+    wrist_.stage = "awaiting_copy";
     frame_->watch = picture;
     frame_->wrist.set(list, WristLayout::width, WristLayout::height, atlas);
 }
 
 void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D extent) {
     FrameData& f = *frame_;
-    if (!ctx_ || !f.wrist.pending() || (!fake_ && !f.watchSheet.acquired) ||
-        handPanelWindow_.x <= 0 || handPanelWindow_.y <= 0 || f.watch.count > 2) return;
+    if (!ctx_ || !f.wrist.pending()) return;
+    if (!fake_ && !f.watchSheet.acquired) { wrist_.stage = "sheet_not_acquired"; return; }
+    wrist_.stage = "invalid_crop";
+    if (handPanelWindow_.x <= 0 || handPanelWindow_.y <= 0 || f.watch.count > 2) return;
     const auto format = plainFormat(fake_ ? ctx_->getSwapchainFormat() : f.eyeFormat);
     if (!f.wrist.image()) {
         VkFormatProperties src{}, dst{};
@@ -1362,6 +1370,7 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
         b.dstOffsets[0] = {int(d.x), int(d.y), 0};
         b.dstOffsets[1] = {int(d.x + d.z), int(d.y + d.w), 1};
     }
+    wrist_.stage = "draw_failed";
     if (!f.wrist.record(*ctx_, cmd, format, source, regions, f.watch.count,
                         opaqueWatch() && !f.watch.layout.strip)) return;
     if (!fake_) {
@@ -1376,6 +1385,7 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
         wrist_.shown.left != f.watch.layout.left || wrist_.shown.clippedStrip.z == 0)))
         LOG_INFO("VR wrist texture: ", f.watch.layout.strip ? "strip" : f.watch.layout.left ? "left" : "right",
                  " regions=", f.watch.count);
+    wrist_.stage = "drawn";
     f.watchDrawn = true;
     wrist_.shown = f.watch.layout;
     wrist_.active = true;
@@ -1533,7 +1543,10 @@ void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D 
         source = f.interfaceImage;
         sourceExtent = f.interfaceExtent;
     }
-    if (!f.panel.acquired || !sameExtent(sourceExtent, f.panelExtent)) return;
+    if (!f.panel.acquired || !sameExtent(sourceExtent, f.panelExtent)) {
+        wrist_.stage = !f.panel.acquired ? "panel_not_acquired" : "panel_resized";
+        return;
+    }
 
     // The windows standing on their own this frame, lifted off the panel.
     std::vector<XrRect2Di> lifted;
@@ -1815,10 +1828,17 @@ void XrSystem::endFrame(bool submitted) {
         located ? handsInWorld_.joint[side][1] : glm::mat4(1);
     // Animation publishes before beginFrame. Consume both arms once after
     // simulation, even on tracking loss, so no old bend carries forward.
-    const auto solved = opaqueWatch() ? watchArms().take(side) : glm::vec3(0);
+    int64_t sampleNs = 0;
+    const auto solved = opaqueWatch() ? watchArms().take(side, &sampleNs) : glm::vec3(0);
     const auto segment = located ? solved : glm::vec3(0);
     if (opaqueWatch()) {
-        f.watchPoseShown = watchPose(joint, segment, watchMode() == WatchMode::Forearm);
+        const bool b2 = watchMode() == WatchMode::B2;
+        const bool map = wrist_.active && !wrist_.shown.strip && located && submitted && f.shouldRender;
+        if (b2 && !map) f.watchCorrection = {};
+        const auto nowNs = fake_ ? std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count() : f.displayTime;
+        f.watchPoseShown = watchPose(joint, segment, b2 || watchMode() == WatchMode::Forearm,
+                                    b2 && map ? &f.watchCorrection : nullptr, nowNs);
         f.watchTrace.begin(wrist_.active, fake_ ? XR_NULL_HANDLE : pointingHandSpace(), localSpace_, f.displayTime);
     }
     const auto saveWatch = [&](bool visible, bool sent, double duration) {
@@ -1830,7 +1850,7 @@ void XrSystem::endFrame(bool submitted) {
         f.watchTrace.write(f.displayTime, f.displayPeriod, duration, sent, wrist_.active,
                            wrist_.active && wrist_.shown.strip, visible, located,
                            wrist_.active ? f.watch.src[0] : glm::vec4(0), centre, joint,
-                           segment, f.watchPoseShown, side);
+                           segment, f.watchPoseShown, side, sampleNs, f.watchCorrection.filtered, wrist_.stage);
     };
     finishDump(submitted);
     if (fake_) {
@@ -2062,9 +2082,21 @@ void XrSystem::endFrame(bool submitted) {
         f.maxEndCallMs = std::max(f.maxEndCallMs, endCallMs);
         if (showWorld && XR_SUCCEEDED(result)) ++f.stereoSubmitted;
     }
-    if (opaqueWatch())
-        saveWatch(wrist_.active && handPanels[2].subImage.swapchain != XR_NULL_HANDLE,
-                  submitted && showWorld && XR_SUCCEEDED(result), millisecondsSince(submitStart));
+    if (opaqueWatch()) {
+        const double duration = millisecondsSince(submitStart);
+        const bool sent = showWorld && XR_SUCCEEDED(result);
+        const bool visible = sent && wrist_.active && handPanels[2].subImage.swapchain != XR_NULL_HANDLE;
+        if (!sent) wrist_.stage = "world_not_sent";
+        else if (!showPanel) wrist_.stage = "panel_not_sent";
+        else if (visible) wrist_.stage = located ? "visible" : "fallback_space";
+        else if (wrist_.active) {
+            const auto& face = f.watchPoseShown;
+            const float facing = glm::dot(face.back, glm::normalize(head - face.centre));
+            wrist_.stage = located && facing < 0.15f ? "edge_on" : "quad_unavailable";
+        }
+        saveWatch(visible, sent, duration);
+        if (!visible) f.watchCorrection = {};
+    }
     if (XR_FAILED(result)) LOG_WARNING("VR: xrEndFrame failed: ", resultName(result));
     f.begun = false;
     f.worldShown = showWorld;
