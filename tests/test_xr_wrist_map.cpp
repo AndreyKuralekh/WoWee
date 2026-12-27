@@ -52,10 +52,45 @@ static void replayWatch() {
     assert(std::cin.eof());
 }
 
+// display_ns ik_ns tracked map_visible side wrist_xyz wrist_xyzw elbow_xyz
+// Return B2 and B3 from identical inputs, then the selected stamp and flag.
+static void replaySync() {
+    using namespace wowee::xr;
+    WatchSync sync;
+    WatchCorrection b2, b3;
+    int64_t ns, ik;
+    int side;
+    bool tracked, visible;
+    glm::vec3 w, e;
+    glm::quat q;
+    std::cout << std::setprecision(9);
+    while (std::cin >> ns >> ik >> tracked >> visible >> side >> w.x >> w.y >> w.z
+                    >> q.x >> q.y >> q.z >> q.w >> e.x >> e.y >> e.z) {
+        auto joint = glm::mat4_cast(glm::normalize(q));
+        joint[3] = glm::vec4(w,1);
+        const auto anchor = sync.select(side,joint,tracked,ns,ik);
+        if (!tracked) e = {};
+        if (!anchor.synced) b3 = {};
+        if (!visible) { b2 = {}; b3 = {}; }
+        const auto baseline = watchPose(joint,e,true,visible ? &b2 : nullptr,ns);
+        const auto aligned = watchPose(anchor.joint,e,true,visible ? &b3 : nullptr,ns);
+        for (auto r : {baseline,aligned}) {
+            assert(std::abs(glm::dot(r.along,r.back)) < 1e-5f);
+            for (auto v : {r.centre,r.along,r.back}) std::cout << v.x << ' ' << v.y << ' ' << v.z << ' ';
+        }
+        std::cout << anchor.ns << ' ' << anchor.synced << '\n';
+    }
+    assert(std::cin.eof());
+}
+
 int main(int argc, char** argv) {
     using namespace wowee::xr;
     if (argc == 2 && std::string_view(argv[1]) == "--replay") {
         replay();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--watch-b3") {
+        replaySync();
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--watch") {
@@ -109,6 +144,20 @@ int main(int argc, char** argv) {
     assert(watchArms().take(1,&sampleNs) == axis && sampleNs == tick);
     assert(watchArms().take(1,&sampleNs) == glm::vec3(0) && sampleNs == 0);
     assert(watchArms().take(0) == glm::vec3(0));
+    WatchSync sync;
+    assert(!sync.select(1,wrist,true,tick,0).synced);
+    const auto first = sync.select(1,moved,true,2*tick,tick);
+    assert(first.synced && first.ns == tick && first.joint == wrist);
+    const auto second = sync.select(1,wrist,true,3*tick,2*tick);
+    assert(second.synced && second.joint == moved);
+    // Fail closed on a stale timestamp, changing hands or losing tracking.
+    assert(!sync.select(1,moved,true,4*tick,2*tick).synced);
+    assert(!sync.select(0,wrist,true,5*tick,4*tick).synced);
+    assert(!sync.select(0,moved,false,6*tick,5*tick).synced);
+    assert(!sync.select(0,wrist,true,7*tick,5*tick).synced);
+    const auto current = sync.select(0,moved,true,8*tick,8*tick);
+    assert(current.synced && current.joint == moved);
+    assert(!sync.select(0,wrist,true,0,0).synced);
     using L = WristLayout;
     for (bool left : {false,true}) {
         WristState s;

@@ -313,6 +313,7 @@ struct XrSystem::FrameData {
     WristPicture watch;
     WatchPose watchPoseShown;
     WatchCorrection watchCorrection;
+    WatchSync watchSync;
     WatchTrace watchTrace;
     EyeSwapchain watchSheet;
     bool watchRefused = false;
@@ -867,6 +868,11 @@ void XrSystem::beginFrame() {
     wrist_.stage = "no_ui";
     wrist_.sampleNs = 0;
     if (fake_) {
+        // No OpenXR display time in the simulator. Use a monotonic stamp
+        // for the same matching path, keeping display_ns zero in the trace.
+        if (watchMode() == WatchMode::B3)
+            wrist_.sampleNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
         FrameData& f = *frame_;
         f.begun = true;
         f.shouldRender = true;
@@ -1831,14 +1837,22 @@ void XrSystem::endFrame(bool submitted) {
     int64_t sampleNs = 0;
     const auto solved = opaqueWatch() ? watchArms().take(side, &sampleNs) : glm::vec3(0);
     const auto segment = located ? solved : glm::vec3(0);
+    WatchAnchor anchor{joint, located ? wrist_.sampleNs : 0, false};
     if (opaqueWatch()) {
-        const bool b2 = watchMode() == WatchMode::B2;
+        const bool sync = watchMode() == WatchMode::B3;
+        const bool corrected = sync || watchMode() == WatchMode::B2;
+        if (sync) {
+            anchor = f.watchSync.select(side, joint, located, wrist_.sampleNs, sampleNs);
+            if (!anchor.synced) f.watchCorrection = {};
+        }
         const bool map = wrist_.active && !wrist_.shown.strip && located && submitted && f.shouldRender;
-        if (b2 && !map) f.watchCorrection = {};
+        if (corrected && !map) f.watchCorrection = {};
         const auto nowNs = fake_ ? std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count() : f.displayTime;
-        f.watchPoseShown = watchPose(joint, segment, b2 || watchMode() == WatchMode::Forearm,
-                                    b2 && map ? &f.watchCorrection : nullptr, nowNs);
+        // Keep B2's local correction on the display clock. Only the
+        // underlying joint changes, for both rendering and pointer tests.
+        f.watchPoseShown = watchPose(anchor.joint, segment, corrected || watchMode() == WatchMode::Forearm,
+                                    corrected && map ? &f.watchCorrection : nullptr, nowNs);
         f.watchTrace.begin(wrist_.active, fake_ ? XR_NULL_HANDLE : pointingHandSpace(), localSpace_, f.displayTime);
     }
     const auto saveWatch = [&](bool visible, bool sent, double duration) {
@@ -1850,7 +1864,8 @@ void XrSystem::endFrame(bool submitted) {
         f.watchTrace.write(f.displayTime, f.displayPeriod, duration, sent, wrist_.active,
                            wrist_.active && wrist_.shown.strip, visible, located,
                            wrist_.active ? f.watch.src[0] : glm::vec4(0), centre, joint,
-                           segment, f.watchPoseShown, side, sampleNs, f.watchCorrection.filtered, wrist_.stage);
+                           segment, f.watchPoseShown, side, sampleNs, f.watchCorrection.filtered,
+                           wrist_.stage, wrist_.sampleNs, anchor);
     };
     finishDump(submitted);
     if (fake_) {

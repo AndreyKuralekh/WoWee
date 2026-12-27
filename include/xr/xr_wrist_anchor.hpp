@@ -12,13 +12,14 @@
 
 namespace wowee::xr {
 
-enum class WatchMode { Off, Preview, Wrist, Forearm, B2 };
+enum class WatchMode { Off, Preview, Wrist, Forearm, B2, B3 };
 
 inline WatchMode watchMode() {
     static const auto selected = [] {
         const char* value = std::getenv("WOWEE_VR_RIGHT_WRIST");
         if (!value || !combat::singleTarget()) return WatchMode::Off;
         const std::string_view key(value);
+        if (key == "forearm-b3") return WatchMode::B3;
         if (key == "forearm-b2") return WatchMode::B2;
         if (key == "wrist") return WatchMode::Wrist;
         if (key == "forearm") return WatchMode::Forearm;
@@ -28,11 +29,13 @@ inline WatchMode watchMode() {
 }
 
 inline bool opaqueWatch() {
-    return watchMode() == WatchMode::Wrist || watchMode() == WatchMode::Forearm || watchMode() == WatchMode::B2;
+    const auto mode = watchMode();
+    return mode == WatchMode::Wrist || mode == WatchMode::Forearm || mode == WatchMode::B2 || mode == WatchMode::B3;
 }
 
 inline const char* watchLabel() {
-    return watchMode() == WatchMode::B2 ? "forearm-b2" :
+    return watchMode() == WatchMode::B3 ? "forearm-b3" :
+           watchMode() == WatchMode::B2 ? "forearm-b2" :
            watchMode() == WatchMode::Forearm ? "forearm" : "wrist";
 }
 
@@ -46,6 +49,33 @@ inline glm::vec3 watchForearm(const glm::mat3& wrist, glm::vec3 toElbow) {
 struct WatchPose {
     glm::vec3 centre{}, along{}, back{};
     bool derived = false;
+};
+
+// B3 keeps only the immediately preceding raw sample. Never feed a
+// previously displayed (and possibly delayed) pose back into the history.
+struct WatchAnchor {
+    glm::mat4 joint{1};
+    int64_t ns = 0;
+    bool synced = false;
+};
+
+class WatchSync {
+    WatchAnchor previous_{};
+    int side_ = -1;
+public:
+    WatchAnchor select(int side, const glm::mat4& joint, bool tracked, int64_t ns, int64_t ikNs) {
+        if (!tracked || ns <= 0) {
+            previous_ = {};
+            side_ = -1;
+            return {joint, 0, false};
+        }
+        WatchAnchor result{joint, ns, ikNs == ns};
+        if (side_ == side && ikNs > 0 && ikNs < ns && ikNs == previous_.ns)
+            result = {previous_.joint, ikNs, true};
+        previous_ = {joint, ns, false};
+        side_ = side;
+        return result;
+    }
 };
 
 // Only the local swing contributed by the elbow can be spread over three
