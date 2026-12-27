@@ -872,6 +872,7 @@ void XrSystem::beginFrame() {
     wrist_.sampleNs = 0;
     wrist_.late = {};
     wrist_.mount = {};
+    if (meridianM1()) for (auto& eye : wrist_.projections) eye = {};
     if (fake_) {
         // No OpenXR display time in the simulator. Use a monotonic stamp
         // for the same matching path, keeping display_ns zero in the trace.
@@ -1892,10 +1893,13 @@ void XrSystem::endFrame(bool submitted) {
                            wrist_.active && wrist_.shown.strip, visible, located,
                            wrist_.active ? f.watch.src[0] : glm::vec4(0), centre, joint,
                            segment, f.watchPoseShown, side, sampleNs, f.watchCorrection.filtered,
-                           wrist_.stage, wrist_.sampleNs, anchor, wrist_.late, wrist_.hover);
+                           wrist_.stage, wrist_.sampleNs, anchor, wrist_.late, wrist_.hover, wrist_);
     };
     finishDump(submitted);
     if (fake_) {
+        if (meridianM1() && wrist_.active && wrist_.shown.meridian && wrist_.shown.open)
+            for (auto& eye : wrist_.projections)
+                eye.compare(f.watchPoseShown.centre,f.watchPoseShown.along,.166f);
         saveWatch(false, false, 0);
         f.begun = false;
         return;
@@ -2138,6 +2142,15 @@ void XrSystem::endFrame(bool submitted) {
             const float facing = glm::dot(face.back, glm::normalize(head - face.centre));
             wrist_.stage = located && facing < 0.15f ? "edge_on" : "quad_unavailable";
         }
+        if (meridianM1() && visible && wrist_.shown.meridian && handPanels[2].space == localSpace_) {
+            const auto& quad = handPanels[2];
+            const auto& p = quad.pose.position;
+            const auto& q = quad.pose.orientation;
+            const auto axis = glm::quat(q.w,q.x,q.y,q.z)*glm::vec3(1,0,0);
+            for (auto& eye : wrist_.projections)
+                eye.compare({p.x,p.y,p.z},axis,quad.size.width);
+        }
+        if (!sent && meridianM1()) wrist_.stability = {};
         saveWatch(visible, sent, duration);
         if (!visible) f.watchCorrection = {};
     }

@@ -1199,7 +1199,13 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
     const uint32_t frame = vkCtx->getCurrentFrame();
     const xr::EyeView& view = vrEyes_->views.eye[eye];
     const auto* cuff = vrEyes_->cuffVisible ? &vrEyes_->cuff : nullptr;
-    const auto& from = cuff ? view.view : view.fromTracking;
+    const bool direct = cuff && xr::meridianM1();
+    const auto& from = cuff && !direct ? view.view : view.fromTracking;
+    if (direct) {
+        auto& vr = xr::system();
+        vr.wristState().projections[eye].capture(view.projection,from,cuff->model,view.view,
+            vr.handsInWorld().trackingToWorld,glm::vec2(vrEyes_->extent.width,vrEyes_->extent.height));
+    }
     if (secondaryOnly) {
         const VkCommandBuffer hands =
             vrEyes_->hands.recordSecondary(frame, eye, vkCtx->getImGuiRenderPass(), vrEyes_->framebuffer[eye],
@@ -1355,16 +1361,22 @@ void Renderer::vrRenderEyes() {
             const auto& world = vr.handsInWorld().trackingToWorld;
             const glm::mat3 inv = glm::inverse(glm::mat3(world));
             const auto& center = vrEyes_->views.center;
-            const auto eye = inv * (center.position-glm::vec3(world[3]));
-            const auto forward = -glm::normalize(inv * glm::vec3(glm::inverse(center.view)[2]));
-            state.mount.place(state.late.anchor.joint,glm::normalize(inv*arm),eye,forward,
+            const bool direct = xr::meridianM1();
+            const auto trackingPose = direct ? glm::inverse(center.fromTracking) : glm::mat4(1);
+            const auto eye = direct ? glm::vec3(trackingPose[3]) : inv * (center.position-glm::vec3(world[3]));
+            const auto forward = -glm::normalize(direct ? glm::vec3(trackingPose[2])
+                                                       : inv * glm::vec3(glm::inverse(center.view)[2]));
+            auto axis = glm::normalize(inv*arm);
+            if (direct) axis = state.stability.apply(state.late.anchor.joint,axis,state.sampleNs);
+            state.mount.place(state.late.anchor.joint,axis,eye,forward,
                               state.active && state.shown.meridian && state.shown.open);
             if (state.mount.valid) {
-                cuff.model = world * state.mount.model;
+                cuff.model = direct ? state.mount.model : world * state.mount.model;
                 cuff.levels = {};
                 vrEyes_->cuffVisible = true;
             }
         }
+        if (!state.mount.valid) state.stability = {};
     } else if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[0] && vrGameHandler_ &&
         characterRenderer && !(animationController_ && (animationController_->isMounted() ||
                                                         animationController_->isTaxiFlight())) &&

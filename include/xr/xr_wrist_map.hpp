@@ -61,6 +61,8 @@ struct WristState {
     WatchSync lateSync;
     LateWrist late;
     MeridianMount mount;
+    MeridianStability stability;
+    MeridianProjection projections[2];
     const char* stage = "no_ui";
     glm::mat4 probeWrist[2]{glm::mat4(1),glm::mat4(1)};
     bool active = false;

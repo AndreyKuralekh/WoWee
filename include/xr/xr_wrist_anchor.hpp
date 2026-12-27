@@ -14,13 +14,20 @@ namespace wowee::xr {
 
 enum class WatchMode { Off, Preview, Wrist, Forearm, B2, B3, B4 };
 
-inline bool meridianMode() {
-    static const bool selected = [] {
+inline std::string_view meridianVariant() {
+    static const std::string_view variant = []() -> std::string_view {
         const char* v = std::getenv("WOWEE_VR_RIGHT_WRIST");
-        return v && std::string_view(v) == "meridian" && combat::singleTarget();
+        if (!v || !combat::singleTarget()) return {};
+        const std::string_view name(v);
+        if (name == "meridian-m1") return "meridian-m1";
+        if (name == "meridian") return "meridian";
+        return {};
     }();
-    return selected;
+    return variant;
 }
+
+inline bool meridianM1() { return meridianVariant() == "meridian-m1"; }
+inline bool meridianMode() { return !meridianVariant().empty(); }
 
 inline WatchMode watchMode() {
     static const auto selected = [] {
@@ -44,7 +51,7 @@ inline bool opaqueWatch() {
 }
 
 inline const char* watchLabel() {
-    return meridianMode() ? "meridian" :
+    return meridianM1() ? "meridian-m1" : meridianMode() ? "meridian" :
            watchMode() == WatchMode::B4 ? "forearm-b4" :
            watchMode() == WatchMode::B3 ? "forearm-b3" :
            watchMode() == WatchMode::B2 ? "forearm-b2" :
@@ -177,6 +184,90 @@ inline WatchPose watchPose(const glm::mat4& wrist, glm::vec3 forearm, bool hybri
     const auto along = glm::normalize(basis[2]);
     return {glm::vec3(wrist[3]) + back * 0.035f + along * 0.090f, along, back, use};
 }
+
+// Dampen only the forearm direction relative to the moving wrist. The
+// controller itself is never averaged. Limit drift at the strap's far edge
+// (82 mm from the joint) to 2.05 mm, below the measured 401 clearance.
+struct MeridianStability {
+    static constexpr float limit = .025f;
+    int64_t stamp = 0, movingNs = 0;
+    glm::vec3 local{}, position{};
+    glm::quat rotation{1,0,0,0};
+    float correction = 0;
+
+    glm::vec3 apply(const glm::mat4& joint, glm::vec3 arm, int64_t ns) {
+        if (!(glm::length(arm) > .9f) || ns <= 0) {
+            *this = {};
+            return arm;
+        }
+        const glm::mat3 basis(joint);
+        const auto raw = glm::normalize(glm::transpose(basis)*arm);
+        const auto q = glm::normalize(glm::quat_cast(basis));
+        const glm::vec3 p(joint[3]);
+        const float dt = float(ns-stamp)*1e-9f;
+        correction = 0;
+        if (stamp && dt > 0 && dt <= .075f && glm::dot(raw,local) > .94f) {
+            const float speed = glm::distance(p,position)/dt;
+            const auto turn = q*glm::conjugate(rotation);
+            const float spin = 2.f*glm::length(glm::vec3(turn.x,turn.y,turn.z))/dt;
+            // Stay rigid through a fast reach and its stop. Ease damping
+            // back in only after the reading pose has settled.
+            if (speed >= .12f || spin >= glm::radians(40.f)) movingNs = ns;
+            const float settled = movingNs ? glm::smoothstep(.14f,.22f,float(ns-movingNs)*1e-9f) : 1.f;
+            const float hold = settled*(1.f-glm::smoothstep(.04f,.12f,speed))*
+                               (1.f-glm::smoothstep(.25f,glm::radians(40.f),spin));
+            const float error = glm::distance(local,raw);
+            const float weight = hold*std::min(std::exp(-dt/.055f),limit/std::max(limit,error));
+            auto delta = weight*(local-raw);
+            // The far edge of the card is 204 mm from the joint. Allow
+            // less inward pitch there, keeping the card clear during a run.
+            const auto back = watchPose(glm::mat4(1),raw,true).back;
+            const auto outward = back - raw*glm::dot(back,raw);
+            if (glm::length(outward) > .45f) {
+                const auto n = glm::normalize(outward);
+                delta -= n*std::min(0.f,glm::dot(delta,n)+.018f);
+            }
+            local = glm::normalize(raw+delta);
+            correction = glm::distance(local,raw);
+        } else {
+            local = raw;
+            movingNs = 0;
+        }
+        position = p;
+        rotation = q;
+        stamp = ns;
+        return basis*local;
+    }
+};
+
+// Project both paths through the same eye. The reference comes from the
+// submitted layer, not the centre that was used to position the mesh.
+struct MeridianProjection {
+    glm::mat4 tracking{1};
+    glm::vec4 drawn{}, legacy{};
+    glm::vec2 halfPixels{};
+    float delta = -1, worldDelta = -1;
+
+    void capture(const glm::mat4& projection, const glm::mat4& view,
+                 const glm::mat4& model, const glm::mat4& worldView,
+                 const glm::mat4& world, glm::vec2 extent) {
+        const glm::vec4 hub(0,.059f,0,1);
+        tracking = projection*view;
+        drawn = (projection*(view*model))*hub;
+        legacy = (projection*(worldView*(world*model)))*hub;
+        halfPixels = extent*.5f;
+    }
+    void compare(glm::vec3 centre, glm::vec3 along, float width) {
+        const auto map = centre + along * (width*(162.f/830.f-.5f));
+        const auto ref = tracking*glm::vec4(map,1);
+        if (!(ref.w>.001f && drawn.w>.001f && legacy.w>.001f)) return;
+        const auto error = [&](glm::vec4 p) {
+            return glm::length(halfPixels*(glm::vec2(p)/p.w-glm::vec2(ref)/ref.w));
+        };
+        delta = error(drawn);
+        worldDelta = error(legacy);
+    }
+};
 
 // One pose for the physical dial, OpenXR sheet and the next input pass.
 // The exported GLB has +X towards the elbow, +Y out of the wrist, -Z up

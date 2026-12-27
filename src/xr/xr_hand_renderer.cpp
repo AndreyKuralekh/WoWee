@@ -652,8 +652,8 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
     if (!ready() || frame >= kFrames) return;
     if (cuff) {
         if (!cuffReady()) return;
-        // With avatar arms this is world-to-eye. Keep world depth and alpha,
-        // bypassing the controller hand mask and its separate compositor layer.
+        // M1 uses tracking metres directly, other cuffs use world yards.
+        // In both cases keep scene depth and bypass the controller hand mask.
         const HandPush push{projection * (fromTracking * cuff->model), glm::vec4(cuff->levels, 0, 0)};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cuffPipeline_);
         vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,

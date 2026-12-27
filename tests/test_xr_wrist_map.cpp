@@ -187,10 +187,45 @@ static void testMeridian() {
     assert(!mount.valid && !mount.open);
 }
 
-static void replayMeridian() {
+static void testMeridianM1() {
+    using namespace wowee::xr;
+    MeridianStability fit;
+    glm::mat4 joint(1);
+    const glm::vec3 axis(0,0,1), bent = glm::normalize(glm::vec3(.15f,0,1));
+    int64_t ns = 1000000000;
+    assert(fit.apply(joint,axis,ns) == axis);
+    const auto reduced = fit.apply(joint,bent,ns+=33333333);
+    assert(glm::distance(reduced,axis)<glm::distance(bent,axis));
+    assert(fit.correction>.024f && fit.correction<.0251f);
+    fit = {};
+    fit.apply(joint,axis,ns);
+    const auto up = glm::normalize(glm::vec3(0,.15f,1));
+    fit.apply(joint,up,ns+=33333333);
+    assert(fit.correction>.017f && fit.correction<.0181f);
+    joint[3].x = .03f;
+    assert(glm::distance(fit.apply(joint,axis,ns+=33333333),axis)<1e-6f);
+    for (int i=0;i<4;i++) {
+        const auto target = i%2 ? axis : bent;
+        assert(glm::distance(fit.apply(joint,target,ns+=33333333),target)<1e-6f);
+    }
+    assert(glm::distance(fit.apply(joint,bent,ns+=100000000),bent)<1e-6f);
+    fit.apply(joint,{},ns);
+    assert(fit.stamp==0);
+    MeridianProjection eye;
+    glm::mat4 id(1);
+    eye.capture(id,id,id,id,id,{2000,1000});
+    const glm::vec3 along(1,0,0), card(MeridianMount::sheetOffset,.059f,0);
+    eye.compare(card,along,.166f);
+    assert(eye.delta<.0001f && eye.worldDelta<.0001f);
+    eye.compare(card+.003f*along,along,.166f);
+    assert(std::abs(eye.delta-3.f)<.001f);
+}
+
+static void replayMeridian(bool direct) {
     using namespace wowee::xr;
     WatchSync sync;
     MeridianMount m;
+    MeridianStability fit;
     WatchCorrection filter;
     int64_t ns,ik;
     glm::vec3 w,e,eye,forward;
@@ -204,7 +239,14 @@ static void replayMeridian() {
         auto prior=sync.select(1,joint,tracked,ns,ik);
         LateWrist late;
         late.prepare(1,ns,prior,joint);
-        const auto axis=.27f*glm::mat3(prior.joint)*e-late.shift;
+        auto axis=.27f*glm::mat3(prior.joint)*e-late.shift;
+        if (direct) {
+            glm::vec3 observed;
+            if (!(std::cin>>observed.x>>observed.y>>observed.z)) std::abort();
+            if (glm::length(observed)>.95f) axis=observed;
+            if (!prior.synced || glm::length(e)<.95f) fit={};
+            else axis=fit.apply(late.anchor.joint,glm::normalize(axis),ns);
+        }
         if (!prior.synced || glm::length(e)<.95f || strip) m={};
         else m.place(late.anchor.joint,glm::normalize(axis),eye,forward,m.open);
         if (!prior.synced || !visible) filter={};
@@ -212,6 +254,7 @@ static void replayMeridian() {
         std::cout<<m.valid<<' '<<m.open;
         for (auto p : {m.sheet.centre,m.sheet.back,m.sheet.along,b.centre,b.along})
             std::cout<<' '<<p.x<<' '<<p.y<<' '<<p.z;
+        if (direct) std::cout<<' '<<fit.correction;
         std::cout<<'\n';
     }
     assert(std::cin.eof());
@@ -219,8 +262,9 @@ static void replayMeridian() {
 
 int main(int argc, char** argv) {
     testMeridian();
-    if (argc==2 && std::string_view(argv[1])=="--meridian") {
-        replayMeridian();
+    testMeridianM1();
+    if (argc==2 && (std::string_view(argv[1])=="--meridian" || std::string_view(argv[1])=="--meridian-m1")) {
+        replayMeridian(std::string_view(argv[1])=="--meridian-m1");
         return 0;
     }
     testLate();

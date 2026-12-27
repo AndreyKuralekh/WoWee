@@ -33,7 +33,10 @@ struct WatchTrace {
                            "x,y,w,h,head_x,head_y,head_z,head_qx,head_qy,head_qz,head_qw,"
                            "aim_valid,aim_x,aim_y,aim_z,aim_qx,aim_qy,aim_qz,aim_qw,"
                            "wrist_x,wrist_y,wrist_z,wrist_qx,wrist_qy,wrist_qz,wrist_qw,"
-                           "elbow_x,elbow_y,elbow_z,panel_x,panel_y,panel_z,panel_qx,panel_qy,panel_qz,panel_qw,ik_sample_ns,ik_age_ms,filtered,stage,wrist_sample_ns,anchor_ns,synced,late_weight,late_mm,late_deg,aim_side,hover\n",file);
+                           "elbow_x,elbow_y,elbow_z,panel_x,panel_y,panel_z,panel_qx,panel_qy,panel_qz,panel_qw,ik_sample_ns,ik_age_ms,filtered,stage,wrist_sample_ns,anchor_ns,synced,late_weight,late_mm,late_deg,aim_side,hover",file);
+                if (meridianM1())
+                    std::fputs(",m1_deg,hub_l_px,hub_r_px,world_l_px,world_r_px",file);
+                std::fputc('\n',file);
                 LOG_INFO("VR wrist motion: started ", watchLabel());
             }
         }
@@ -54,7 +57,7 @@ struct WatchTrace {
     void write(XrTime time, XrDuration period, double elapsed, bool submitted, bool active, bool strip,
                bool visible, bool tracked, const glm::vec4& crop, const XrPosef& head, const glm::mat4& wrist,
                const glm::vec3& segment, const WatchPose& face, int side, int64_t sampleNs,
-               bool filtered, const char* stage, int64_t wristNs, const WatchAnchor& anchor, const LateWrist& late, WristLayout::Hit hover) {
+               bool filtered, const char* stage, int64_t wristNs, const WatchAnchor& anchor, const LateWrist& late, WristLayout::Hit hover, const WristState& state) {
         if (!file) return;
         const auto w = glm::quat_cast(glm::mat3(wrist));
         const auto x = side ? face.along : -face.along;
@@ -64,7 +67,7 @@ struct WatchTrace {
                      "%.3f,%.3f,%.3f,%.3f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
                      "%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
                      "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
-                     "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%lld,%.3f,%d,%s,%lld,%lld,%d,%.5f,%.4f,%.4f,%d,%d\n",
+                     "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%lld,%.3f,%d,%s,%lld,%lld,%d,%.5f,%.4f,%.4f,%d,%d",
                      ++frames,ms,static_cast<long long>(time),static_cast<long long>(period),elapsed,submitted,
                      watchLabel(),active,strip,visible,tracked,face.derived,
                      crop.x,crop.y,crop.z,crop.w,head.position.x,head.position.y,head.position.z,
@@ -79,6 +82,13 @@ struct WatchTrace {
                      late.weight,late.mm,late.degrees,
                      aimed ? (watchMode() == WatchMode::B4 ? 1-side : side) : -1,
                      static_cast<int>(hover));
+        if (meridianM1()) {
+            const auto& eyes = state.projections;
+            const float degrees = glm::degrees(2.f*std::asin(.5f*state.stability.correction));
+            std::fprintf(file,",%.5f,%.5f,%.5f,%.5f,%.5f",degrees,eyes[0].delta,eyes[1].delta,
+                         eyes[0].worldDelta,eyes[1].worldDelta);
+        }
+        std::fputc('\n',file);
         if (frames==1 || frames%60==0) std::fflush(file);
     }
 };
