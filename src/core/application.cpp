@@ -31,6 +31,7 @@
 #include "xr/xr_combat_crescents.hpp"
 #include "xr/xr_target_panel.hpp"
 #include "xr/xr_action_panel.hpp"
+#include "xr/xr_wrist_display.hpp"
 #include "xr/xr_target_probe.hpp"
 #include "xr/xr_effect_icons.hpp"
 #include "xr/xr_combat_hud.hpp"
@@ -5995,8 +5996,14 @@ void Application::render() {
                     }
                     const int page = uiManager ? uiManager->getGameScreen().actionBarPanel().getMainActionBarPage() : 1;
                     xr::updateActionRows(widgets, barButtons, bar, io.DisplaySize.y, actionButtons, page, gameHandler.get());
-                    xr::system().setHandPanelRects(bar, unionOf(targetFrames), unionOf(menuButtons),
+                    const auto menuBar = unionOf(menuButtons);
+                    xr::system().setHandPanelRects(bar, unionOf(targetFrames), menuBar,
                                                    io.DisplaySize.x, io.DisplaySize.y);
+                    if (xr::wristPreview() && gameHandler && gameHandler->isInWorld() && renderer->getMinimap()) {
+                        xr::drawWrist(*gameHandler, widgets.get(minimapWidgetId_), widgets.get(portraitWidgetId_),
+                                      widgets.get(menuButtons[8].id), widgets, menuBar, renderer->getMinimap()->isSquareShape(),
+                                      envFlagEnabled("WOWEE_VR_TARGET_PROBE"));
+                    }
                     // The slot its key casts, as the number keys find it.
                     if (uiManager) {
                         xr::system().setLoadedBarSlot(ui::ActionBarPanel::actionSlotForPage(

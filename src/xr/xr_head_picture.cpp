@@ -36,18 +36,19 @@ void HeadPicture::set(const ImDrawList& list, float width, float height, VkDescr
 
 bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
     const VkDevice device = ctx.getDevice();
-    image_ = rendering::createImage(device, ctx.getAllocator(), kExtent.width, kExtent.height, format,
-                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    image_ = rendering::createImage(device, ctx.getAllocator(), extent_.width, extent_.height, format,
+                                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                        (overlay_ ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u));
     if (image_.image == VK_NULL_HANDLE) return false;
 
     VkAttachmentDescription attachment{};
     attachment.format = format;
     attachment.samples = VK_SAMPLE_COUNT_1_BIT;
-    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    attachment.loadOp = overlay_ ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.initialLayout = overlay_ ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
     attachment.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     const VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass{};
@@ -59,7 +60,7 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
     VkSubpassDependency order[2]{};
     order[0].srcSubpass = VK_SUBPASS_EXTERNAL;
     order[0].srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    order[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    order[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
     order[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     order[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     order[1].dstSubpass = VK_SUBPASS_EXTERNAL;
@@ -82,8 +83,8 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
     framebufferInfo.renderPass = pass_;
     framebufferInfo.attachmentCount = 1;
     framebufferInfo.pAttachments = &image_.imageView;
-    framebufferInfo.width = kExtent.width;
-    framebufferInfo.height = kExtent.height;
+    framebufferInfo.width = extent_.width;
+    framebufferInfo.height = extent_.height;
     framebufferInfo.layers = 1;
     if (vkCreateFramebuffer(device, &framebufferInfo, nullptr, &framebuffer_) != VK_SUCCESS) return false;
 
@@ -133,11 +134,13 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
                                                   VK_BUFFER_USAGE_INDEX_BUFFER_BIT, VMA_MEMORY_USAGE_CPU_TO_GPU);
         if (!vertexBuffer_[i].info.pMappedData || !indexBuffer_[i].info.pMappedData) return false;
     }
-    LOG_INFO("VR head picture: ", kExtent.width, "x", kExtent.height);
+    LOG_INFO("VR head picture: ", extent_.width, "x", extent_.height);
     return true;
 }
 
-bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkFormat format) {
+bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkFormat format,
+                         VkImage source, const VkImageBlit* regions, uint32_t count) {
+    if (overlay_ && (!source || !regions || !count)) return false;
     if (failed_ || indices_.empty()) return false;
     if (pipeline_ == VK_NULL_HANDLE && !create(ctx, format)) {
         LOG_WARNING("VR head picture: not created - what it shows goes on the panel");
@@ -153,18 +156,44 @@ bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkForma
     fill(vertexBuffer_[frame], vertices_.data(), vertices_.size() * sizeof(Vertex));
     fill(indexBuffer_[frame], indices_.data(), indices_.size() * sizeof(uint32_t));
 
+    if (overlay_) {
+        // The wrist copies only small, non-overlapping regions of the finished UI.
+        // Reuse one offscreen image, waiting for the previous transfer out.
+        const auto barrier = [&](VkImageLayout from, VkImageLayout to) {
+            VkImageMemoryBarrier b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.oldLayout = from;
+            b.newLayout = to;
+            b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = image_.image;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                 0, 0, nullptr, 0, nullptr, 1, &b);
+        };
+        constexpr auto dst = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier(VK_IMAGE_LAYOUT_UNDEFINED, dst);
+        const VkClearColorValue ink{{0.055f, 0.094f, 0.114f, 1.0f}};
+        const VkImageSubresourceRange whole{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cmd, image_.image, dst, &ink, 1, &whole);
+        barrier(dst, dst);
+        vkCmdBlitImage(cmd, source, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image_.image, dst,
+                       count, regions, VK_FILTER_LINEAR);
+        barrier(dst, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
     const VkClearValue clear{};
     VkRenderPassBeginInfo begin{};
     begin.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     begin.renderPass = pass_;
     begin.framebuffer = framebuffer_;
-    begin.renderArea.extent = kExtent;
+    begin.renderArea.extent = extent_;
     begin.clearValueCount = 1;
     begin.pClearValues = &clear;
     vkCmdBeginRenderPass(cmd, &begin, VK_SUBPASS_CONTENTS_INLINE);
-    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(kExtent.width), static_cast<float>(kExtent.height),
+    const VkViewport viewport{0.0f, 0.0f, static_cast<float>(extent_.width), static_cast<float>(extent_.height),
                               0.0f, 1.0f};
-    const VkRect2D scissor{{0, 0}, kExtent};
+    const VkRect2D scissor{{0, 0}, extent_};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, texture_ ? artPipeline_ : pipeline_);

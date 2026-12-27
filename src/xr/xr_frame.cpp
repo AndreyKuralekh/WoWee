@@ -308,6 +308,11 @@ struct XrSystem::FrameData {
 
     // The sheet fixed to the head (setHeadPicture). Its swapchain is made the
     // first time something is drawn for it.
+    HeadPicture wrist{VkExtent2D{WristLayout::width, WristLayout::height}};
+    WristPicture watch;
+    EyeSwapchain watchSheet;
+    bool watchRefused = false;
+    bool watchDrawn = false;
     HeadPicture head;
     EyeSwapchain headSheet;
     bool headWanted = false;
@@ -489,6 +494,9 @@ void XrSystem::destroyEyeSwapchains() {
         vmaDestroyBuffer(ctx_->getAllocator(), frame_->vignetteStaging, frame_->vignetteStagingAllocation);
     }
     if (frame_->headSheet.handle != XR_NULL_HANDLE) xrDestroySwapchain(frame_->headSheet.handle);
+    if (frame_->watchSheet.handle) xrDestroySwapchain(frame_->watchSheet.handle);
+    if (ctx_) frame_->wrist.destroy(*ctx_);
+    wrist_ = {};
     if (ctx_) frame_->head.destroy(*ctx_);
     finishDump(false);
     for (std::thread& writer : frame_->dumpWriters) writer.join();
@@ -739,7 +747,9 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
     constexpr float kTargetWidth = 0.14f;
     constexpr float kGap = 0.01f;
     const glm::vec3 base(0.0f, 0.07f, 0.10f);
-    const glm::quat tilt = actionPanelTilt(split, leftHanded_);
+    const bool watch = which == 2 && wrist_.active;
+    const glm::quat tilt = watch && !wrist_.shown.strip ? actionPanelTilt(true, !leftHanded_)
+                                                       : actionPanelTilt(split, leftHanded_);
     const glm::vec3 up = tilt * glm::vec3(0.0f, 1.0f, 0.0f);
     const auto heightOf = [](const XrRect2Di& c, float width) {
         return width * static_cast<float>(c.extent.height) / static_cast<float>(c.extent.width);
@@ -754,6 +764,11 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
         size = {row.size.x * handPanelSize_, row.size.y * handPanelSize_};
         offset = row.offset * handPanelSize_;
         centre += tilt * glm::vec3(offset, 0.0f);
+    } else if (watch) {
+        const bool strip = wrist_.shown.strip;
+        crop = {{0, 0}, {WristLayout::width, strip ? WristLayout::stripHeight : WristLayout::height}};
+        size = strip ? XrExtent2Df{0.288f * handPanelSize_, 0.025f * handPanelSize_}
+                     : XrExtent2Df{0.166f * handPanelSize_, 0.076f * handPanelSize_};
     } else if (which == 0) {
         crop = barCrop;
         size = {barWidth, barHeight};
@@ -853,6 +868,7 @@ void XrSystem::beginFrame() {
         f.shouldRender = true;
         f.eyesCopied = 0;
         f.handsCopied = 0;
+        f.wrist.drop();
         f.headDrawn = false;
         // WOWEE_VR_FAKE_PITCH=degrees: the fake head looks down (negative) or
         // up - at the character's own body, say.
@@ -936,6 +952,7 @@ void XrSystem::beginFrame() {
     f.eyesCopied = 0;
     f.handsCopied = 0;
     f.headDrawn = false;
+    f.wrist.drop();
     f.headCopied = false;
     f.cpuStart = std::chrono::steady_clock::now();
     f.displayTime = frameState.predictedDisplayTime;
@@ -1053,6 +1070,14 @@ void XrSystem::beginFrame() {
     }
     for (EyeSwapchain& hands : f.handEyes) {
         if (f.shouldRender && hands.handle != XR_NULL_HANDLE) acquireImage(hands);
+    }
+    if (wristPreview() && !f.watchRefused && handPanels_) {
+        if (!f.watchSheet.handle && !createColorSwapchain(session_, f.eyeFormat, WristLayout::width,
+                                                         WristLayout::height, f.watchSheet)) {
+            f.watchRefused = true;
+            LOG_WARNING("VR wrist map: swapchain unavailable, keeping original strip");
+        }
+        if (f.shouldRender && f.watchSheet.handle) acquireImage(f.watchSheet);
     }
     if (f.headWanted && !f.headRefused && f.headSheet.handle == XR_NULL_HANDLE &&
         !createColorSwapchain(session_, f.eyeFormat, HeadPicture::kExtent.width, HeadPicture::kExtent.height,
@@ -1297,6 +1322,60 @@ void XrSystem::endInterfacePass(VkCommandBuffer cmd, VkImage windowImage, VkExte
     stretchInto(cmd, frame_->interfaceImage, frame_->interfaceExtent, windowImage, windowExtent);
 }
 
+void XrSystem::setWristPicture(const ImDrawList& list, const WristPicture& picture, VkDescriptorSet atlas) {
+    if (!atlas || !frame_ || frame_->watchRefused || frame_->wrist.failed()) return;
+    frame_->watch = picture;
+    frame_->wrist.set(list, WristLayout::width, WristLayout::height, atlas);
+}
+
+void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D extent) {
+    FrameData& f = *frame_;
+    if (!ctx_ || !f.wrist.pending() || (!fake_ && !f.watchSheet.acquired) ||
+        handPanelWindow_.x <= 0 || handPanelWindow_.y <= 0 || f.watch.count > 2) return;
+    const auto format = plainFormat(fake_ ? ctx_->getSwapchainFormat() : f.eyeFormat);
+    if (!f.wrist.image()) {
+        VkFormatProperties src{}, dst{};
+        vkGetPhysicalDeviceFormatProperties(ctx_->getPhysicalDevice(), ctx_->getSwapchainFormat(), &src);
+        vkGetPhysicalDeviceFormatProperties(ctx_->getPhysicalDevice(), format, &dst);
+        constexpr auto need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((src.optimalTilingFeatures & need) != need || !(dst.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+            LOG_WARNING("VR wrist map: blit unavailable, keeping original strip");
+            f.watchRefused = true;
+            return;
+        }
+    }
+    VkImageBlit regions[2]{};
+    const glm::vec2 scale = glm::vec2(extent.width, extent.height) / handPanelWindow_;
+    for (unsigned i = 0; i < f.watch.count; ++i) {
+        auto& b = regions[i];
+        const auto s = f.watch.src[i], d = f.watch.dst[i];
+        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[0] = {int(std::round(s.x * scale.x)), int(std::round(s.y * scale.y)), 0};
+        b.srcOffsets[1] = {int(std::round((s.x + s.z) * scale.x)), int(std::round((s.y + s.w) * scale.y)), 1};
+        if (b.srcOffsets[0].x < 0 || b.srcOffsets[0].y < 0 || b.srcOffsets[1].x > int(extent.width) ||
+            b.srcOffsets[1].y > int(extent.height) || b.srcOffsets[1].x <= b.srcOffsets[0].x ||
+            b.srcOffsets[1].y <= b.srcOffsets[0].y) return;
+        b.dstOffsets[0] = {int(d.x), int(d.y), 0};
+        b.dstOffsets[1] = {int(d.x + d.z), int(d.y + d.w), 1};
+    }
+    if (!f.wrist.record(*ctx_, cmd, format, source, regions, f.watch.count)) return;
+    if (!fake_) {
+        const auto image = f.watchSheet.images[f.watchSheet.imageIndex];
+        const auto copy = copyOf({{0, 0}, {WristLayout::width, WristLayout::height}});
+        transition(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        vkCmdCopyImage(cmd, f.wrist.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
+                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+        transition(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    }
+    if (debug_ && (!wrist_.active && (wrist_.shown.strip != f.watch.layout.strip ||
+        wrist_.shown.left != f.watch.layout.left || wrist_.shown.clippedStrip.z == 0)))
+        LOG_INFO("VR wrist texture: ", f.watch.layout.strip ? "strip" : f.watch.layout.left ? "left" : "right",
+                 " regions=", f.watch.count);
+    f.watchDrawn = true;
+    wrist_.shown = f.watch.layout;
+    wrist_.active = true;
+}
+
 bool XrSystem::headPictureUsable() const {
     return frame_ && !frame_->headRefused && !frame_->head.failed() && (fake_ || viewSpace_ != XR_NULL_HANDLE);
 }
@@ -1354,6 +1433,8 @@ void XrSystem::drawFrameRate() {
 // panel is its sRGB twin of the same size.
 void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D windowExtent) {
     const bool drawnLarge = frame_ && std::exchange(frame_->interfaceDrawn, false);
+    if (frame_) frame_->watchDrawn = false;
+    wrist_.active = false;
     if (frame_ && ctx_) {
         FrameData& f = *frame_;
         if (f.begun && f.shouldRender && f.eyesCopied == (1u << kEyeCount) - 1u) {
@@ -1366,6 +1447,7 @@ void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D 
     if (fake_ && frame_ && frame_->begun && frame_->dumpsLeft > 0 &&
         frame_->eyesCopied == (1u << kEyeCount) - 1u && core::envFlagEnabled("WOWEE_VR_UI_PROBE")) {
         transition(cmd, windowImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        recordWrist(cmd, windowImage, windowExtent);
         recordDump(cmd, windowImage, windowExtent);
         transition(cmd, windowImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
@@ -1508,6 +1590,7 @@ void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D 
 
     const VkImage target = f.panel.images[f.panel.imageIndex];
     transition(cmd, source, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    recordWrist(cmd, source, sourceExtent);
     // Overwritten whole, so what the image held does not matter. The runtime
     // wants it back in COLOR_ATTACHMENT_OPTIMAL.
     transition(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1588,6 +1671,7 @@ void XrSystem::recordDump(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D w
     };
     // The panel keeps its alpha: where it is clear the world shows through.
     if (windowImage != VK_NULL_HANDLE) take(windowImage, windowExtent.width, windowExtent.height, "panel", false);
+    if (f.watchDrawn) take(f.wrist.image(), WristLayout::width, WristLayout::height, "wrist", false);
     if (f.headDrawn) take(f.head.image(), HeadPicture::kExtent.width, HeadPicture::kExtent.height, "head", false);
     if (world) {
         take(f.eyeSource[0], eyeWidth_, eyeHeight_, "left", true);
@@ -1738,6 +1822,7 @@ void XrSystem::endFrame(bool submitted) {
     release(f.panel);
     release(f.windowSheet);
     release(f.beam);
+    release(f.watchSheet);
     release(f.headSheet);
     if (f.beamFilling && submitted && released) f.beamFilled = true;
     f.beamFilling = false;
@@ -1896,7 +1981,8 @@ void XrSystem::endFrame(bool submitted) {
         // The bars from where they were lifted to, the target frame from the
         // panel, which keeps it.
         const bool usesBars = i != 1 || actionRows_.active;
-        quad.subImage.swapchain = f.barsLifted && usesBars ? f.windowSheet.handle : f.panel.handle;
+        quad.subImage.swapchain = i == 2 && wrist_.active ? f.watchSheet.handle :
+                                   f.barsLifted && usesBars ? f.windowSheet.handle : f.panel.handle;
         layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
 

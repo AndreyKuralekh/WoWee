@@ -22,6 +22,8 @@ namespace wowee::xr {
 
 class HeadPicture {
 public:
+    HeadPicture() = default;
+    explicit HeadPicture(VkExtent2D extent) : extent_(extent), overlay_(true) {}
     /// The next frame's triangles, in units of a `width` by `height` canvas.
     /// `texture` is a set of VkContext::uploadImGuiTexture for all of them, or
     /// null when only their colours count. Clip rectangles are ignored.
@@ -31,7 +33,8 @@ public:
 
     /// Draws what was set and forgets it. `cmd` is outside any render pass;
     /// the image is left in TRANSFER_SRC. False when nothing was drawn.
-    bool record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkFormat format);
+    bool record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkFormat format,
+                VkImage source = VK_NULL_HANDLE, const VkImageBlit* regions = nullptr, uint32_t count = 0);
     void destroy(rendering::VkContext& ctx);
 
     [[nodiscard]] VkImage image() const { return image_.image; }
@@ -63,6 +66,8 @@ private:
     VkDescriptorSet texture_ = VK_NULL_HANDLE;
     std::array<rendering::AllocatedBuffer, kFrames> vertexBuffer_{};
     std::array<rendering::AllocatedBuffer, kFrames> indexBuffer_{};
+    VkExtent2D extent_ = kExtent;
+    bool overlay_ = false;
     bool failed_ = false;
 };
 

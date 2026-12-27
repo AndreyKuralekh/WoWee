@@ -1013,6 +1013,15 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     const bool offTrigger =
         button(session_, leftHanded_ ? in.click : in.buttons[static_cast<size_t>(ControlButton::LeftTrigger)]);
     const bool offGrip = button(session_, leftHanded_ ? in.grab : in.buttons[static_cast<size_t>(ControlButton::LeftGrip)]);
+    WristLayout::Hit rayKey = WristLayout::None, fingerKey = WristLayout::None;
+    wrist_.hover = WristLayout::None;
+    if (wrist_.strip) {
+        glm::vec3 where, facing;
+        const bool located = focused && inWorld && !anyHeld && !offTrigger && !offGrip &&
+            handRay(pointingHandSpace(), viewSpace_, frameTime(), where, facing);
+        const bool low = located && where.y < -0.27f && where.y < where.z;
+        wrist_.stow(low, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
     bool rayOnMenu = false;
     bool rayNearMenu = false;
     float menuDistance = 0.0f;
@@ -1048,7 +1057,11 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                                    0.5f - glm::dot(onFace, turn * glm::vec3(0.0f, 1.0f, 0.0f)) / menuSize.height);
                 fingerOver = uv.x >= 0.0f && uv.x <= 1.0f && uv.y >= 0.0f && uv.y <= 1.0f && fingerDepth < kOver &&
                              fingerDepth > -kThrough;
-                fingerAt = pixel(uv);
+                if (wrist_.active) {
+                    fingerKey = wrist_.shown.hit(uv);
+                    fingerOver = fingerOver && fingerKey != WristLayout::None;
+                    fingerAt = wrist_.shown.toWindow(uv) * (window / handPanelWindow_);
+                } else fingerAt = pixel(uv);
             }
             if (handRay(offHandSpace(), menuSpace, frameTime(), origin, direction)) {
                 constexpr float kLetGo = 0.03f;  // metres beyond the menu's edge before the ray lets it go
@@ -1057,7 +1070,12 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                 const glm::vec2 slack(kLetGo / menuSize.width, kLetGo / menuSize.height);
                 rayNearMenu = menuDistance > 0.0f && uv.x >= -slack.x && uv.x <= 1.0f + slack.x &&
                               uv.y >= -slack.y && uv.y <= 1.0f + slack.y;
-                rayAt = pixel(uv);
+                if (wrist_.active) {
+                    rayKey = wrist_.shown.hit(uv);
+                    rayOnMenu = rayOnMenu && rayKey != WristLayout::None;
+                    rayNearMenu = rayOnMenu;
+                    rayAt = wrist_.shown.toWindow(uv) * (window / handPanelWindow_);
+                } else rayAt = pixel(uv);
             }
         }
     }
@@ -1083,6 +1101,15 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         in.fingerDown = fingerOver && fingerDepth < kRelease;
     }
     const bool menuTaken = in.menuRay || in.fingerOnMenu;
+    if (wrist_.active && menuTaken) wrist_.hover = in.menuRay ? rayKey : fingerKey;
+    // The switch belongs only to this surface. Never forward either edge to
+    // FrameXML, even when the new strip moves under the held trigger.
+    const bool switching = wrist_.hover == WristLayout::Switch && !anyHeld;
+    const bool wasBlocked = wrist_.blocked;
+    const bool swallowed = wrist_.toggle(switching && ((in.menuRay && offTrigger) || in.fingerDown),
+                                          offTrigger || offGrip || (fingerOver && fingerDepth < kRelease));
+    if (debug_ && !wasBlocked && wrist_.blocked)
+        LOG_INFO("VR wrist map: switch to ", wrist_.strip ? "strip" : "map");
 
     // The panels on the wrist and the windows on their own first: they are
     // nearer, and stand in front of the big one. The nearest the ray meets
@@ -1099,7 +1126,8 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     if (menuTaken) {
         surface = in.menuRay ? "menu by the other ray" : "menu by the finger";
         onPanel = true;
-        at = in.menuRay ? rayAt : fingerAt;
+        at = switching || swallowed ? in.mouseAt : in.menuRay ? rayAt : fingerAt;
+        if (wrist_.active && wrist_.hover == WristLayout::None) at = in.mouseAt;
         in.beamLength = in.menuRay ? menuDistance : 0.0f;
     } else if (focused && inWorld && windowWidth > 0 && windowHeight > 0) {
         const glm::vec2 window(static_cast<float>(windowWidth), static_cast<float>(windowHeight));
@@ -1221,7 +1249,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             LOG_WARNING("VR: pointer jumped from ", in.mouseAt.x, ",", in.mouseAt.y, " to ", at.x, ",", at.y,
                         " on the ", surface, anyHeld ? ", a button held" : "");
         }
-        if (moved < kSteadyWithin) at = in.mouseAt + (at - in.mouseAt) * 0.5f;
+        if (moved < kSteadyWithin && wrist_.hover != WristLayout::Menu) at = in.mouseAt + (at - in.mouseAt) * 0.5f;
         if (moved > 1.0f) {
             in.mouseAt = at;
             SDL_WarpMouseInWindow(window, at.x, at.y);
@@ -1300,7 +1328,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         menuTaken ? (in.menuRay && offTrigger) || in.fingerDown : trigger && !moving && (barHit < 0 || in.mouseHeld[0]),
         menuTaken ? in.menuRay && offGrip : pointGrip && !in.gripTaken};
     for (size_t i = 0; i < std::size(kMouseButtons); ++i) {
-        const bool down = wanted[i] && (in.mouseHeld[i] || onPanel || tracked);
+        const bool down = !switching && !swallowed && wanted[i] && (in.mouseHeld[i] || onPanel || tracked);
         if (down == in.mouseHeld[i]) continue;
         if (down && !in.mouseHeld[0] && !in.mouseHeld[1]) {
             in.steady = inWorld && !(onPanel && overUi);
@@ -1445,7 +1473,7 @@ void XrSystem::updateControllers(rendering::CameraController* camera, bool inWor
         down[i] = !typing && button(session_, buttonSource(in.buttons, in.click, in.grab, i, leftHanded_));
         // The other hand's trigger and grip are the mouse's while its ray has
         // the menu on the wrist.
-        if (in.menuRay && (i == static_cast<size_t>(ControlButton::LeftTrigger) ||
+        if ((in.menuRay || wrist_.blocked) && (i == static_cast<size_t>(ControlButton::LeftTrigger) ||
                            i == static_cast<size_t>(ControlButton::LeftGrip))) {
             down[i] = false;
         }

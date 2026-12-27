@@ -32,6 +32,7 @@
 
 #include "xr/xr_controls.hpp"
 #include "xr/xr_action_rows.hpp"
+#include "xr/xr_wrist_map.hpp"
 #include "xr/xr_body_capture.hpp"
 #include "xr/xr_hands.hpp"
 #include <glm/glm.hpp>
@@ -220,6 +221,8 @@ public:
     /// panel, the windows, the hands and the ray. For this frame only, in
     /// units of a canvas that covers the sheet; no pointer ever meets it.
     /// `texture` as in HeadPicture::set.
+    WristState& wristState() { return wrist_; }
+    void setWristPicture(const ImDrawList& list, const WristPicture& picture, VkDescriptorSet atlas);
     void setHeadPicture(const ImDrawList& list, float width, float height, VkDescriptorSet texture);
 
     /// Whether there is such a sheet to draw on. Without it - a runtime that
@@ -692,6 +695,8 @@ private:
     bool showHands_ = true;
     float handTone_ = 0.5f;
     bool handPanels_ = true;
+    WristState wrist_;
+    void recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D extent);
     float handPanelSize_ = 1.0f;
     glm::vec4 handPanelRect_[3]{};  // the action bar, the target frame, the menu; window pixels
     glm::vec4 barsRect_{};          // the bottom bars with their art; window pixels
