@@ -867,10 +867,11 @@ void XrSystem::updateCrouch(float headDropMetres) {
 void XrSystem::beginFrame() {
     wrist_.stage = "no_ui";
     wrist_.sampleNs = 0;
+    wrist_.late = {};
     if (fake_) {
         // No OpenXR display time in the simulator. Use a monotonic stamp
         // for the same matching path, keeping display_ns zero in the trace.
-        if (watchMode() == WatchMode::B3)
+        if (watchMode() == WatchMode::B3 || watchMode() == WatchMode::B4)
             wrist_.sampleNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         FrameData& f = *frame_;
@@ -1839,10 +1840,17 @@ void XrSystem::endFrame(bool submitted) {
     const auto segment = located ? solved : glm::vec3(0);
     WatchAnchor anchor{joint, located ? wrist_.sampleNs : 0, false};
     if (opaqueWatch()) {
-        const bool sync = watchMode() == WatchMode::B3;
+        const bool sync = watchMode() == WatchMode::B3 || watchMode() == WatchMode::B4;
         const bool corrected = sync || watchMode() == WatchMode::B2;
         if (sync) {
             anchor = f.watchSync.select(side, joint, located, wrist_.sampleNs, sampleNs);
+            // Only use the very snapshot accepted by the character draw.
+            const auto& late = wrist_.late;
+            if (located && late.side == side && late.displayNs == wrist_.sampleNs &&
+                late.anchor.synced && late.anchor.ns == sampleNs)
+                anchor = late.anchor;
+            else
+                wrist_.late = {}; // e.g. the simulator mirrors the sheet to the other arm
             if (!anchor.synced) f.watchCorrection = {};
         }
         const bool map = wrist_.active && !wrist_.shown.strip && located && submitted && f.shouldRender;
@@ -1853,7 +1861,9 @@ void XrSystem::endFrame(bool submitted) {
         // underlying joint changes, for both rendering and pointer tests.
         f.watchPoseShown = watchPose(anchor.joint, segment, corrected || watchMode() == WatchMode::Forearm,
                                     corrected && map ? &f.watchCorrection : nullptr, nowNs);
-        f.watchTrace.begin(wrist_.active, fake_ ? XR_NULL_HANDLE : pointingHandSpace(), localSpace_, f.displayTime);
+        // B4 records the ray that can actually operate this watch.
+        const auto pointer = watchMode() == WatchMode::B4 ? offHandSpace() : pointingHandSpace();
+        f.watchTrace.begin(wrist_.active, fake_ ? XR_NULL_HANDLE : pointer, localSpace_, f.displayTime);
     }
     const auto saveWatch = [&](bool visible, bool sent, double duration) {
         if (!f.watchTrace.file) return;
@@ -1865,7 +1875,7 @@ void XrSystem::endFrame(bool submitted) {
                            wrist_.active && wrist_.shown.strip, visible, located,
                            wrist_.active ? f.watch.src[0] : glm::vec4(0), centre, joint,
                            segment, f.watchPoseShown, side, sampleNs, f.watchCorrection.filtered,
-                           wrist_.stage, wrist_.sampleNs, anchor);
+                           wrist_.stage, wrist_.sampleNs, anchor, wrist_.late, wrist_.hover);
     };
     finishDump(submitted);
     if (fake_) {

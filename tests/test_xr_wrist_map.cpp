@@ -1,5 +1,6 @@
 // Standalone test of the wrist's view selection and screen mapping.
 #include "xr/xr_wrist_map.hpp"
+#include "xr/xr_wrist_twist.hpp"
 #include <cassert>
 #include <iostream>
 #include <iomanip>
@@ -54,7 +55,7 @@ static void replayWatch() {
 
 // display_ns ik_ns tracked map_visible side wrist_xyz wrist_xyzw elbow_xyz
 // Return B2 and B3 from identical inputs, then the selected stamp and flag.
-static void replaySync() {
+static void replaySync(bool lateMode) {
     using namespace wowee::xr;
     WatchSync sync;
     WatchCorrection b2, b3;
@@ -72,25 +73,102 @@ static void replaySync() {
         if (!tracked) e = {};
         if (!anchor.synced) b3 = {};
         if (!visible) { b2 = {}; b3 = {}; }
-        const auto baseline = watchPose(joint,e,true,visible ? &b2 : nullptr,ns);
+        LateWrist late;
+        late.prepare(side,ns,anchor,joint);
+        if (lateMode && !anchor.synced) b2 = {};
+        const auto baseline = watchPose(lateMode ? late.anchor.joint : joint,e,true,visible ? &b2 : nullptr,ns);
         const auto aligned = watchPose(anchor.joint,e,true,visible ? &b3 : nullptr,ns);
+        if (lateMode && visible && late.weight && glm::length(e) > .95f) {
+            // The watch trace stores direction only. Exercise the seam on
+            // a 27 cm forearm with that direction and a rigid held item.
+            const glm::vec3 elbow = glm::vec3(anchor.joint[3]) + .27f * glm::mat3(anchor.joint) * e;
+            DisplayArm arm;
+            TwistPalette skin{};
+            skin.params[0].w = 1;
+            assert(arm.fit(elbow,glm::vec3(anchor.joint[3]),late.shift,late.turn,skin));
+            assert(glm::distance(arm.fore*glm::vec4(elbow,1),glm::vec4(elbow,1)) < 2e-6f);
+            assert(glm::distance(arm.fore*anchor.joint[3],late.anchor.joint[3]) < 2e-6f);
+            assert(glm::distance(arm.hand*anchor.joint[3],late.anchor.joint[3]) < 2e-6f);
+            const glm::vec4 tip(0,.1f,.8f,1);
+            assert(glm::distance(arm.hand*anchor.joint*tip,late.anchor.joint*tip) < 2e-6f);
+
+            // Send synthetic rays at both key centres and the inert map.
+            const auto up = glm::cross(baseline.back,baseline.along);
+            const auto start = baseline.centre + baseline.back*.35f - baseline.along*.13f;
+            const WristLayout layout{};
+            for (auto key : {WristLayout::Switch,WristLayout::Menu,WristLayout::None}) {
+                const auto rect = layout.key(key);
+                const auto point = key == WristLayout::None ? layout.mapCentre() :
+                    glm::vec2(rect) + .5f * glm::vec2(rect.z,rect.w);
+                const auto uv = point / glm::vec2(830,380);
+                const auto dir = glm::normalize(baseline.centre - start +
+                    (uv.x-.5f)*.166f*baseline.along + (.5f-uv.y)*.076f*up);
+                const auto hit = start - baseline.centre + dir *
+                    (glm::dot(baseline.centre-start,baseline.back)/glm::dot(dir,baseline.back));
+                assert(layout.hit({.5f+glm::dot(hit,baseline.along)/.166f,
+                                   .5f-glm::dot(hit,up)/.076f}) == key);
+            }
+        }
         for (auto r : {baseline,aligned}) {
             assert(std::abs(glm::dot(r.along,r.back)) < 1e-5f);
             for (auto v : {r.centre,r.along,r.back}) std::cout << v.x << ' ' << v.y << ' ' << v.z << ' ';
         }
-        std::cout << anchor.ns << ' ' << anchor.synced << '\n';
+        std::cout << anchor.ns << ' ' << anchor.synced;
+        if (lateMode) std::cout << ' ' << late.weight << ' ' << late.mm << ' ' << late.degrees;
+        std::cout << '\n';
     }
     assert(std::cin.eof());
 }
 
+static void testLate() {
+    using namespace wowee::xr;
+    const glm::vec3 elbow(.2f,.1f,.2f), wrist = elbow + glm::vec3(0,0,.27f);
+    const glm::mat4 old = glm::translate(glm::mat4(1),wrist);
+    auto now = glm::rotate(old,.21f,glm::vec3(0,0,1));
+    now[3].x += .03f;
+    const WatchAnchor prior{old,1,true};
+    LateWrist late;
+    late.prepare(1,12'000'000,prior,now);
+    assert(late.weight == 1 && glm::distance(late.anchor.joint[3],now[3]) < 1e-6f);
+    DisplayArm pose;
+    TwistPalette palette{};
+    palette.params[0].w = 1;
+    assert(pose.fit(elbow,wrist,late.shift,late.turn,palette));
+    auto check = [](glm::vec4 a, glm::vec4 b) { assert(glm::distance(a,b) < 1e-6f); };
+    check(pose.fore * glm::vec4(elbow,1),glm::vec4(elbow,1));
+    check(pose.fore * old[3],now[3]);
+    check(pose.hand * old[3],now[3]);
+    const glm::vec4 weapon(.1f,-.2f,.8f,1);
+    check(pose.hand * old * weapon,now * weapon);
+    assert(std::abs(palette.params[2].w - .21f) < 1e-5f);
+    assert(!pose.fit(elbow,wrist,elbow-wrist,late.turn,palette));
+    late.prepare(1,12'000'000,{old,1,false},now);
+    assert(!late.weight);
+    late.prepare(1,101'000'000,prior,now);
+    assert(!late.weight);
+    late.prepare(1,12'000'000,prior,glm::rotate(old,1.5f,glm::vec3(0,0,1)));
+    assert(!late.weight);
+    now[3].x = old[3].x + .1f;
+    late.prepare(1,12'000'000,prior,now);
+    assert(std::abs(late.mm-50.f)<1e-4f && std::abs(late.weight-.5f)<1e-5f);
+    now[3].x += .08f;
+    late.prepare(1,12'000'000,prior,now);
+    assert(!late.weight);
+}
+
 int main(int argc, char** argv) {
+    testLate();
     using namespace wowee::xr;
     if (argc == 2 && std::string_view(argv[1]) == "--replay") {
         replay();
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--watch-b3") {
-        replaySync();
+        replaySync(false);
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--watch-b4") {
+        replaySync(true);
         return 0;
     }
     if (argc == 2 && std::string_view(argv[1]) == "--watch") {

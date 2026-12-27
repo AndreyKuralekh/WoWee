@@ -3297,6 +3297,9 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             ? instance.overrideModelMatrix
             : getModelMatrix(instance);
 
+#ifdef WOWEE_VR
+        if (instance.hasOverrideModelMatrix) lateItem(instance.id,modelMat);
+#endif
         // Push the model matrix and the room it stands in
         CharPush charPush{modelMat, instance.roomAmbient, instance.roomDirect, instance.roomToLight};
         charPush.roomToLight.w = 0;
@@ -3318,6 +3321,9 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             if (instance.boneMapped[frameIndex]) {
                 memcpy(instance.boneMapped[frameIndex], instance.boneMatrices.data(),
                        numBones * sizeof(glm::mat4));
+#ifdef WOWEE_VR
+                uploadLateWrist(instance.id,instance.boneMapped[frameIndex]);
+#endif
             }
 
             // Bind bone descriptor set (set 2)
@@ -4142,10 +4148,14 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
             0, 2, sets, 0, nullptr);
         currentTexSet = shadowParams_.set;
 
+#ifdef WOWEE_VR
+        if (inst.hasOverrideModelMatrix) lateItem(inst.id,modelMat);
+#endif
         ShadowPush push{.lightSpaceModel = lightSpaceMatrix * modelMat};
 #ifdef WOWEE_VR
         if (inst.reachRig && inst.reachRig->uploadTwist(inst.boneMapped[frameIndex]))
             push.sway.x = 1;
+        uploadLateWrist(inst.id,inst.boneMapped[frameIndex]);
 #endif
         vkCmdPushConstants(cmd, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
                            0, sizeof(ShadowPush), &push);
@@ -4576,6 +4586,69 @@ void CharacterRenderer::buildArmIndices(M2ModelGPU& gpuModel) {
     auto ib = uploadBuffer(*vkCtx_, kept.data(), kept.size() * sizeof(uint16_t), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
     gpuModel.armIndexBuffer = ib.buffer;
     gpuModel.armIndexAlloc = ib.allocation;
+}
+
+bool CharacterRenderer::drawLateWrist(uint32_t owner, int side, const glm::mat3& trackingToWorld,
+                                      glm::vec3 shift, const glm::mat3& turn) {
+    const auto it = instances.find(owner);
+    if (!owner || it == instances.end() || side < 0 || side > 1) return false;
+    const auto& instance = it->second;
+    if (!instance.cachedModel || !instance.reachRig || instance.hasOverrideModelMatrix ||
+        instance.armInput[side] == ArmInput::Lost) return false;
+    const auto& rig = instance.reachRig->arms[side];
+    const auto& bones = instance.cachedModel->data.bones;
+    const auto& m = instance.boneMatrices;
+    if (rig.hand < 0 || rig.fore < 0 || m.size() != bones.size() || m.size() > MAX_BONES ||
+        size_t(rig.hand) >= m.size() || size_t(rig.fore) >= m.size()) return false;
+    const auto model = getModelMatrix(instance);
+    // Use differences in local space, without subtracting large world positions.
+    const glm::mat3 local = glm::inverse(glm::mat3(model)) * trackingToWorld;
+    auto pivot = [&](int i) { return glm::vec3(m[i] * glm::vec4(bones[i].pivot,1)); };
+    xr::DisplayArm pose;
+    lateTwist_ = instance.reachRig->twist[side];
+    if (!pose.fit(pivot(rig.fore),pivot(rig.hand),local * shift,
+                  local * turn * glm::inverse(local),lateTwist_)) return false;
+
+    lateBones_ = m;
+    auto branch = [&](int i) {
+        for (size_t depth = 0; depth < m.size() && i >= 0 && size_t(i) < m.size(); ++depth) {
+            if (i == rig.hand || i == rig.fore) return i;
+            i = bones[i].parentBone;
+        }
+        return -1;
+    };
+    for (int i : rig.descendants) {
+        const int root = branch(i);
+        if (root >= 0) lateBones_[i] = (root == rig.hand ? pose.hand : pose.fore) * m[i];
+    }
+    for (const auto& wa : instance.weaponAttachments) {
+        if (wa.boneIndex >= m.size() || branch(wa.boneIndex) != rig.hand) continue;
+        const auto item = model * lateBones_[wa.boneIndex] *
+                          glm::translate(glm::mat4(1), wa.offset) * wa.localTransform;
+        lateItems_.emplace_back(wa.weaponInstanceId,item);
+        for (const auto& fx : wa.effects)
+            lateItems_.emplace_back(fx.effectInstanceId, item * glm::translate(glm::mat4(1),fx.offset));
+    }
+    if (!lateItems_.empty()) {
+        static const bool logged = [] { LOG_INFO("VR B4: hand attachment follows display pose"); return true; }();
+        (void)logged;
+    }
+    lateSide_ = side;
+    lateOwner_ = owner;
+    return true;
+}
+
+void CharacterRenderer::lateItem(uint32_t id, glm::mat4& model) const {
+    for (const auto& [item, pose] : lateItems_)
+        if (item == id) { model = pose; break; }
+}
+
+void CharacterRenderer::uploadLateWrist(uint32_t owner, void* mapped) const {
+    if (!lateOwner_ || owner != lateOwner_ || !mapped) return;
+    std::memcpy(mapped,lateBones_.data(),lateBones_.size()*sizeof(glm::mat4));
+    if (lateTwist_.params[0].w)
+        std::memcpy(static_cast<char*>(mapped) + (xr::kTwistFirst + 4*lateSide_)*sizeof(glm::mat4),
+                    &lateTwist_,sizeof(lateTwist_));
 }
 
 void CharacterRenderer::nudgeInstance(uint32_t instanceId, const glm::vec3& by) {

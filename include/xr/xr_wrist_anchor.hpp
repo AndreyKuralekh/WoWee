@@ -12,13 +12,14 @@
 
 namespace wowee::xr {
 
-enum class WatchMode { Off, Preview, Wrist, Forearm, B2, B3 };
+enum class WatchMode { Off, Preview, Wrist, Forearm, B2, B3, B4 };
 
 inline WatchMode watchMode() {
     static const auto selected = [] {
         const char* value = std::getenv("WOWEE_VR_RIGHT_WRIST");
         if (!value || !combat::singleTarget()) return WatchMode::Off;
         const std::string_view key(value);
+        if (key == "forearm-b4") return WatchMode::B4;
         if (key == "forearm-b3") return WatchMode::B3;
         if (key == "forearm-b2") return WatchMode::B2;
         if (key == "wrist") return WatchMode::Wrist;
@@ -30,11 +31,13 @@ inline WatchMode watchMode() {
 
 inline bool opaqueWatch() {
     const auto mode = watchMode();
-    return mode == WatchMode::Wrist || mode == WatchMode::Forearm || mode == WatchMode::B2 || mode == WatchMode::B3;
+    return mode == WatchMode::Wrist || mode == WatchMode::Forearm || mode == WatchMode::B2 ||
+           mode == WatchMode::B3 || mode == WatchMode::B4;
 }
 
 inline const char* watchLabel() {
-    return watchMode() == WatchMode::B3 ? "forearm-b3" :
+    return watchMode() == WatchMode::B4 ? "forearm-b4" :
+           watchMode() == WatchMode::B3 ? "forearm-b3" :
            watchMode() == WatchMode::B2 ? "forearm-b2" :
            watchMode() == WatchMode::Forearm ? "forearm" : "wrist";
 }
@@ -75,6 +78,40 @@ public:
         previous_ = {joint, ns, false};
         side_ = side;
         return result;
+    }
+};
+
+// B4 consumes the same two raw samples as B3. Keep the source stamp for
+// auditing. Never chain a display adjustment into next frame's simulation.
+struct LateWrist {
+    WatchAnchor anchor{};
+    int64_t displayNs = 0;
+    int side = -1;
+    float weight = 0, mm = 0, degrees = 0;
+    glm::vec3 shift{};
+    glm::mat3 turn{1};
+
+    void prepare(int hand, int64_t ns, WatchAnchor source, const glm::mat4& current) {
+        *this = {};
+        anchor = source;
+        displayNs = ns;
+        side = hand;
+        if (!source.synced || source.ns <= 0 || ns <= source.ns || ns - source.ns > 100'000'000) return;
+        const auto d = glm::vec3(current[3] - source.joint[3]);
+        const auto q = glm::normalize(glm::quat_cast(glm::mat3(current) * glm::transpose(glm::mat3(source.joint))));
+        const float distance = glm::length(d);
+        const float angle = 2.f * std::atan2(glm::length(glm::vec3(q.x,q.y,q.z)), std::abs(q.w));
+        // Reject discontinuities. For fast motion, shorten both components
+        // by the same fraction so that the watch never races ahead of the hand.
+        if (!(distance <= .15f && angle <= glm::radians(60.f))) return;
+        weight = std::min(.05f / std::max(.05f,distance),
+                          glm::radians(25.f) / std::max(glm::radians(25.f),angle));
+        shift = weight * d;
+        turn = glm::mat3_cast(glm::slerp(glm::quat(1,0,0,0),q,weight));
+        mm = weight * distance * 1000.f;
+        degrees = weight * glm::degrees(angle);
+        anchor.joint = glm::mat4(turn * glm::mat3(source.joint));
+        anchor.joint[3] = source.joint[3] + glm::vec4(shift,0);
     }
 };
 
@@ -148,6 +185,10 @@ public:
         std::lock_guard guard(lock_);
         arms_[side] = axis;
         solvedNs_[side] = trackedNs_[side];
+    }
+    int64_t solvedTime(int side) {
+        std::lock_guard guard(lock_);
+        return solvedNs_[side];
     }
     glm::vec3 take(int side, int64_t* ns = nullptr) {
         std::lock_guard guard(lock_);

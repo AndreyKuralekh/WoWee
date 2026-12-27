@@ -33,7 +33,7 @@ struct WatchTrace {
                            "x,y,w,h,head_x,head_y,head_z,head_qx,head_qy,head_qz,head_qw,"
                            "aim_valid,aim_x,aim_y,aim_z,aim_qx,aim_qy,aim_qz,aim_qw,"
                            "wrist_x,wrist_y,wrist_z,wrist_qx,wrist_qy,wrist_qz,wrist_qw,"
-                           "elbow_x,elbow_y,elbow_z,panel_x,panel_y,panel_z,panel_qx,panel_qy,panel_qz,panel_qw,ik_sample_ns,ik_age_ms,filtered,stage,wrist_sample_ns,anchor_ns,synced\n",file);
+                           "elbow_x,elbow_y,elbow_z,panel_x,panel_y,panel_z,panel_qx,panel_qy,panel_qz,panel_qw,ik_sample_ns,ik_age_ms,filtered,stage,wrist_sample_ns,anchor_ns,synced,late_weight,late_mm,late_deg,aim_side,hover\n",file);
                 LOG_INFO("VR wrist motion: started ", watchLabel());
             }
         }
@@ -54,7 +54,7 @@ struct WatchTrace {
     void write(XrTime time, XrDuration period, double elapsed, bool submitted, bool active, bool strip,
                bool visible, bool tracked, const glm::vec4& crop, const XrPosef& head, const glm::mat4& wrist,
                const glm::vec3& segment, const WatchPose& face, int side, int64_t sampleNs,
-               bool filtered, const char* stage, int64_t wristNs, const WatchAnchor& anchor) {
+               bool filtered, const char* stage, int64_t wristNs, const WatchAnchor& anchor, const LateWrist& late, WristLayout::Hit hover) {
         if (!file) return;
         const auto w = glm::quat_cast(glm::mat3(wrist));
         const auto x = side ? face.along : -face.along;
@@ -64,7 +64,7 @@ struct WatchTrace {
                      "%.3f,%.3f,%.3f,%.3f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
                      "%d,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
                      "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,"
-                     "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%lld,%.3f,%d,%s,%lld,%lld,%d\n",
+                     "%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%.6f,%lld,%.3f,%d,%s,%lld,%lld,%d,%.5f,%.4f,%.4f,%d,%d\n",
                      ++frames,ms,static_cast<long long>(time),static_cast<long long>(period),elapsed,submitted,
                      watchLabel(),active,strip,visible,tracked,face.derived,
                      crop.x,crop.y,crop.z,crop.w,head.position.x,head.position.y,head.position.z,
@@ -75,7 +75,10 @@ struct WatchTrace {
                      segment.x,segment.y,segment.z,face.centre.x,face.centre.y,face.centre.z,q.x,q.y,q.z,q.w,
                      static_cast<long long>(sampleNs), sampleNs > 0 && time >= sampleNs ?
                          double(time - sampleNs) / 1e6 : -1.0, filtered, stage,
-                     static_cast<long long>(wristNs), static_cast<long long>(anchor.ns), anchor.synced);
+                     static_cast<long long>(wristNs), static_cast<long long>(anchor.ns), anchor.synced,
+                     late.weight,late.mm,late.degrees,
+                     aimed ? (watchMode() == WatchMode::B4 ? 1-side : side) : -1,
+                     static_cast<int>(hover));
         if (frames==1 || frames%60==0) std::fflush(file);
     }
 };

@@ -324,6 +324,7 @@ bool Renderer::vrEnsureEyeSecondaries() {
 // between them, so the frame's culling and its per-frame data are those of the
 // head rather than of where the game left its camera.
 void Renderer::vrBeginViews() {
+    if (characterRenderer) characterRenderer->clearLateWrist();
     vrWorldInEyes_ = false;
     if (vrEyes_) vrEyes_->viewsValid = false;
     // Until this frame turns out to be seen from the character's eyes.
@@ -586,11 +587,33 @@ void Renderer::vrBeginViews() {
                     }
                 }
             } else {
+                if (xr::watchMode() == xr::WatchMode::B4 && hand == (xr::system().rightHandPoints() ? 1 : 0))
+                    xr::system().wristState().lateSync = {};
                 vrWristSeen_[hand] = false;
                 continue;
             }
             if (xr::opaqueWatch()) {
                 auto& state = xr::system().wristState();
+                if (xr::watchMode() == xr::WatchMode::B4 && hand == (xr::system().rightHandPoints() ? 1 : 0)) {
+                    static const bool probe = core::envFlagEnabled("WOWEE_VR_UI_PROBE", false);
+                    if (hands.fake && probe) {
+                        const float t = float(state.sampleNs % 10'000'000'000LL) * 1e-9f;
+                        wrist[3].x += .024f * std::sin(3.14159265f*t);
+                        wrist = glm::rotate(wrist, .14f * std::sin(6.2831853f*t), glm::vec3(0,0,1));
+                    }
+                    const auto source = state.lateSync.select(hand,wrist,true,state.sampleNs,
+                                                               xr::watchArms().solvedTime(hand));
+                    auto& late = state.late;
+                    late.prepare(hand,state.sampleNs,source,wrist);
+                    if (late.weight > 0 && (!characterRenderer ||
+                        !characterRenderer->drawLateWrist(characterInstanceId,hand,
+                            glm::mat3(hands.trackingToWorld),late.shift,late.turn))) {
+                        late = {};
+                        late.anchor = source;
+                        late.displayNs = state.sampleNs;
+                        late.side = hand;
+                    }
+                }
                 xr::watchArms().markWrist(hand, state.sampleNs);
                 if (hands.fake) state.probeWrist[hand] = wrist;
             }

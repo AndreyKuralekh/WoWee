@@ -185,6 +185,9 @@ public:
     void setInstanceArmsOnly(uint32_t instanceId, bool armsOnly);
     /// Moves the instance and what it holds by `by`, its bones as they are:
     /// a last placement after they are posed, once the head is known.
+    void clearLateWrist() { lateOwner_ = 0; lateItems_.clear(); }
+    bool drawLateWrist(uint32_t owner, int side, const glm::mat3& trackingToWorld,
+                       glm::vec3 shift, const glm::mat3& turn);
     void nudgeInstance(uint32_t instanceId, const glm::vec3& by);
 #endif
     void removeInstance(uint32_t instanceId);
@@ -341,6 +344,15 @@ private:
     };
 
 #ifdef WOWEE_VR
+    // One display-frame snapshot shared by both eyes and shadow passes.
+    uint32_t lateOwner_ = 0;
+    int lateSide_ = 0;
+    std::vector<glm::mat4> lateBones_;
+    xr::TwistPalette lateTwist_;
+    std::vector<std::pair<uint32_t,glm::mat4>> lateItems_;
+    void uploadLateWrist(uint32_t owner, void* mapped) const;
+    void lateItem(uint32_t id, glm::mat4& model) const;
+
     // Only the tracked avatar needs the arm hierarchy. Its model is fixed
     // for the lifetime of the instance, while the wrist targets change.
     struct ReachRig {

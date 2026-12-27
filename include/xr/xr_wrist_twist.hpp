@@ -34,6 +34,37 @@ inline bool axialRoll(const glm::mat3& m, glm::vec3 axis, float& roll) {
     return true;
 }
 
+// Map both endpoints exactly. Fingers and attachments receive a rigid
+// transform. Only the forearm may scale along its length, about the elbow.
+struct DisplayArm {
+    glm::mat4 fore{1}, hand{1};
+    bool fit(glm::vec3 elbow, glm::vec3 wrist, glm::vec3 shift, const glm::mat3& turn,
+             TwistPalette& palette) {
+        const auto a = wrist - elbow, b = a + shift;
+        const float length = glm::length(a), next = glm::length(b);
+        if (!(length > .001f && next > .7f * length && next < 1.3f * length)) return false;
+        const auto u = a / length, v = b / next;
+        const auto axis = glm::cross(u,v);
+        const float sine = glm::length(axis);
+        const float cosine = glm::dot(u,v);
+        if (!(cosine > 0)) return false;
+        const glm::mat3 swing = sine > 1e-7f ?
+            glm::mat3(glm::rotate(glm::mat4(1), std::atan2(sine,cosine), axis/sine)) : glm::mat3(1);
+        fore = glm::mat4(swing * (glm::mat3(1) + (next/length - 1) * glm::outerProduct(u,u)));
+        fore[3] = glm::vec4(elbow - glm::mat3(fore)*elbow,1);
+        hand = glm::mat4(turn);
+        hand[3] = glm::vec4(wrist + shift - turn*wrist,1);
+        if (palette.params[0].w) {
+            float roll = 0;
+            if (!axialRoll(turn * glm::transpose(swing),v,roll)) return false;
+            for (auto& base : palette.base) base = fore * base;
+            palette.params[2].w += roll;
+            palette.params[3] = glm::vec4(v,0);
+        }
+        return true;
+    }
+};
+
 // Reference the forearm to the posed upper arm. F * axial(F^-1 U) is U
 // swung onto F's long axis, without the animation's unstable forearm roll.
 inline bool makeTwistPalette(TwistPalette& out, TwistHistory& history, double now,

@@ -57,6 +57,8 @@ struct WristPicture {
 struct WristState {
     WristLayout shown{};
     int64_t sampleNs = 0;
+    WatchSync lateSync;
+    LateWrist late;
     const char* stage = "no_ui";
     glm::mat4 probeWrist[2]{glm::mat4(1),glm::mat4(1)};
     bool active = false;
