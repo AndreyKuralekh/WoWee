@@ -4744,6 +4744,22 @@ void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInp
     instance.armReachTurn[arm] = glm::transpose(turnOf(model)) * wristTurn;
 }
 
+bool CharacterRenderer::meridianArm(uint32_t owner, glm::vec3& toElbow) const {
+    const auto it = instances.find(owner);
+    if (!owner || it == instances.end()) return false;
+    const auto& a = it->second;
+    if (!a.reachRig || !a.reachRig->twistEnabled || a.hasOverrideModelMatrix ||
+        a.armInput[1] == ArmInput::Lost || !a.activeGeosets.count(401)) return false;
+    for (auto g : a.activeGeosets)
+        if (g / 100 == 4 && g != 401) return false;
+    const auto& skin = lateOwner_ == owner && lateSide_ == 1 ? lateTwist_ : a.reachRig->twist[1];
+    if (!skin.params[0].w) return false;
+    const auto m = glm::mat3(getModelMatrix(a));
+    if (std::abs(glm::length(m[0])-1.f) > .01f) return false;
+    toElbow = -m * glm::vec3(skin.params[3]);
+    return true;
+}
+
 bool CharacterRenderer::leftCuffTransform(uint32_t instanceId, glm::mat4& out) const {
     auto it = instances.find(instanceId);
     if (it == instances.end()) return false;

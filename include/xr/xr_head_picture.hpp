@@ -34,7 +34,8 @@ public:
     /// Draws what was set and forgets it. `cmd` is outside any render pass;
     /// the image is left in TRANSFER_SRC. False when nothing was drawn.
     bool record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkFormat format,
-                VkImage source = VK_NULL_HANDLE, const VkImageBlit* regions = nullptr, uint32_t count = 0, bool backing = false);
+                VkImage source = VK_NULL_HANDLE, const VkImageBlit* regions = nullptr, uint32_t count = 0, bool backing = false,
+                uint32_t cutoutIndices = 0);
     void destroy(rendering::VkContext& ctx);
 
     [[nodiscard]] VkImage image() const { return image_.image; }
@@ -63,6 +64,7 @@ private:
     VkDescriptorSetLayout setLayout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_ = VK_NULL_HANDLE;  // colours alone
     VkPipeline artPipeline_ = VK_NULL_HANDLE;
+    VkPipeline cutoutPipeline_ = VK_NULL_HANDLE;
     VkDescriptorSet texture_ = VK_NULL_HANDLE;
     std::array<rendering::AllocatedBuffer, kFrames> vertexBuffer_{};
     std::array<rendering::AllocatedBuffer, kFrames> indexBuffer_{};

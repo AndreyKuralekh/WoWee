@@ -558,6 +558,8 @@ void Renderer::vrBeginViews() {
                 static const bool stopProbe = core::envFlagEnabled("WOWEE_VR_STOP_PROBE", false);
                 if (stopProbe) wrist[3].z = -0.34f;
                 static const bool cuffProbe = core::envFlagEnabled("WOWEE_VR_CUFF_PROBE", false);
+                if (hand == 0 && xr::meridianMode() && core::envFlagEnabled("WOWEE_VR_UI_PROBE", false))
+                    wrist[3] = glm::vec4(-.32f,-.30f,-.18f,1);
                 if (hand == 0 && cuffProbe && vrEyes_->hands.cuffReady()) {
                     // Hold out the left wrist and turn the palm up for the eye dumps.
                     const float roll = vrEyes_->cuffStep == 3 ? 135.0f : 180.0f;
@@ -598,6 +600,18 @@ void Renderer::vrBeginViews() {
                     static const bool probe = core::envFlagEnabled("WOWEE_VR_UI_PROBE", false);
                     if (hands.fake && probe) {
                         const float t = float(state.sampleNs % 10'000'000'000LL) * 1e-9f;
+                        if (xr::meridianMode()) {
+                            // Watch gesture across the chest. Turn the face away
+                            // twice to exercise closing and reopening in eye dumps.
+                            static const auto start = std::chrono::steady_clock::now();
+                            const float seconds = std::chrono::duration<float>(
+                                std::chrono::steady_clock::now()-start).count();
+                            const glm::vec3 z(.8f,-.48f,.36f), y(0,.60f,.80f);
+                            wrist = glm::mat4(glm::mat3(glm::cross(y,z),y,z));
+                            wrist[3] = glm::vec4(-.098f,-.26f,-.32f,1.f);
+                            if (seconds < 2.4f || (seconds > 18 && seconds < 22))
+                                wrist = glm::rotate(wrist,1.50f,glm::vec3(0,0,1));
+                        }
                         wrist[3].x += .024f * std::sin(3.14159265f*t);
                         wrist = glm::rotate(wrist, .14f * std::sin(6.2831853f*t), glm::vec3(0,0,1));
                     }
@@ -1329,7 +1343,29 @@ void Renderer::vrRenderEyes() {
     // fields as UnitHealth and UnitPower("player", 0) once for both eyes.
     vrEyes_->cuffVisible = false;
     auto& cuff = vrEyes_->cuff;
-    if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[0] && vrGameHandler_ &&
+    if (xr::meridianMode()) {
+        auto& vr = xr::system();
+        auto& state = vr.wristState();
+        glm::vec3 arm;
+        if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[1] &&
+            vr.rightHandPoints() && vr.standardWristScale() && state.late.side == 1 &&
+            state.late.anchor.synced && state.late.displayNs == state.sampleNs &&
+            !(animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) &&
+            characterRenderer && characterRenderer->meridianArm(characterInstanceId,arm)) {
+            const auto& world = vr.handsInWorld().trackingToWorld;
+            const glm::mat3 inv = glm::inverse(glm::mat3(world));
+            const auto& center = vrEyes_->views.center;
+            const auto eye = inv * (center.position-glm::vec3(world[3]));
+            const auto forward = -glm::normalize(inv * glm::vec3(glm::inverse(center.view)[2]));
+            state.mount.place(state.late.anchor.joint,glm::normalize(inv*arm),eye,forward,
+                              state.active && state.shown.meridian && state.shown.open);
+            if (state.mount.valid) {
+                cuff.model = world * state.mount.model;
+                cuff.levels = {};
+                vrEyes_->cuffVisible = true;
+            }
+        }
+    } else if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[0] && vrGameHandler_ &&
         characterRenderer && !(animationController_ && (animationController_->isMounted() ||
                                                         animationController_->isTaxiFlight())) &&
         characterRenderer->leftCuffTransform(characterInstanceId, cuff.model)) {

@@ -1,6 +1,7 @@
 // The picture on the sheet fixed to the head. See xr/xr_head_picture.hpp.
 
 #include "xr/xr_head_picture.hpp"
+#include "xr/xr_wrist_anchor.hpp"
 
 #include "core/logger.hpp"
 #include "rendering/vk_context.hpp"
@@ -102,9 +103,14 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
         !art.loadFromFile(device, "assets/shaders/vr_head_art.frag.spv")) {
         return false;
     }
-    const auto build = [&](const rendering::VkShaderModule& shade, bool under = false) {
+    const auto build = [&](const rendering::VkShaderModule& shade, bool under = false, bool erase = false) {
         auto blend = rendering::PipelineBuilder::blendAlpha();
-        if (under) {
+        if (erase) {
+            // Zero premultiplied RGB as well as alpha in the negative space.
+            blend.blendEnable = VK_TRUE;
+            blend.srcColorBlendFactor = blend.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+            blend.srcAlphaBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        } else if (under) {
             // Premultiplied UI over a local solid backing. Keep every marker
             // and leave the source window and all other wrist pixels alone.
             blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
@@ -130,6 +136,7 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
     };
     pipeline_ = build(frag, overlay_);
     artPipeline_ = build(art);
+    if (overlay_ && meridianMode()) cutoutPipeline_ = build(frag,false,true);
     vert.destroy();
     frag.destroy();
     art.destroy();
@@ -147,7 +154,7 @@ bool HeadPicture::create(rendering::VkContext& ctx, VkFormat format) {
 }
 
 bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkFormat format,
-                         VkImage source, const VkImageBlit* regions, uint32_t count, bool backing) {
+                         VkImage source, const VkImageBlit* regions, uint32_t count, bool backing, uint32_t cutoutIndices) {
     if (overlay_ && (!source || !regions || !count)) return false;
     if (failed_ || indices_.empty()) return false;
     if (pipeline_ == VK_NULL_HANDLE && !create(ctx, format)) {
@@ -156,6 +163,8 @@ bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkForma
         failed_ = true;
         return false;
     }
+    const uint32_t backingCount = cutoutIndices ? 12u : 6u;
+    if (cutoutIndices && (!cutoutPipeline_ || cutoutIndices+backingCount > indices_.size())) return false;
     const uint32_t frame = ctx.getCurrentFrame();
     const auto fill = [&](const rendering::AllocatedBuffer& buffer, const void* data, size_t bytes) {
         std::memcpy(buffer.info.pMappedData, data, bytes);
@@ -211,15 +220,20 @@ bool HeadPicture::record(rendering::VkContext& ctx, VkCommandBuffer cmd, VkForma
     const VkDeviceSize zero = 0;
     vkCmdBindVertexBuffers(cmd, 0, 1, &vertexBuffer_[frame].buffer, &zero);
     vkCmdBindIndexBuffer(cmd, indexBuffer_[frame].buffer, 0, VK_INDEX_TYPE_UINT32);
-    // The first two triangles are a plain rectangle exactly under the map.
+    // The first quads back the map and, for Meridian, the portrait.
     uint32_t first = 0;
-    if (overlay_ && backing && texture_ && indices_.size() >= 6) {
+    if (overlay_ && backing && texture_ && indices_.size() >= backingCount) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_);
-        vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+        vkCmdDrawIndexed(cmd, backingCount, 1, 0, 0, 0);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, artPipeline_);
-        first = 6;
+        first = backingCount;
     }
-    vkCmdDrawIndexed(cmd, static_cast<uint32_t>(indices_.size()) - first, 1, first, 0, 0);
+    const auto end = static_cast<uint32_t>(indices_.size()) - cutoutIndices;
+    vkCmdDrawIndexed(cmd, end - first, 1, first, 0, 0);
+    if (cutoutIndices) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cutoutPipeline_);
+        vkCmdDrawIndexed(cmd, cutoutIndices, 1, end, 0, 0);
+    }
     vkCmdEndRenderPass(cmd);
     drop();
     return true;
@@ -234,6 +248,8 @@ void HeadPicture::destroy(rendering::VkContext& ctx) {
         }
     }
     if (pipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device, pipeline_, nullptr);
+    if (cutoutPipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device, cutoutPipeline_, nullptr);
+    cutoutPipeline_ = VK_NULL_HANDLE;
     if (artPipeline_ != VK_NULL_HANDLE) vkDestroyPipeline(device, artPipeline_, nullptr);
     if (setLayout_ != VK_NULL_HANDLE) vkDestroyDescriptorSetLayout(device, setLayout_, nullptr);
     if (layout_ != VK_NULL_HANDLE) vkDestroyPipelineLayout(device, layout_, nullptr);

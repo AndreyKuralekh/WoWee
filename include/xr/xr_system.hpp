@@ -221,6 +221,7 @@ public:
     /// panel, the windows, the hands and the ray. For this frame only, in
     /// units of a canvas that covers the sheet; no pointer ever meets it.
     /// `texture` as in HeadPicture::set.
+    bool standardWristScale() const { return handPanelSize_ == 1.f; }
     WristState& wristState() { return wrist_; }
     void setWristPicture(const ImDrawList& list, const WristPicture& picture, VkDescriptorSet atlas);
     void setHeadPicture(const ImDrawList& list, float width, float height, VkDescriptorSet texture);

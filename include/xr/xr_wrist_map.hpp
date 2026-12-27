@@ -17,6 +17,7 @@ struct WristLayout {
     static constexpr int width = 830, height = 380, stripWidth = 750, stripHeight = 72;
     bool left = false;
     bool strip = false;
+    bool meridian = false, open = false;
     glm::vec2 menuPixel{};
     glm::vec4 clippedStrip{};
     bool clip(glm::vec4 bar, glm::vec2 viewport) {
@@ -25,7 +26,7 @@ struct WristLayout {
         clippedStrip = {start,end-start};
         return clippedStrip.z > 0 && clippedStrip.w > 0;
     }
-    glm::vec2 mapCentre() const { return {left ? 650.f : 180.f, 190.f}; }
+    glm::vec2 mapCentre() const { return {left ? 650.f : meridian ? MeridianMount::mapX : 180.f, 190.f}; }
     float statusX() const { return left ? 158.f : 355.f; }
     glm::vec4 key(Hit what) const {
         if (strip) return {754, 1, 75, 70};
@@ -51,7 +52,7 @@ struct WristLayout {
 struct WristPicture {
     WristLayout layout;
     glm::vec4 src[2]{}, dst[2]{}; // logical UI pixels to sheet pixels
-    unsigned count = 0;
+    unsigned count = 0, erase = 0;
 };
 
 struct WristState {
@@ -59,6 +60,7 @@ struct WristState {
     int64_t sampleNs = 0;
     WatchSync lateSync;
     LateWrist late;
+    MeridianMount mount;
     const char* stage = "no_ui";
     glm::mat4 probeWrist[2]{glm::mat4(1),glm::mat4(1)};
     bool active = false;

@@ -14,12 +14,20 @@ namespace wowee::xr {
 
 enum class WatchMode { Off, Preview, Wrist, Forearm, B2, B3, B4 };
 
+inline bool meridianMode() {
+    static const bool selected = [] {
+        const char* v = std::getenv("WOWEE_VR_RIGHT_WRIST");
+        return v && std::string_view(v) == "meridian" && combat::singleTarget();
+    }();
+    return selected;
+}
+
 inline WatchMode watchMode() {
     static const auto selected = [] {
         const char* value = std::getenv("WOWEE_VR_RIGHT_WRIST");
         if (!value || !combat::singleTarget()) return WatchMode::Off;
         const std::string_view key(value);
-        if (key == "forearm-b4") return WatchMode::B4;
+        if (key == "forearm-b4" || meridianMode()) return WatchMode::B4;
         if (key == "forearm-b3") return WatchMode::B3;
         if (key == "forearm-b2") return WatchMode::B2;
         if (key == "wrist") return WatchMode::Wrist;
@@ -36,7 +44,8 @@ inline bool opaqueWatch() {
 }
 
 inline const char* watchLabel() {
-    return watchMode() == WatchMode::B4 ? "forearm-b4" :
+    return meridianMode() ? "meridian" :
+           watchMode() == WatchMode::B4 ? "forearm-b4" :
            watchMode() == WatchMode::B3 ? "forearm-b3" :
            watchMode() == WatchMode::B2 ? "forearm-b2" :
            watchMode() == WatchMode::Forearm ? "forearm" : "wrist";
@@ -168,6 +177,44 @@ inline WatchPose watchPose(const glm::mat4& wrist, glm::vec3 forearm, bool hybri
     const auto along = glm::normalize(basis[2]);
     return {glm::vec3(wrist[3]) + back * 0.035f + along * 0.090f, along, back, use};
 }
+
+// One pose for the physical dial, OpenXR sheet and the next input pass.
+// The exported GLB has +X towards the elbow, +Y out of the wrist, -Z up
+// the face. Work in tracking metres to avoid large world-coordinate errors.
+struct MeridianMount {
+    static constexpr float mapX = 162.f;
+    static constexpr float sheetOffset = (415.f - mapX) * .0002f;
+    glm::mat4 model{1};
+    WatchPose sheet{};
+    bool valid = false, open = false;
+
+    void place(const glm::mat4& joint, glm::vec3 towardElbow, glm::vec3 eye,
+               glm::vec3 forward, bool wasOpen) {
+        *this = {};
+        if (!(glm::length(towardElbow) > .9f)) return;
+        const auto axis = glm::normalize(towardElbow);
+        const auto local = glm::transpose(glm::mat3(joint)) * axis;
+        const auto face = watchPose(joint,local,true);
+        const auto transverse = glm::cross(face.back,axis);
+        if (!(glm::length(transverse) > .45f)) return;
+        const auto up = glm::normalize(transverse);
+        const auto normal = glm::cross(axis,up);
+        const glm::vec3 origin = glm::vec3(joint[3]) + .070f*axis;
+        const auto disk = origin + .059f*normal;
+        const auto centre = disk + sheetOffset*axis;
+        const auto toHead = eye - disk;
+        const float distance = glm::length(toHead);
+        if (!(distance > .01f && distance < 3.f)) return;
+        const auto view = toHead / distance;
+        model = glm::mat4(glm::vec4(axis,0),glm::vec4(normal,0),glm::vec4(-up,0),glm::vec4(origin,1));
+        sheet = {centre,axis,normal,true};
+        valid = true;
+        // Hysteresis only on the visibility decision, never smooth controller motion.
+        open = distance < (wasOpen ? .70f : .59f) &&
+               glm::dot(view,normal) > (wasOpen ? .27f : .46f) &&
+               -glm::dot(view,forward) > (wasOpen ? .55f : .72f);
+    }
+};
 
 // Animation may run on a worker. Publish the solved segment only. Submission
 // snapshots it once, so the next input pass uses exactly the displayed pose.

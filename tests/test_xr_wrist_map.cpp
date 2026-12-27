@@ -156,7 +156,73 @@ static void testLate() {
     assert(!late.weight);
 }
 
+static void testMeridian() {
+    using namespace wowee::xr;
+    MeridianMount mount;
+    const glm::mat4 joint(1);
+    const glm::vec3 axis(0,0,1), gaze(0,-1,0);
+    auto look = [&](float d,bool open) {
+        mount.place(joint,axis,{0,.059f+d,.070f},gaze,open);
+        assert(mount.valid && glm::determinant(glm::mat3(mount.model))>.9999f);
+    };
+    look(.48f,false);
+    assert(mount.open);
+    WristLayout l;
+    l.meridian=true;
+    const auto disk=glm::vec3(mount.model * glm::vec4(0,.059f,0,1));
+    const auto map=mount.sheet.centre+(l.mapCentre().x-415.f)*.0002f*mount.sheet.along;
+    assert(glm::distance(map,disk)<1e-6f);
+    assert(l.hit(l.mapCentre()/glm::vec2(830,380))==WristLayout::None);
+    for (auto k : {WristLayout::Switch,WristLayout::Menu}) {
+        const auto b=l.key(k);
+        const auto uv=(glm::vec2(b)+.5f*glm::vec2(b.z,b.w))/glm::vec2(830,380);
+        assert(l.hit(uv)==k);
+    }
+    look(.63f,true); assert(mount.open);
+    look(.72f,true); assert(!mount.open);
+    look(.63f,false); assert(!mount.open);
+    mount.place(joint,axis,{0,-.3f,0},-gaze,true);
+    assert(mount.valid && !mount.open);
+    mount.place(joint,{}, {},gaze,true);
+    assert(!mount.valid && !mount.open);
+}
+
+static void replayMeridian() {
+    using namespace wowee::xr;
+    WatchSync sync;
+    MeridianMount m;
+    WatchCorrection filter;
+    int64_t ns,ik;
+    glm::vec3 w,e,eye,forward;
+    glm::quat q;
+    bool tracked,visible,strip;
+    std::cout<<std::setprecision(9);
+    while (std::cin>>ns>>ik>>tracked>>visible>>strip>>w.x>>w.y>>w.z>>q.x>>q.y>>q.z>>q.w
+                   >>e.x>>e.y>>e.z>>eye.x>>eye.y>>eye.z>>forward.x>>forward.y>>forward.z) {
+        auto joint=glm::mat4_cast(glm::normalize(q));
+        joint[3]=glm::vec4(w,1);
+        auto prior=sync.select(1,joint,tracked,ns,ik);
+        LateWrist late;
+        late.prepare(1,ns,prior,joint);
+        const auto axis=.27f*glm::mat3(prior.joint)*e-late.shift;
+        if (!prior.synced || glm::length(e)<.95f || strip) m={};
+        else m.place(late.anchor.joint,glm::normalize(axis),eye,forward,m.open);
+        if (!prior.synced || !visible) filter={};
+        const auto b=watchPose(late.anchor.joint,e,true,visible ? &filter : nullptr,ns);
+        std::cout<<m.valid<<' '<<m.open;
+        for (auto p : {m.sheet.centre,m.sheet.back,m.sheet.along,b.centre,b.along})
+            std::cout<<' '<<p.x<<' '<<p.y<<' '<<p.z;
+        std::cout<<'\n';
+    }
+    assert(std::cin.eof());
+}
+
 int main(int argc, char** argv) {
+    testMeridian();
+    if (argc==2 && std::string_view(argv[1])=="--meridian") {
+        replayMeridian();
+        return 0;
+    }
     testLate();
     using namespace wowee::xr;
     if (argc == 2 && std::string_view(argv[1]) == "--replay") {

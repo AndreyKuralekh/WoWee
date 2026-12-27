@@ -753,6 +753,9 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
     constexpr float kGap = 0.01f;
     const glm::vec3 base(0.0f, 0.07f, 0.10f);
     const bool watch = which == 2 && wrist_.active;
+    // Use the last submitted layout for input even while computing the
+    // next display frame. The closed compass has no invisible buttons.
+    if (watch && wrist_.shown.meridian && !wrist_.shown.open) return false;
     const glm::quat tilt = watch && !wrist_.shown.strip ? actionPanelTilt(true, !leftHanded_)
                                                        : actionPanelTilt(split, leftHanded_);
     const glm::vec3 up = tilt * glm::vec3(0.0f, 1.0f, 0.0f);
@@ -868,6 +871,7 @@ void XrSystem::beginFrame() {
     wrist_.stage = "no_ui";
     wrist_.sampleNs = 0;
     wrist_.late = {};
+    wrist_.mount = {};
     if (fake_) {
         // No OpenXR display time in the simulator. Use a monotonic stamp
         // for the same matching path, keeping display_ns zero in the trace.
@@ -1379,7 +1383,7 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
     }
     wrist_.stage = "draw_failed";
     if (!f.wrist.record(*ctx_, cmd, format, source, regions, f.watch.count,
-                        opaqueWatch() && !f.watch.layout.strip)) return;
+                        opaqueWatch() && !f.watch.layout.strip, f.watch.erase)) return;
     if (!fake_) {
         const auto image = f.watchSheet.images[f.watchSheet.imageIndex];
         const auto copy = copyOf({{0, 0}, {WristLayout::width, WristLayout::height}});
@@ -1394,6 +1398,15 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
                  " regions=", f.watch.count);
     wrist_.stage = "drawn";
     f.watchDrawn = true;
+    if (meridianMode()) {
+        const auto& view = f.watch.layout;
+        const int mode = view.meridian ? (view.open ? 2 : 1) : view.strip ? 3 : 0;
+        static int previous = -1;
+        if (mode != previous) {
+            LOG_INFO("VR Meridian: view=",mode==2 ? "map" : mode==1 ? "compass" : mode==3 ? "strip" : "b4");
+            previous = mode;
+        }
+    }
     wrist_.shown = f.watch.layout;
     wrist_.active = true;
 }
@@ -1861,6 +1874,10 @@ void XrSystem::endFrame(bool submitted) {
         // underlying joint changes, for both rendering and pointer tests.
         f.watchPoseShown = watchPose(anchor.joint, segment, corrected || watchMode() == WatchMode::Forearm,
                                     corrected && map ? &f.watchCorrection : nullptr, nowNs);
+        if (wrist_.active && wrist_.shown.meridian && wrist_.mount.valid) {
+            f.watchPoseShown = wrist_.mount.sheet;
+            wrist_.stage = wrist_.shown.open ? "meridian_open" : "compass";
+        }
         // B4 records the ray that can actually operate this watch.
         const auto pointer = watchMode() == WatchMode::B4 ? offHandSpace() : pointingHandSpace();
         f.watchTrace.begin(wrist_.active, fake_ ? XR_NULL_HANDLE : pointer, localSpace_, f.displayTime);
@@ -2114,6 +2131,8 @@ void XrSystem::endFrame(bool submitted) {
         if (!sent) wrist_.stage = "world_not_sent";
         else if (!showPanel) wrist_.stage = "panel_not_sent";
         else if (visible) wrist_.stage = located ? "visible" : "fallback_space";
+        else if (wrist_.active && wrist_.shown.meridian && !wrist_.shown.open)
+            wrist_.stage = "compass";
         else if (wrist_.active) {
             const auto& face = f.watchPoseShown;
             const float facing = glm::dot(face.back, glm::normalize(head - face.centre));

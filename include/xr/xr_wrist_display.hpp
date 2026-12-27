@@ -54,6 +54,8 @@ inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::
         layout.strip = t >= 5 && t < 9;
         if (t >= 9 && t < 13) layout.left = !layout.left;
     }
+    layout.meridian = state.mount.valid && !layout.strip && !layout.left;
+    layout.open = layout.meridian && state.mount.open;
     const int mode = layout.strip ? 2 : covered(map,"MinimapCluster") || map->rectW < 16 || map->rectH < 16 ? 0 :
                      layout.left ? 3 : 1;
     static int lastMode = -1;
@@ -128,12 +130,15 @@ inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::
         const auto c = layout.mapCentre();
         if (opaqueWatch())
             dl.AddRectFilled({c.x-156,c.y-156},{c.x+156,c.y+156},ink);
-        dl.AddRect({3,3},{827,377},brass,10,0,5);
-        dl.AddRect({10,10},{820,370},IM_COL32(94,75,45,255),8,0,2);
+        // Match HeadPicture's two backing quads. Portrait art can have alpha too.
+        if (layout.meridian) dl.AddRectFilled({361,37},{463,139},ink);
+        const float edge = layout.meridian ? 347.f : 3.f;
+        dl.AddRect({edge,3},{827,377},brass,10,0,5);
+        dl.AddRect({edge+7,10},{820,370},IM_COL32(94,75,45,255),8,0,2);
         const auto inset = [&](glm::vec4 area, float fraction) {
             return area + fraction * glm::vec4(area.z,area.w,-2*area.z,-2*area.w);
         };
-        dial(inset(box(map),square ? 0.f : 0.04f),c.x,c.y,156,!square);
+        dial(inset(box(map),square ? 0.f : 0.04f),c.x,c.y,156,layout.meridian || !square);
         const float x = layout.statusX();
         if (!covered(face,"PlayerFrame") && face->externalTexture && face->rectW > 4 && face->rectH > 4)
             dial(inset(box(face),0.09f),x+57,88,51,true);
@@ -159,6 +164,26 @@ inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::
             meter(300,38,"Опыт",game.getPlayerXp(),game.getPlayerNextLevelXp(),IM_COL32(109,54,155,255));
         key(WristLayout::Switch,"Панель");
         key(WristLayout::Menu,"Меню");
+    }
+    if (layout.meridian) {
+        // A single OpenXR layer. Cut away the rectangle around the round
+        // map so the real metal bezel and the space to the card stay visible.
+        const auto first = dl.IdxBuffer.Size;
+        const auto c = layout.mapCentre();
+        dl.Flags &= ~ImDrawListFlags_AntiAliasedFill;
+        for (int sx : {-1,1}) for (int sy : {-1,1}) {
+            const ImVec2 corner{sx<0 ? 0.f : 344.f,sy<0 ? 0.f : 380.f};
+            ImVec2 prev{c.x+sx*159.f,c.y};
+            dl.AddTriangleFilled(corner,prev,{corner.x,c.y},ink);
+            for (int i=1; i<=32; ++i) {
+                const float a = 1.57079633f*i/32;
+                const ImVec2 next{c.x+sx*159.f*std::cos(a),c.y+sy*159.f*std::sin(a)};
+                dl.AddTriangleFilled(corner,prev,next,ink);
+                prev = next;
+            }
+            dl.AddTriangleFilled(corner,prev,{c.x,corner.y},ink);
+        }
+        pic.erase = static_cast<unsigned>(dl.IdxBuffer.Size-first);
     }
     dl.PopTexture();
     dl.PopClipRect();

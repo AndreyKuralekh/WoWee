@@ -1,6 +1,7 @@
 // The player's hands in the eyes. See xr/xr_hands.hpp.
 
 #include "xr/xr_hands.hpp"
+#include "xr/xr_wrist_anchor.hpp"
 
 #include "core/logger.hpp"
 #include "core/env_flag.hpp"
@@ -352,11 +353,13 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     Glb glb;
-    if (!glb.load("assets/vr/northstar.glb")) return false;
+    const bool meridian = meridianMode();
+    if (!glb.load(meridian ? "assets/vr/meridian.glb" : "assets/vr/northstar.glb")) return false;
     try {
         const auto& doc = glb.json();
         const auto& primitives = doc.at("meshes").at(0).at("primitives");
-        if (primitives.size() != 7 || doc.at("nodes").size() != 1) return false;
+        if (primitives.size() != (meridian ? 8u : 7u) || doc.at("nodes").size() != 1) return false;
+        if (meridian && doc.at("nodes").at(0).value("name","") != "Meridian401") return false;
         unsigned gauges = 0;
         for (const auto& primitive : primitives) {
             if (primitive.value("mode", 4) != 4) return false;
@@ -365,8 +368,10 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
             const auto& name = material.at("name");
             const unsigned meter = name == "Health" ? 1u : name == "Mana" ? 2u : 0u;
             gauges |= meter;
-            const glm::vec4 pigment(color.at(0).get<float>(), color.at(1).get<float>(),
+            glm::vec4 pigment(color.at(0).get<float>(), color.at(1).get<float>(),
                                     color.at(2).get<float>(), float(meter));
+            // Lift the untextured leather and patinated metal in the cuff shader's dim light.
+            if (meridian) pigment = glm::vec4(glm::pow(glm::vec3(pigment),glm::vec3(.64f)),0.f);
             const auto& attr = primitive.at("attributes");
             std::vector<float> pos, normal, uv;
             std::vector<uint32_t> tris;
@@ -376,17 +381,19 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
             if ((type != 5123 && type != 5125) || !glb.read(index, tris, size) || size != 1 || tris.size()%3 ||
                 !glb.read(attr.at("POSITION").get<uint32_t>(), pos, size) || size != 3 ||
                 !glb.read(attr.at("NORMAL").get<uint32_t>(), normal, size) || size != 3 ||
-                !glb.read(attr.at("TEXCOORD_0").get<uint32_t>(), uv, size) || size != 2 ||
-                normal.size() != pos.size() || uv.size()/2 != pos.size()/3) return false;
+                normal.size() != pos.size()) return false;
+            if (!meridian && (!glb.read(attr.at("TEXCOORD_0").get<uint32_t>(), uv, size) ||
+                              size != 2 || uv.size()/2 != pos.size()/3)) return false;
             const uint32_t base = static_cast<uint32_t>(vertices.size());
             for (uint32_t i : tris) {
                 if (i >= pos.size()/3) return false;
                 indices.push_back(base + i);
             }
             for (size_t i = 0; i < pos.size()/3; ++i)
-                vertices.push_back({glm::make_vec3(&pos[3*i]), glm::make_vec3(&normal[3*i]), pigment, uv[2*i]});
+                vertices.push_back({glm::make_vec3(&pos[3*i]), glm::make_vec3(&normal[3*i]), pigment, meridian ? 0.f : uv[2*i]});
         }
-        if (gauges != 3 || indices.size() != 2788 * 3) return false;
+        if (gauges != (meridian ? 0u : 3u) || indices.size() != (meridian ? 3960u : 2788u)*3) return false;
+        if (meridian) LOG_INFO("VR Meridian: geometry loaded, triangles=",indices.size()/3);
     } catch (const nlohmann::json::exception&) {
         return false;
     }
@@ -554,8 +561,8 @@ bool HandRenderer::create(rendering::VkContext* ctx, VkRenderPass pass) {
         return false;
     }
     LOG_INFO("VR hands: ", mesh_[0].indexCount / 3, " and ", mesh_[1].indexCount / 3, " triangles");
-    if (core::envFlagEnabled("WOWEE_VR_CUFF", false) && !createCuff(pass))
-        LOG_WARNING("VR cuff: unavailable, check Northstar GLB and shaders");
+    if ((meridianMode() || core::envFlagEnabled("WOWEE_VR_CUFF", false)) && !createCuff(pass))
+        LOG_WARNING("VR cuff: unavailable, check the selected GLB and shaders");
     return true;
 }
 
