@@ -5,6 +5,16 @@
 
 int main() {
     using namespace wowee::xr;
+    assert(useTwoRows("", combat::useSingleTarget("", "")));
+    assert(useTwoRows("2", combat::useSingleTarget("single", "C")));
+    assert(!useTwoRows("1", true));
+    assert(!useTwoRows("0", true));
+    assert(!useTwoRows("invalid", true));
+    assert(!useTwoRows("", combat::useSingleTarget("0", "C")));
+    for (const auto* hud : {"A", "B", "0"}) {
+        assert(!useTwoRows("", combat::useSingleTarget("", hud)));
+        assert(!useTwoRows("2", combat::useSingleTarget("single", hud)));
+    }
     const glm::vec3 x(1,0,0), y(0,1,0), z(0,0,1);
     for (bool right : {false, true}) {
         const auto old = actionPanelTilt(false, right);

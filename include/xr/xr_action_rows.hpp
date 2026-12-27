@@ -10,10 +10,15 @@
 
 namespace wowee::xr {
 
+// Row two uses the layer freed by the consolidated target plate in HUD C.
+inline bool useTwoRows(std::string_view mode, bool singleTarget) {
+    return singleTarget && (mode.empty() || mode == "2");
+}
+
 inline bool twoRowsRequested() {
     static const bool enabled = [] {
         const char* mode = std::getenv("WOWEE_VR_ACTION_ROWS");
-        return mode && std::string_view(mode) == "2" && combat::singleTarget();
+        return useTwoRows(mode ? mode : "", combat::singleTarget());
     }();
     return enabled;
 }
