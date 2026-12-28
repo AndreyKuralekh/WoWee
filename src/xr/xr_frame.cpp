@@ -806,7 +806,9 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
     const uint32_t hand = (which == 2) != leftHanded_ ? 1 : 0;
     if (handsInWorld_.tracked[hand] && localSpace_ != XR_NULL_HANDLE) {
         const glm::mat4& wrist = handsInWorld_.joint[hand][1];
-        const auto placed = watch && opaqueWatch() ? f.watchPoseShown : watchPose(wrist, {}, false);
+        const auto placed = split && leftRailsWanted() && wrist_.railsShown.derived
+                            ? wrist_.railsShown
+                            : watch && opaqueWatch() ? f.watchPoseShown : watchPose(wrist, {}, false);
         const auto outOfBack = placed.back;
         const auto towardElbow = placed.along;
         const glm::vec3 across = hand == 0 ? -towardElbow : towardElbow;
@@ -872,6 +874,8 @@ void XrSystem::beginFrame() {
     wrist_.sampleNs = 0;
     wrist_.late = {};
     wrist_.mount = {};
+    wrist_.railAnchor = {};
+    wrist_.rails = {};
     if (meridianM1()) for (auto& eye : wrist_.projections) eye = {};
     if (fake_) {
         // No OpenXR display time in the simulator. Use a monotonic stamp
@@ -1895,6 +1899,16 @@ void XrSystem::endFrame(bool submitted) {
                            segment, f.watchPoseShown, side, sampleNs, f.watchCorrection.filtered,
                            wrist_.stage, wrist_.sampleNs, anchor, wrist_.late, wrist_.hover, wrist_);
     };
+    // Retain this exact pose until the next submission. Input for the next
+    // frame must test the same quads that the player just saw.
+    if (leftRailsMode()) {
+        const auto& sheet = wrist_.rails.sheet;
+        const bool active = submitted && leftRailsWanted() && sheet.derived;
+        if (active != wrist_.railsShown.derived)
+            LOG_INFO("VR rails: active=",active," synced=",wrist_.railAnchor.synced,
+                     " rows=",actionRows_.active ? 2 : 1);
+        wrist_.railsShown = active ? sheet : WatchPose{};
+    }
     finishDump(submitted);
     if (fake_) {
         if (meridianM1() && wrist_.active && wrist_.shown.meridian && wrist_.shown.open)

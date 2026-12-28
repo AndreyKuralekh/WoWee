@@ -61,9 +61,12 @@ public:
     bool create(rendering::VkContext* ctx, VkRenderPass pass);
     void destroy();
     [[nodiscard]] bool ready() const { return pipeline_ != VK_NULL_HANDLE; }
+    bool railsReady() const { return cuffReady() && railCount_; }
     struct Cuff {
         glm::mat4 model{1.0f};
         glm::vec2 levels{0.0f};
+        glm::mat4 rails{1};
+        bool drawPrimary = true, drawRails = false;
     };
     [[nodiscard]] bool cuffReady() const { return cuffPipeline_ != VK_NULL_HANDLE; }
 
@@ -103,7 +106,7 @@ private:
     bool createCuff(VkRenderPass pass);
     rendering::AllocatedBuffer cuffVertices_{};
     rendering::AllocatedBuffer cuffIndices_{};
-    uint32_t cuffCount_ = 0;
+    uint32_t cuffCount_ = 0, railCount_ = 0;
     VkPipeline cuffPipeline_ = VK_NULL_HANDLE;
 
     rendering::VkContext* ctx_ = nullptr;

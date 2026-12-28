@@ -591,6 +591,7 @@ void Renderer::vrBeginViews() {
             } else {
                 if (xr::watchMode() == xr::WatchMode::B4 && hand == (xr::system().rightHandPoints() ? 1 : 0))
                     xr::system().wristState().lateSync = {};
+                if (hand == 0 && xr::leftRailsMode()) xr::system().wristState().railSync = {};
                 vrWristSeen_[hand] = false;
                 continue;
             }
@@ -608,7 +609,8 @@ void Renderer::vrBeginViews() {
                                 std::chrono::steady_clock::now()-start).count();
                             const glm::vec3 z(.8f,-.48f,.36f), y(0,.60f,.80f);
                             wrist = glm::mat4(glm::mat3(glm::cross(y,z),y,z));
-                            wrist[3] = glm::vec4(-.098f,-.26f,-.32f,1.f);
+                            const float x = core::envFlagEnabled("WOWEE_VR_RAIL_PROBE",false) ? .105f : -.098f;
+                            wrist[3] = glm::vec4(x,-.26f,-.32f,1.f);
                             // Leave the face readable for the target/menu trial at 19 s.
                             const float away = xr::directWristMenu() ? 14.f : 18.f;
                             if (seconds < 2.4f || (seconds > away && seconds < away + 4.f))
@@ -630,6 +632,16 @@ void Renderer::vrBeginViews() {
                         late.side = hand;
                     }
                 }
+                if (hands.fake && xr::meridianM1() && core::envFlagEnabled("WOWEE_VR_RAIL_PROBE",false)) {
+                    if (hand == 0) {
+                        const glm::vec3 z(-.8f,-.48f,.36f), y(0,.60f,.80f);
+                        wrist = glm::mat4(glm::mat3(glm::cross(y,z),y,z));
+                        wrist[3] = glm::vec4(-.105f,-.265f,-.36f,1.f);
+                    }
+                }
+                if (hand == 0 && xr::leftRailsMode())
+                    state.railAnchor = state.railSync.select(0,wrist,true,state.sampleNs,
+                                                           xr::watchArms().solvedTime(0));
                 xr::watchArms().markWrist(hand, state.sampleNs);
                 if (hands.fake) state.probeWrist[hand] = wrist;
             }
@@ -1203,7 +1215,7 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
     const auto* cuff = vrEyes_->cuffVisible ? &vrEyes_->cuff : nullptr;
     const bool direct = cuff && xr::meridianM1();
     const auto& from = cuff && !direct ? view.view : view.fromTracking;
-    if (direct) {
+    if (direct && cuff->drawPrimary) {
         auto& vr = xr::system();
         vr.wristState().projections[eye].capture(view.projection,from,cuff->model,view.view,
             vr.handsInWorld().trackingToWorld,glm::vec2(vrEyes_->extent.width,vrEyes_->extent.height));
@@ -1351,6 +1363,8 @@ void Renderer::vrRenderEyes() {
     // fields as UnitHealth and UnitPower("player", 0) once for both eyes.
     vrEyes_->cuffVisible = false;
     auto& cuff = vrEyes_->cuff;
+    cuff.drawRails = false;
+    cuff.drawPrimary = true;
     if (xr::meridianMode()) {
         auto& vr = xr::system();
         auto& state = vr.wristState();
@@ -1379,6 +1393,20 @@ void Renderer::vrRenderEyes() {
             }
         }
         if (!state.mount.valid) state.stability = {};
+        if (xr::leftRailsMode()) {
+            cuff.drawPrimary = vrEyes_->cuffVisible;
+            if (vr.leftRailsWanted() && vrEyes_->hands.railsReady() && vrBodyShown_ && vrWristSeen_[0] &&
+                state.railAnchor.synced && state.railAnchor.ns == xr::watchArms().solvedTime(0) &&
+                !(animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) &&
+                characterRenderer && characterRenderer->meridianArm(characterInstanceId,arm,0)) {
+                const auto& world = vr.handsInWorld().trackingToWorld;
+                const auto axis = glm::inverse(glm::mat3(world))*arm;
+                if (state.rails.place(state.railAnchor,axis)) {
+                    cuff.rails = state.rails.model;
+                    cuff.drawRails = vrEyes_->cuffVisible = true;
+                }
+            }
+        }
     } else if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[0] && vrGameHandler_ &&
         characterRenderer && !(animationController_ && (animationController_->isMounted() ||
                                                         animationController_->isTaxiFlight())) &&

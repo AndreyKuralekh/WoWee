@@ -1,9 +1,10 @@
 // Standalone C++20 geometry test. Only GLM and the client headers are needed.
 #include "xr/xr_action_rows.hpp"
+#include "xr/xr_wrist_anchor.hpp"
 #include <cassert>
 #include <iostream>
 
-int main() {
+int main(int argc, char** argv) {
     using namespace wowee::xr;
     assert(useTwoRows("", combat::useSingleTarget("", "")));
     assert(useTwoRows("2", combat::useSingleTarget("single", "C")));
@@ -22,6 +23,27 @@ int main() {
         assert(glm::distance(turn * x, old * (right ? -y : y)) < 1e-5f);
         assert(glm::distance(turn * z, old * z) < 1e-5f);
     }
+    LeftRails rails;
+    WatchAnchor anchor{glm::mat4(1), 1, false};
+    anchor.joint[3] = glm::vec4(-.16f, -.30f, -.36f, 1);
+    assert(!rails.place(anchor,z));
+    anchor.synced = true;
+    assert(rails.place(anchor,y));
+    assert(glm::distance(rails.sheet.back,-z) < 1e-5f);
+    assert(!rails.place(anchor,-z));
+    if (argc == 2 && std::string_view(argv[1]) == "--left-rails") {
+        glm::vec3 axis{};
+        while (std::cin >> axis.x >> axis.y >> axis.z) {
+            if (!rails.place(anchor,axis)) return 2;
+            const auto& s = rails.sheet;
+            assert(glm::determinant(glm::mat3(rails.model)) > .999f);
+            assert(glm::distance(s.centre, glm::vec3(rails.model*glm::vec4(0,.064f,0,1))) < 1e-6f);
+            const auto old = watchPose(anchor.joint, {}, false);
+            std::cout << glm::distance(s.centre,old.centre) * 1000.f << '\n';
+        }
+        return 0;
+    }
+    assert(!rails.place(anchor,glm::vec3(0)));
     for (float scale : {0.75f, 1.0f, 1.5f, 2.0f}) {
         // Stock 12-button bar, with the page controls to its right.
         const auto bar = glm::vec4(100, 120, 548, 44) * scale;
@@ -45,6 +67,29 @@ int main() {
                 const auto uv = (glm::vec2(x, r.offset.y) - r.offset) / r.size + 0.5f;
                 const auto pixel = r.point(uv);
                 assert(uv.x > 0 && uv.x < 1);
+                // Aim at each icon from both eye positions. Start from the
+                // GLB axes, recover UV from the displayed row, then hit the widget.
+                for (float bend : {-1.f,-.5f,0.f,.5f,1.f}) {
+                    const glm::vec3 arm(std::sin(bend),0,std::cos(bend));
+                    assert(rails.place(anchor,arm));
+                    const auto& face = rails.sheet;
+                    const auto across = -face.along;
+                    const auto top = glm::cross(face.back,across);
+                    const auto centre = face.centre + across*r.offset.x + top*r.offset.y;
+                    assert(glm::determinant(glm::mat3(rails.model)) > .999f);
+                    const glm::vec3 aim(rails.model * glm::vec4(x,.064f,-r.offset.y,1));
+                    for (float eye : {-.032f,.032f}) {
+                        const glm::vec3 start(eye,0,0);
+                        const auto ray = glm::normalize(aim-start);
+                        const auto delta = start-centre;
+                        const auto hit = delta - ray*(glm::dot(delta,face.back)/glm::dot(ray,face.back));
+                        const auto local = glm::vec2(glm::dot(hit,across),-glm::dot(hit,top));
+                        assert(glm::distance(r.point(local/r.size+.5f),pixel)<.002f);
+                    }
+                }
+                anchor.synced = false;
+                assert(!rails.place(anchor,z) && !rails.sheet.derived);
+                anchor.synced = true;
                 assert(glm::distance(pixel, glm::vec2(box) + glm::vec2(box.z, box.w) * 0.5f) < 0.001f);
             }
         }

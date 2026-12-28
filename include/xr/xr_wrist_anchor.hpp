@@ -29,6 +29,14 @@ inline std::string_view meridianVariant() {
 inline bool meridianM1() { return meridianVariant() == "meridian-m1"; }
 inline bool meridianMode() { return !meridianVariant().empty(); }
 
+inline bool leftRailsMode() {
+    static const bool active = [] {
+        const auto* flag = std::getenv("WOWEE_VR_LEFT_RAILS");
+        return flag && std::string_view(flag) == "1" && meridianM1();
+    }();
+    return active;
+}
+
 inline WatchMode watchMode() {
     static const auto selected = [] {
         const char* value = std::getenv("WOWEE_VR_RIGHT_WRIST");
@@ -272,6 +280,32 @@ struct MeridianProjection {
 // One pose for the physical dial, OpenXR sheet and the next input pass.
 // The exported GLB has +X towards the elbow, +Y out of the wrist, -Z up
 // the face. Work in tracking metres to avoid large world-coordinate errors.
+// LeftRails401.glb is Y-up, local +X towards the fingers. Use a single
+// tracking-space transform for the accessory and both interactive rows.
+struct LeftRails {
+    glm::mat4 model{1};
+    WatchPose sheet{};
+    bool place(const WatchAnchor& wrist, glm::vec3 towardElbow) {
+        *this = {};
+        if (!wrist.synced || !(glm::length(towardElbow) > .9f)) return false;
+        const auto along = glm::normalize(towardElbow);
+        // Transport the whole basis, including roll. Projecting the hand
+        // normal directly onto the arm loses the frame at a deep wrist bend.
+        const glm::vec3 from(wrist.joint[2]);
+        const float cosine = glm::dot(from,along);
+        if (!(cosine > -.95f)) return false;
+        const auto swing = glm::normalize(glm::quat(1.f+cosine,glm::cross(from,along)));
+        const auto top = glm::cross(swing*glm::vec3(wrist.joint[1]), -along);
+        if (!(glm::length(top) > .9f)) return false;
+        const auto normal = glm::normalize(glm::cross(-along,top));
+        const auto origin = glm::vec3(wrist.joint[3]) + .090f * along;
+        model = glm::mat4(glm::vec4(-along,0),glm::vec4(normal,0),
+                          glm::vec4(-glm::normalize(top),0),glm::vec4(origin,1));
+        sheet = {origin + .064f*normal, along, normal, true};
+        return true;
+    }
+};
+
 struct MeridianMount {
     static constexpr float mapX = 162.f;
     static constexpr float sheetOffset = (415.f - mapX) * .0002f;

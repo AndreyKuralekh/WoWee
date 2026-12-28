@@ -108,6 +108,10 @@ struct WristState {
     int64_t sampleNs = 0;
     WatchSync lateSync;
     LateWrist late;
+    WatchSync railSync;
+    WatchAnchor railAnchor;
+    LeftRails rails;
+    WatchPose railsShown;
     MeridianMount mount;
     MeridianStability stability;
     MeridianProjection projections[2];

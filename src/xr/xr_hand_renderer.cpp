@@ -352,51 +352,67 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
     };
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
-    Glb glb;
     const bool meridian = meridianMode();
-    if (!glb.load(meridian ? "assets/vr/meridian.glb" : "assets/vr/northstar.glb")) return false;
-    try {
-        const auto& doc = glb.json();
-        const auto& primitives = doc.at("meshes").at(0).at("primitives");
-        if (primitives.size() != (meridian ? 8u : 7u) || doc.at("nodes").size() != 1) return false;
-        if (meridian && doc.at("nodes").at(0).value("name","") != "Meridian401") return false;
-        unsigned gauges = 0;
-        for (const auto& primitive : primitives) {
-            if (primitive.value("mode", 4) != 4) return false;
-            const auto& material = doc.at("materials").at(primitive.at("material").get<size_t>());
-            const auto& color = material.at("pbrMetallicRoughness").at("baseColorFactor");
-            const auto& name = material.at("name");
-            const unsigned meter = name == "Health" ? 1u : name == "Mana" ? 2u : 0u;
-            gauges |= meter;
-            glm::vec4 pigment(color.at(0).get<float>(), color.at(1).get<float>(),
-                                    color.at(2).get<float>(), float(meter));
-            // Lift the untextured leather and patinated metal in the cuff shader's dim light.
-            if (meridian) pigment = glm::vec4(glm::pow(glm::vec3(pigment),glm::vec3(.64f)),0.f);
-            const auto& attr = primitive.at("attributes");
-            std::vector<float> pos, normal, uv;
-            std::vector<uint32_t> tris;
-            uint32_t size = 0;
-            const uint32_t index = primitive.at("indices").get<uint32_t>();
-            const auto type = doc.at("accessors").at(index).at("componentType").get<unsigned>();
-            if ((type != 5123 && type != 5125) || !glb.read(index, tris, size) || size != 1 || tris.size()%3 ||
-                !glb.read(attr.at("POSITION").get<uint32_t>(), pos, size) || size != 3 ||
-                !glb.read(attr.at("NORMAL").get<uint32_t>(), normal, size) || size != 3 ||
-                normal.size() != pos.size()) return false;
-            if (!meridian && (!glb.read(attr.at("TEXCOORD_0").get<uint32_t>(), uv, size) ||
-                              size != 2 || uv.size()/2 != pos.size()/3)) return false;
-            const uint32_t base = static_cast<uint32_t>(vertices.size());
-            for (uint32_t i : tris) {
-                if (i >= pos.size()/3) return false;
-                indices.push_back(base + i);
+    const auto append = [&](bool left) {
+        Glb glb;
+        const size_t first = indices.size();
+        if (!glb.load(left ? "assets/vr/left-rails.glb" :
+                      meridian ? "assets/vr/meridian.glb" : "assets/vr/northstar.glb")) return false;
+        try {
+            const auto& doc = glb.json();
+            const auto& primitives = doc.at("meshes").at(0).at("primitives");
+            if (primitives.size() != (meridian && !left ? 8u : 7u) || doc.at("nodes").size() != 1) return false;
+            if (meridian && doc.at("nodes").at(0).value("name","") != (left ? "LeftRails401" : "Meridian401")) return false;
+            unsigned gauges = 0;
+            for (const auto& primitive : primitives) {
+                if (primitive.value("mode", 4) != 4) return false;
+                const auto& material = doc.at("materials").at(primitive.at("material").get<size_t>());
+                const auto& color = material.at("pbrMetallicRoughness").at("baseColorFactor");
+                const auto& name = material.at("name");
+                const unsigned meter = name == "Health" ? 1u : name == "Mana" ? 2u : 0u;
+                gauges |= meter;
+                glm::vec4 pigment(color.at(0).get<float>(), color.at(1).get<float>(),
+                                        color.at(2).get<float>(), float(meter));
+                // Lift the untextured leather and patinated metal in the cuff shader's dim light.
+                if (meridian) pigment = glm::vec4(glm::pow(glm::vec3(pigment),glm::vec3(.64f)),0.f);
+                const auto& attr = primitive.at("attributes");
+                std::vector<float> pos, normal, uv;
+                std::vector<uint32_t> tris;
+                uint32_t size = 0;
+                const uint32_t index = primitive.at("indices").get<uint32_t>();
+                const auto type = doc.at("accessors").at(index).at("componentType").get<unsigned>();
+                if ((type != 5123 && type != 5125) || !glb.read(index, tris, size) || size != 1 || tris.size()%3 ||
+                    !glb.read(attr.at("POSITION").get<uint32_t>(), pos, size) || size != 3 ||
+                    !glb.read(attr.at("NORMAL").get<uint32_t>(), normal, size) || size != 3 ||
+                    normal.size() != pos.size()) return false;
+                if (!meridian && (!glb.read(attr.at("TEXCOORD_0").get<uint32_t>(), uv, size) ||
+                                  size != 2 || uv.size()/2 != pos.size()/3)) return false;
+                const uint32_t base = static_cast<uint32_t>(vertices.size());
+                for (uint32_t i : tris) {
+                    if (i >= pos.size()/3) return false;
+                    indices.push_back(base + i);
+                }
+                for (size_t i = 0; i < pos.size()/3; ++i)
+                    vertices.push_back({glm::make_vec3(&pos[3*i]), glm::make_vec3(&normal[3*i]), pigment, meridian ? 0.f : uv[2*i]});
             }
-            for (size_t i = 0; i < pos.size()/3; ++i)
-                vertices.push_back({glm::make_vec3(&pos[3*i]), glm::make_vec3(&normal[3*i]), pigment, meridian ? 0.f : uv[2*i]});
+            if (gauges != (meridian ? 0u : 3u) || indices.size()-first != (left ? 4864u : meridian ? 3960u : 2788u)*3) return false;
+            if (meridian) LOG_INFO(left ? "VR rails: geometry loaded, triangles=" : "VR Meridian: geometry loaded, triangles=", (indices.size()-first)/3);
+        } catch (const nlohmann::json::exception&) {
+            return false;
         }
-        if (gauges != (meridian ? 0u : 3u) || indices.size() != (meridian ? 3960u : 2788u)*3) return false;
-        if (meridian) LOG_INFO("VR Meridian: geometry loaded, triangles=",indices.size()/3);
-    } catch (const nlohmann::json::exception&) {
-        return false;
+        return true;
+    };
+    if (!append(false)) return false;
+    cuffCount_ = static_cast<uint32_t>(indices.size());
+    if (leftRailsMode()) {
+        const size_t count = vertices.size();
+        if (!append(true)) {
+            vertices.resize(count);
+            indices.resize(cuffCount_);
+            LOG_WARNING("VR rails: using original rows, invalid or missing GLB");
+        }
     }
+    railCount_ = static_cast<uint32_t>(indices.size()) - cuffCount_;
     const VkDevice device = ctx_->getDevice();
     rendering::VkShaderModule vert, frag;
     if (!vert.loadFromFile(device, "assets/shaders/vr_cuff.vert.spv") ||
@@ -410,7 +426,6 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
     };
     if (!upload(cuffVertices_, vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
         !upload(cuffIndices_, indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
-    cuffCount_ = static_cast<uint32_t>(indices.size());
     const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
     cuffPipeline_ = rendering::PipelineBuilder()
         .setShaders(vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
@@ -591,7 +606,7 @@ void HandRenderer::destroy() {
     if (cuffIndices_.buffer) rendering::destroyBuffer(allocator, cuffIndices_);
     cuffVertices_ = {};
     cuffIndices_ = {};
-    cuffCount_ = 0;
+    cuffCount_ = railCount_ = 0;
     if (pipeline_) vkDestroyPipeline(device, pipeline_, nullptr);
     if (maskPipeline_) vkDestroyPipeline(device, maskPipeline_, nullptr);
     maskPipeline_ = VK_NULL_HANDLE;
@@ -654,14 +669,18 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
         if (!cuffReady()) return;
         // M1 uses tracking metres directly, other cuffs use world yards.
         // In both cases keep scene depth and bypass the controller hand mask.
-        const HandPush push{projection * (fromTracking * cuff->model), glm::vec4(cuff->levels, 0, 0)};
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cuffPipeline_);
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(push), &push);
+        const auto draw = [&](const glm::mat4& model, uint32_t count, uint32_t start) {
+            const HandPush push{projection * (fromTracking * model), glm::vec4(cuff->levels, 0, 0)};
+            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(push), &push);
+            vkCmdDrawIndexed(cmd, count, 1, start, 0, 0);
+        };
         const VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &cuffVertices_.buffer, &offset);
         vkCmdBindIndexBuffer(cmd, cuffIndices_.buffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, cuffCount_, 1, 0, 0, 0);
+        if (cuff->drawPrimary) draw(cuff->model, cuffCount_, 0);
+        if (cuff->drawRails && railCount_) draw(cuff->rails, railCount_, cuffCount_);
         return;
     }
     const glm::mat4 viewProjection = projection * fromTracking;

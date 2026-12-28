@@ -160,7 +160,7 @@ public:
     /// and as its bones were last posed. False if it has no such bone.
     bool getInstanceKeyBoneWorld(uint32_t instanceId, int32_t keyBoneId, glm::vec3& out) const;
     /// GLB metres to the settled left forearm, only on the fitted glove and rig.
-    bool meridianArm(uint32_t owner, glm::vec3& toElbow) const;
+    bool meridianArm(uint32_t owner, glm::vec3& toElbow, int side = 1) const;
     bool leftCuffTransform(uint32_t instanceId, glm::mat4& out) const;
     /// Has an arm (0 left, 1 right) reach for a wrist in the world, turned as
     /// an OpenXR wrist joint is - -Z to the fingers, +Y the back of the hand -
