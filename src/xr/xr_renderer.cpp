@@ -1457,7 +1457,7 @@ void Renderer::vrRenderEyes() {
         data.lightSlabs.build(vrEyes_->views.center.position, data.localLightPosRadius, data.localLightMeta.x);
     xr::trace.surfaceLights = data.localLightMeta.x;
     xr::trace.lightMask = data.lightSlabs.originStep.w > 0.f;
-    static const bool localAvatar = core::envFlagEnabled("WOWEE_VR_LOCAL_AVATAR",false);
+    static const bool localAvatar = core::envFlagEnabled("WOWEE_VR_LOCAL_AVATAR",true);
     static const bool sampleAvatar = core::envFlagEnabled("WOWEE_VR_AVATAR_PROBE",false);
     const bool avatarPass = (localAvatar || sampleAvatar) && vrBodyShown_ && vrInCharacterEyes_ &&
         characterRenderer && characterInstanceId && cameraController && vrGameHandler_ &&
