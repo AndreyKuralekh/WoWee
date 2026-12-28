@@ -14,6 +14,8 @@ layout(set = 0, binding = 0) uniform PerFrame {
     vec4 fogColor;
     vec4 fogParams;
     vec4 shadowParams;
+    // Secondary commands are shared. The per-eye UBO is replaced between passes.
+    layout(offset = 3312) vec4 avatarEyeOffset;
 };
 
 layout(push_constant) uniform Push {
@@ -21,6 +23,7 @@ layout(push_constant) uniform Push {
     vec4 roomAmbient;   // the room the character stands in: character.frag
     vec4 roomDirect;
     vec4 roomToLight;
+    vec4 relativeOrigin; // xyz: object origin relative to the camera reference, world axes. w: local avatar pass.
 } push;
 
 layout(set = 2, binding = 0) readonly buffer BoneSSBO {
@@ -91,5 +94,11 @@ void main() {
     Tangent = T;
     Bitangent = B;
 
-    gl_Position = projection * view * worldPos;
+    if (push.relativeOrigin.w > 0.5) {
+        // Preserve world-space varyings for lighting, shadows, fog and reflections.
+        vec3 relative = modelMat3 * skinnedPos.xyz + (push.relativeOrigin.xyz - avatarEyeOffset.xyz) * skinnedPos.w;
+        gl_Position = projection * vec4(mat3(view) * relative, skinnedPos.w);
+    } else {
+        gl_Position = projection * view * worldPos;
+    }
 }

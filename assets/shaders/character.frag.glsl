@@ -59,6 +59,7 @@ layout(push_constant) uniform Push {
     vec4 roomAmbient;
     vec4 roomDirect;
     vec4 roomToLight;
+    vec4 relativeOrigin; // matches character.vert
 } push;
 
 layout(set = 0, binding = 1) uniform sampler2DShadow uShadowMap;

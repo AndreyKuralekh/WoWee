@@ -98,6 +98,7 @@ struct Renderer::VrEyes {
     std::chrono::steady_clock::time_point cuffStart{};
 
     xr::StereoViews views;
+    glm::vec3 avatarBase{0};
     bool viewsValid = false;
     bool refusedLogged = false;
     std::chrono::steady_clock::time_point probeStart{};
@@ -488,6 +489,10 @@ void Renderer::vrBeginViews() {
         }
         if (xr::system().firstPerson()) {
             reference = glm::vec3(followed->x + eyeShift.x, followed->y + eyeShift.y, eyeZ);
+            // CameraController follows characterPosition. Keep the difference
+            // before either endpoint has been translated into the world.
+            vrEyes_->avatarBase = glm::vec3(-eyeShift,
+                -cameraController->followedEyeHeight()+vrSeatedEyeDrop_-vrRearShift_.z);
             vrInCharacterEyes_ = true;
             // The body below the eyes, without the head they are in; vrPlaceBody
             // stands it under them.
@@ -1452,6 +1457,24 @@ void Renderer::vrRenderEyes() {
         data.lightSlabs.build(vrEyes_->views.center.position, data.localLightPosRadius, data.localLightMeta.x);
     xr::trace.surfaceLights = data.localLightMeta.x;
     xr::trace.lightMask = data.lightSlabs.originStep.w > 0.f;
+    static const bool localAvatar = core::envFlagEnabled("WOWEE_VR_LOCAL_AVATAR",false);
+    static const bool sampleAvatar = core::envFlagEnabled("WOWEE_VR_AVATAR_PROBE",false);
+    const bool avatarPass = (localAvatar || sampleAvatar) && vrBodyShown_ && vrInCharacterEyes_ &&
+        characterRenderer && characterInstanceId && cameraController && vrGameHandler_ &&
+        cameraController->getFollowTarget() == &characterPosition &&
+        !vrGameHandler_->isOnTransport() && !vrGameHandler_->isInVehicle() &&
+        !(animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight()));
+    if (avatarPass) {
+        const auto neck = glm::vec2(vrEyes_->views.center.eyeOffset) -
+                          vrHeadForward_ * (.09f * cameraController->followedEyeHeight());
+        characterRenderer->prepareAvatar(characterInstanceId,vrEyes_->avatarBase,vrBodyOffset_,
+                                         neck,localAvatar,sampleAvatar);
+        if (sampleAvatar) for (uint32_t eye = 0; eye < VrEyes::kEyeCount; ++eye) {
+            const auto& v = eyes[eye];
+            characterRenderer->setAvatarProbeEye(eye,v.eyeOffset,v.view,v.projection,
+                glm::vec2(vrEyes_->extent.width,vrEyes_->extent.height));
+        }
+    }
     const bool filterM2 = compareM2 && !compareLeaf ? materials.enabled : m2Mask;
     data.m2Options.x = filterM2 && xr::trace.lightMask ? 6u : 0u;
     xr::trace.m2Mask = data.m2Options.x != 0;
@@ -1469,6 +1492,7 @@ void Renderer::vrRenderEyes() {
         data.view = view.view;
         data.projection = view.projection;
         data.viewPos = glm::vec4(view.position, 1.0f);
+        data.avatarEyeOffset = glm::vec4(view.eyeOffset,0.0f);
         // The fog is built for this eye just before its pass; the ray traced
         // light is built for one camera, the window's.
         data.volumetricParams = vrFogWanted_ ? volumetricFog_->frameParams() : glm::vec4(0.0f);
@@ -1545,7 +1569,9 @@ void Renderer::vrRenderEyes() {
             vkCmdSetScissor(currentCmd, 0, 1, &scissor);
         }
 
+        if (avatarPass) characterRenderer->beginAvatarEye(eye);
         renderWorld(nullptr, vrGameHandler_);
+        if (avatarPass) characterRenderer->endAvatarEye();
         vrRecordHands(eye, threaded);
 
         vkCmdEndRenderPass(currentCmd);

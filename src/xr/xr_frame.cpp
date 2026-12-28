@@ -579,6 +579,7 @@ bool XrSystem::stereoViews(const glm::vec3& characterEyes, float referenceYawDeg
         const glm::vec3 p = recentre * (glm::vec3(pose.position.x, pose.position.y, pose.position.z) - headOrigin_);
         const glm::quat q = recentre * glm::quat(pose.orientation.w, pose.orientation.x, pose.orientation.y,
                                                  pose.orientation.z);
+        view.eyeOffset = basis * (p * kYardsPerMetre) + glm::vec3(0,0,eyeHeightOffset_ / .9144f);
         view.position = referencePosition + basis * (p * kYardsPerMetre);
         glm::mat4 eyeToWorld(basis * glm::mat3_cast(q));
         eyeToWorld[3] = glm::vec4(view.position, 1.0f);

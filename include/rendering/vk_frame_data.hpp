@@ -46,9 +46,11 @@ struct GPUPerFrameData {
     glm::vec4 rtParams;
     LightSlabs lightSlabs{};
     glm::uvec4 m2Options{}; // x = minimum candidate count for per-fragment light filtering (0 disables)
+    glm::vec4 avatarEyeOffset{}; // yards relative to the avatar camera reference, one value per eye
 };
 static_assert(offsetof(GPUPerFrameData, lightSlabs) == offsetof(GPUPerFrameData, rtParams) + 16);
 static_assert(offsetof(GPUPerFrameData, m2Options) == offsetof(GPUPerFrameData, lightSlabs) + 49 * 16);
+static_assert(offsetof(GPUPerFrameData, avatarEyeOffset) == 3312); // character.vert.glsl
 static_assert(sizeof(GPUPerFrameData) <= 16384);
 
 // Push constants for the model matrix (most common case)

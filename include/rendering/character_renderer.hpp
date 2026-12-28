@@ -186,6 +186,13 @@ public:
     void setInstanceArmsOnly(uint32_t instanceId, bool armsOnly);
     /// Moves the instance and what it holds by `by`, its bones as they are:
     /// a last placement after they are posed, once the head is known.
+    // Read-only snapshot during both eye passes. No changes to simulation transforms.
+    void prepareAvatar(uint32_t owner, glm::vec3 base, glm::vec2 bodyOffset, glm::vec2 neck,
+                       bool local, bool measure);
+    void setAvatarProbeEye(uint32_t eye, glm::vec3 offset, const glm::mat4& view,
+                           const glm::mat4& projection, glm::vec2 extent);
+    void beginAvatarEye(uint32_t eye) { avatarDrawing_ = !avatarParts_.empty(); avatarEye_ = eye; }
+    void endAvatarEye() { avatarDrawing_ = false; }
     void clearLateWrist() { lateOwner_ = 0; lateItems_.clear(); }
     bool drawLateWrist(uint32_t owner, int side, const glm::mat3& trackingToWorld,
                        glm::vec3 shift, const glm::mat3& turn);
@@ -346,6 +353,20 @@ private:
 
 #ifdef WOWEE_VR
     // One display-frame snapshot shared by both eyes and shadow passes.
+    struct AvatarPart {
+        uint32_t id;
+        glm::vec3 origin;
+        int slot; // -1 body, -2 item visual, otherwise attachment ID
+    };
+    std::vector<AvatarPart> avatarParts_;
+    struct AvatarProbeEye {
+        glm::mat4 view{1}, projection{1};
+        glm::vec3 offset{};
+    } avatarProbeEyes_[2];
+    glm::vec2 avatarExtent_{};
+    uint32_t avatarEye_ = 0, avatarFrame_ = 0;
+    bool avatarDrawing_ = false, avatarLocal_ = false, avatarSample_ = false;
+    glm::vec4 avatarOrigin(uint32_t id, const glm::mat4& model) const;
     uint32_t lateOwner_ = 0;
     int lateSide_ = 0;
     std::vector<glm::mat4> lateBones_;

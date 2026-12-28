@@ -72,6 +72,8 @@ struct EyeView {
     /// coordinate in the thousands leaves floats a millimetre to work with
     /// and a hand a foot away shakes by pixels as the head moves.
     glm::mat4 fromTracking{1.0f};
+    // World axes, in yards, BEFORE adding the large character position.
+    glm::vec3 eyeOffset{0.0f};
 };
 
 /// What a stereo frame is drawn from. `center` sees everything either eye
