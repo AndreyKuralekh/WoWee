@@ -788,6 +788,7 @@ bool XrSystem::setControlSetting(const std::string& key, int value) {
 }
 
 void XrSystem::releasePointer() {
+    wrist_.menuInput = {};
     if (!input_) return;
     for (size_t i = 0; i < std::size(kMouseButtons); ++i) {
         if (!input_->mouseHeld[i]) continue;
@@ -1079,7 +1080,8 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             }
         }
     }
-    if (!anyHeld) {
+    auto& menuInput = wrist_.menuInput;
+    if (!anyHeld && !menuInput.held) {
         const bool wasRay = in.menuRay;
         const bool wasFinger = in.fingerOnMenu;
         in.menuRay = in.menuRay ? rayNearMenu : rayOnMenu && !offTrigger && !offGrip;
@@ -1104,9 +1106,13 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     if (wrist_.active && menuTaken) wrist_.hover = in.menuRay ? rayKey : fingerKey;
     // The switch belongs only to this surface. Never forward either edge to
     // FrameXML, even when the new strip moves under the held trigger.
-    const bool switching = wrist_.hover == WristLayout::Switch && !anyHeld;
+    const bool menuPress = directWristMenu() && menuInput.sample(
+        wrist_.menuVisible() && wrist_.hover == WristLayout::Menu && !wrist_.blocked &&
+            !anyHeld && !offGrip && focused && inWorld,
+        in.menuRay ? offTrigger : in.fingerDown, in.fingerOnMenu, wrist_.shown.menuPixel);
+    const bool switching = wrist_.hover == WristLayout::Switch && !anyHeld && !menuPress;
     const bool wasBlocked = wrist_.blocked;
-    const bool swallowed = wrist_.toggle(switching && ((in.menuRay && offTrigger) || in.fingerDown),
+    const bool swallowed = menuPress || wrist_.toggle(switching && ((in.menuRay && offTrigger) || in.fingerDown),
                                           offTrigger || offGrip || (fingerOver && fingerDepth < kRelease));
     if (debug_ && !wasBlocked && wrist_.blocked)
         LOG_INFO("VR wrist map: switch to ", wrist_.strip ? "strip" : "map");

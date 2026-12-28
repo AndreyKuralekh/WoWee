@@ -5622,6 +5622,11 @@ void Application::render() {
             engine->updateScrollRanges();
             });
 
+#ifdef WOWEE_VR
+            const bool wristClick = gameHandler && xr::directWristMenu() &&
+                xr::takeWristMenu(*gameHandler, engine->widgets(), overClientUi || engine->holdsMousePress() ||
+                    ImGui::IsMouseDown(0) || ImGui::IsMouseDown(1) || ImGui::IsMouseDown(2));
+#endif
             // A click that never reaches the interface and a click whose
             // handler does nothing look the same from the chair. Said once a
             // second while a button is actually held, so it costs nothing and
@@ -5656,8 +5661,18 @@ void Application::render() {
                         LOG_INFO("VR target menu: micro button released guid=", combatDisplay.target);
                 }
 #endif
-                engine->dispatchMouse(io.MousePos.x, io.MousePos.y,
-                                      io.DisplaySize.y, buttons);
+                float mouseX = io.MousePos.x, mouseY = io.MousePos.y;
+#ifdef WOWEE_VR
+                if (wristClick) {
+                    // Only a completed gesture reaches FrameXML. Deliver both
+                    // edges at the validated widget, without a world mouse event.
+                    const auto at = xr::system().wristState().menuInput.at;
+                    mouseX = at.x;
+                    mouseY = at.y;
+                    engine->dispatchMouse(mouseX, mouseY, io.DisplaySize.y, {true, false, false});
+                }
+#endif
+                engine->dispatchMouse(mouseX, mouseY, io.DisplaySize.y, buttons);
 
                 // Letting a carried item go over the world is how an item is
                 // destroyed. The C client raises DELETE_ITEM_CONFIRM for it and

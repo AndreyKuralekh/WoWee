@@ -49,6 +49,50 @@ struct WristLayout {
     }
 };
 
+// Own the complete gesture locally, including a cancelled drag. Never
+// synthesize an OS mouse press for this command.
+inline bool directWristMenu() {
+    static const bool on = [] {
+        const auto* flag = std::getenv("WOWEE_VR_WRIST_MENU");
+        return flag ? std::string_view(flag) == "1" : meridianM1();
+    }();
+    return on && wristPreview();
+}
+
+struct WristMenuInput {
+    enum class Edge { None, Press, Hold, Release };
+    Edge edge = Edge::None;
+    bool held = false, cancelled = false, finger = false;
+    glm::vec2 at{};
+    unsigned serial = 0;
+
+    bool sample(bool over, bool down, bool touch, glm::vec2 pixel) {
+        edge = Edge::None;
+        if (!held) {
+            if (!over || !down) return false;
+            ++serial;
+            held = true;
+            cancelled = false;
+            at = pixel;
+            finger = touch;
+            edge = Edge::Press;
+        } else {
+            if (!over || touch != finger || glm::distance(pixel,at)>1.f) cancelled = true;
+            held = down;
+            edge = held ? Edge::Hold : Edge::Release;
+        }
+        return true;
+    }
+
+    bool consume(bool allowed) {
+        const Edge current = edge;
+        edge = Edge::None;
+        if (current == Edge::None) return false;
+        if (!allowed) cancelled = true;
+        return current == Edge::Release && !cancelled;
+    }
+};
+
 struct WristPicture {
     WristLayout layout;
     glm::vec4 src[2]{}, dst[2]{}; // logical UI pixels to sheet pixels
@@ -57,6 +101,10 @@ struct WristPicture {
 
 struct WristState {
     WristLayout shown{};
+    WristMenuInput menuInput;
+    bool menuVisible() const {
+        return active && !shown.strip && (!shown.meridian || shown.open);
+    }
     int64_t sampleNs = 0;
     WatchSync lateSync;
     LateWrist late;

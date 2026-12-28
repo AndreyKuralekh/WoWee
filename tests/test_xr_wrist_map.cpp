@@ -187,6 +187,39 @@ static void testMeridian() {
     assert(!mount.valid && !mount.open);
 }
 
+static void testMenuInput() {
+    using namespace wowee::xr;
+    WristMenuInput input;
+    const glm::vec2 pos(1297,991);
+    assert(!input.sample(false,true,false,pos));
+    assert(!input.sample(true,false,false,pos));
+    for (const bool finger : {false,true}) {
+        assert(input.sample(true,true,finger,pos));
+        assert(!input.consume(true));
+        for (int i=0;i<90;i++) {
+            assert(input.sample(true,true,finger,pos));
+            assert(!input.consume(true));
+        }
+        assert(input.sample(true,false,finger,pos));
+        assert(input.consume(true));
+        assert(!input.consume(true));
+        assert(!input.sample(true,false,finger,pos));
+    }
+    // Drag off and back, covered widget, moved layout or different source.
+    for (int reason=0;reason<4;reason++) {
+        assert(input.sample(true,true,false,pos));
+        assert(!input.consume(true));
+        assert(input.sample(reason!=0,true,reason==3,reason==2 ? pos+glm::vec2(0,61) : pos));
+        assert(!input.consume(reason!=1));
+        assert(input.sample(true,false,false,pos));
+        assert(!input.consume(true));
+    }
+    assert(input.sample(true,true,false,pos));
+    assert(!input.consume(true));
+    assert(input.sample(true,false,false,pos));
+    assert(!input.consume(false));
+}
+
 static void testMeridianM1() {
     using namespace wowee::xr;
     MeridianStability fit;
@@ -263,6 +296,7 @@ static void replayMeridian(bool direct) {
 int main(int argc, char** argv) {
     testMeridian();
     testMeridianM1();
+    testMenuInput();
     if (argc==2 && (std::string_view(argv[1])=="--meridian" || std::string_view(argv[1])=="--meridian-m1")) {
         replayMeridian(std::string_view(argv[1])=="--meridian-m1");
         return 0;

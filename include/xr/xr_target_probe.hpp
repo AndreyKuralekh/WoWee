@@ -39,6 +39,7 @@ struct TargetTrial {
         }
         if (!selected || finished || open || (step != 0 && step != 2) ||
             elapsed < (step == 0 ? 19.0 : 24.5)) return;
+        if (directWristMenu() && !system().wristState().menuVisible()) return;
         const auto* button = tree.findByName("MainMenuMicroButton");
         if (!button || !button->visible || button->rectH <= 18) return;
         const float x = button->left + button->rectW * 0.5f;
@@ -59,10 +60,20 @@ struct TargetTrial {
     void sendInput() {
         if (!aimed && !phase) return;
         auto& io = ImGui::GetIO();
-        io.AddMousePosEvent(cursor.x, cursor.y);
-        if (phase == 1 && aimed && !finished) io.AddMouseButtonEvent(0, true);
+        // Replay the observed 61-pixel displacement. The actual details
+        // command still uses normal ImGui mouse input.
+        const bool wrist = directWristMenu() && !paging && (step==0 || step==2);
+        if (wrist) {
+            auto& state = system().wristState();
+            io.AddMousePosEvent(cursor.x,cursor.y-61.f);
+            state.menuInput.sample(aimed && !finished && state.menuVisible(),phase==1,
+                                   false,state.shown.menuPixel);
+        } else {
+            io.AddMousePosEvent(cursor.x, cursor.y);
+            if (phase == 1 && aimed && !finished) io.AddMouseButtonEvent(0, true);
+        }
         if (phase == 2) {
-            io.AddMouseButtonEvent(0, false);
+            if (!wrist) io.AddMouseButtonEvent(0, false);
             if (paging) {
                 LOG_INFO("VR paging trial: release step=", pageStep, " x=", cursor.x, " y=", cursor.y);
                 ++pageStep;

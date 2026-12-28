@@ -10,6 +10,30 @@
 
 namespace wowee::xr {
 
+// Validate against the live FrameXML tree at the wrist's own pixel, even
+// if SDL has moved the desktop cursor away from the virtual pointer.
+inline bool takeWristMenu(game::GameHandler& game, ui::WidgetTree& tree, bool busy) {
+    auto& input = system().wristState().menuInput;
+    using Edge = WristMenuInput::Edge;
+    const auto edge = input.edge;
+    if (edge == Edge::None) return false;
+    const auto& io = ImGui::GetIO();
+    const float scale = tree.uiScale();
+    const auto hit = tree.hitTest(input.at.x/scale,(io.DisplaySize.y-input.at.y)/scale);
+    const auto* widget = tree.get(hit);
+    const bool valid = !busy && game.isInWorld() && widget && widget->visible &&
+                       widget->enabled && widget->mouseEnabled && widget->name=="MainMenuMicroButton";
+    const bool click = input.consume(valid);
+    if (edge != Edge::Hold) {
+        LOG_INFO("VR wrist menu: id=", input.serial, " source=", input.finger ? "finger" : "ray",
+                 " edge=", edge == Edge::Press ? "down" : "up",
+                 " wrist=",input.at.x,",",input.at.y," imgui=",io.MousePos.x,",",io.MousePos.y,
+                 " hit=",hit," busy=",busy," cancelled=",input.cancelled," click=",click,
+                 " guid=",game.getTargetGuid());
+    }
+    return click;
+}
+
 // Render just the trim and live gauges. The map (including markers), portrait
 // and legacy strip are copied underneath from this frame's actual interface.
 inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::Widget* face,

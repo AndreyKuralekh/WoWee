@@ -609,7 +609,9 @@ void Renderer::vrBeginViews() {
                             const glm::vec3 z(.8f,-.48f,.36f), y(0,.60f,.80f);
                             wrist = glm::mat4(glm::mat3(glm::cross(y,z),y,z));
                             wrist[3] = glm::vec4(-.098f,-.26f,-.32f,1.f);
-                            if (seconds < 2.4f || (seconds > 18 && seconds < 22))
+                            // Leave the face readable for the target/menu trial at 19 s.
+                            const float away = xr::directWristMenu() ? 14.f : 18.f;
+                            if (seconds < 2.4f || (seconds > away && seconds < away + 4.f))
                                 wrist = glm::rotate(wrist,1.50f,glm::vec3(0,0,1));
                         }
                         wrist[3].x += .024f * std::sin(3.14159265f*t);
