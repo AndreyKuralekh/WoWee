@@ -1363,7 +1363,17 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         const int oldNear[2]{fit.nearSlot[0],fit.nearSlot[1]};
         const int oldOwner=fit.owner, oldSlot=fit.slot;
         const auto previousSince=fit.since;
-        const auto event=fit.update(hands,glm::vec3(head[3]),-glm::vec3(head[2]),frameTime());
+        static const bool gripGrace = [] {
+            const char* value = std::getenv("WOWEE_VR_BELT_GRACE");
+            return !value || std::string_view(value) != "0";
+        }();
+        const auto previousTime=fit.last;
+        const auto event=fit.update(hands,glm::vec3(head[3]),-glm::vec3(head[2]),frameTime(),gripGrace);
+        if (oldOwner>=0 && previousTime && (fit.last<=previousTime || fit.last-previousTime>=BeltFit::sipNs)) {
+            LOG_INFO("VR belt: timing hand=",oldOwner," gap_ms=",double(fit.last-previousTime)/1e6,
+                     " valid=",hands[oldOwner].valid," grip=",hands[oldOwner].grip,
+                     " kept=",fit.owner==oldOwner," confirmed=",fit.confirmed);
+        }
         for (int h=0;h<2;++h) {
             if (fit.nearSlot[h]>=0 && oldNear[h]!=fit.nearSlot[h]) {
                 LOG_INFO("VR belt: hover hand=",h," slot=",fit.nearSlot[h]);

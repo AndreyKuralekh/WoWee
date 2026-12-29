@@ -8,18 +8,21 @@ using Event = BeltFit::Event;
 
 // Read reconstructed wrist samples from tools/blender/replay_belt.py.
 // Each segment starts with a previously recorded successful pickup.
-static int replay() {
+static int replay(bool grace) {
     BeltFit fit;
     BeltHand hands[2]{};
     int id, prev=-1, side;
     int64_t ns;
     glm::vec3 eyes, ahead;
     int drinks=0;
+    const auto report = [&] {
+        std::cout << prev << " " << drinks << " " << fit.owner << "\n";
+    };
     while (std::cin >> id >> side >> ns) {
         if (side<0 || side>1) return 2;
         auto& h=hands[side];
         if (id!=prev) {
-            if (prev>=0) std::cout << prev << " " << drinks << "\n";
+            if (prev>=0) report();
             prev=id;
             drinks=0;
             fit={};
@@ -34,15 +37,15 @@ static int replay() {
             for (int j=0;j<3;++j) if (!(std::cin >> (*v)[j])) return 2;
         for (int col=0;col<4;++col)
             for (int row=0;row<3;++row) if (!(std::cin >> h.wrist[col][row])) return 2;
-        if (fit.update(hands,eyes,ahead,ns)==Event::Drink) ++drinks;
+        if (fit.update(hands,eyes,ahead,ns,grace)==Event::Drink) ++drinks;
     }
     if (prev<0) return 2;
-    std::cout << prev << " " << drinks << "\n";
+    report();
     return 0;
 }
 
-int main(int argc, char**) {
-    if (argc>1) return replay();
+int main(int argc, char** argv) {
+    if (argc>1) return replay(std::string_view(argv[1])!="--legacy");
     const glm::vec3 head(0), ahead(0,0,-1);
     for (bool high : {false,true}) for (int side : {0,1}) for (int slot : {0,1}) {
         BeltFit b;
@@ -102,7 +105,34 @@ int main(int argc, char**) {
         assert(tick(150)==Event::None && b.since==0);
         setNeck(.09f);
         assert(tick()==Event::None);
+        const auto beforeGap = b;
+        const auto beforeTime = t;
+        for (int64_t gap : {150'000'000,180'000'000,181'910'000,190'104'000,250'000'000}) {
+            b=beforeGap;
+            t=beforeTime+gap;
+            assert(b.update(hands,head,ahead,t)==Event::None);
+            assert(b.owner==side && b.slot==slot && b.swallow[side] && b.since==t);
+            assert(b.remaining()==1.f && !b.confirmed);
+            assert(tick(149)==Event::None);
+            assert(tick(1)==Event::Drink);
+            const auto drank=b.drankAt;
+            assert(tick(190)==Event::None && b.owner==side && b.drankAt==drank);
+            assert(b.remaining()>0 && b.remaining()<1.f);
+            assert(tick(250)==Event::None && tick(10)==Event::None && b.remaining()==0.f);
+            assert(tick(190)==Event::None && b.confirmed && b.remaining()==0.f);
+        }
+        for (int64_t gap : {-1,0,250'000'001}) {
+            b=beforeGap;
+            assert(b.update(hands,head,ahead,beforeTime+gap)==Event::Cancel && b.owner==-1);
+        }
+        b=beforeGap;
+        assert(b.update(hands,head,ahead,beforeTime+190'000'000,false)==Event::Cancel);
+        b=beforeGap;
+        t=beforeTime;
         setNeck(.11f);
+        assert(tick(190)==Event::None && !b.since && b.owner==side);
+        b=beforeGap;
+        t=beforeTime;
         assert(tick(149)==Event::None);
         assert(tick(1)==Event::Drink && b.glow()==1.f);
         for (int i=0;i<10;++i) assert(tick()==Event::None);
@@ -120,21 +150,31 @@ int main(int argc, char**) {
         assert(tick()==Event::Take);
         h.grip=false;
         assert(tick()==Event::Return);
-        for (int cause=0;cause<3;++cause) {
+        for (int cause=0;cause<4;++cause) {
             h={rest,glm::mat4(1),true,true,false};
             assert(tick()==Event::Take);
             if (cause==0) h.grip=false;
             if (cause==1) h.valid=false;
-            assert(tick(cause==2 ? 190 : 30)==(cause==0 ? Event::Return : Event::Cancel));
+            if (cause==3) b.shown=false;
+            assert(tick(cause==2 ? 251 : 190)==(cause==0 ? Event::Return : Event::Cancel));
+            b.shown=true;
             assert(b.owner==-1 && b.swallow[side]==h.grip);
             h.valid=true;
             assert(tick()==Event::None);
             h.grip=false;
             tick();
         }
+        h.grip=true;
+        assert(tick(190)==Event::None && b.owner==-1);
+        assert(tick()==Event::None && b.owner==-1);
+        h.grip=false;
+        tick();
+        h.grip=true;
+        assert(tick()==Event::Take);
         b.suspend();
+        assert(b.owner==-1);
         h.grip=true;
         assert(tick()==Event::None && !b.shown);
     }
-    std::cout << "Belt: both heights, hands, slots, input priority, cancellation, tilt and one-shot dwell passed\n";
+    std::cout << "Belt: both heights, hands, slots, input priority, grip gaps, cancellation, tilt and one-shot dwell passed\n";
 }

@@ -38,6 +38,9 @@ struct BeltFit {
     int64_t since = 0, last = 0;
     float yaw = 0;
     bool confirmed = false;
+    static constexpr int64_t sipNs = 150'000'000;
+    static constexpr int64_t staleNs = 180'000'000;
+    static constexpr int64_t holdNs = 250'000'000;
 
     enum class Event { None, Take, Return, Drink, Cancel };
     void drop() { owner = slot = -1; since = takenAt = drankAt = 0; confirmed = false; }
@@ -91,9 +94,15 @@ struct BeltFit {
         thumb[1]=glm::mix(thumb[1],glm::vec3(-.45f*sign,-.85f,-.40f),weight);
     }
     // Return an event exactly once. A held button cannot enter a loop by sweeping past it.
-    Event update(const BeltHand (&hands)[2], glm::vec3 eyes, glm::vec3 ahead, int64_t now) {
+    Event update(const BeltHand (&hands)[2], glm::vec3 eyes, glm::vec3 ahead, int64_t now,
+                 bool gripGrace = true) {
         Event event = Event::None;
-        const bool stale = last && (now <= last || now-last > 180000000);
+        const bool rewind = last && now <= last;
+        const int64_t gap = last && !rewind ? now-last : 0;
+        // A predicted-display-time jump can preserve an existing grip only.
+        // Never start a new pickup on a stale sample or count a missing sip.
+        const bool stale = rewind || gap > staleNs;
+        const bool expired = rewind || gap > (gripGrace ? holdNs : staleNs);
         last = now;
         for (int h=0;h<2;++h) {
             const auto& hand = hands[h];
@@ -103,8 +112,8 @@ struct BeltFit {
             const int previous = nearSlot[h];
             nearSlot[h] = -1;
             if (owner == h) {
-                if (!hand.valid || stale || !shown || !hand.grip) {
-                    event = hand.valid && !stale && shown ? Event::Return : Event::Cancel;
+                if (!hand.valid || expired || !shown || !hand.grip) {
+                    event = hand.valid && !expired && shown ? Event::Return : Event::Cancel;
                     drop();
                     continue;
                 }
@@ -118,12 +127,14 @@ struct BeltFit {
                 distance = glm::length(neck-mouth);
                 tilt = glm::degrees(std::acos(glm::clamp(axis.y,-1.f,1.f)));
                 inward = glm::dot(axis,-ahead);
+                // Restart at the stricter entry radius after a whole dwell went unseen.
+                if (gripGrace && gap >= sipNs && !confirmed) since = 0;
                 // Slightly wider exit band avoids resetting dwell on a noisy edge.
                 const bool sip = horizontal && distance <= (since ? .115f : .100f) &&
                                  tilt >= 55.f && inward > .50f;
                 if (!sip) since = 0;
                 else if (!since) since = now;
-                else if (!confirmed && now-since >= 150000000) {
+                else if (!confirmed && now-since >= sipNs) {
                     event = Event::Drink;
                     confirmed = true;
                     drankAt = now;
