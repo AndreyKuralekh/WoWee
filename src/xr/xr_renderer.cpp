@@ -1542,6 +1542,14 @@ void Renderer::vrRenderEyes() {
             static const bool stockEnabled=core::envFlagEnabled("WOWEE_VR_BELT_STOCK",false);
             cuff.showStock = stockEnabled;
             if (stockEnabled) {
+                static const int percent=core::envIntClamped("WOWEE_VR_BELT_STOCK_PERCENT",80,80,100);
+                const float scale=percent*.01f;
+                // Keep the inner edges 5 mm either side of the buckle. The
+                // plaque quad is 66 x 46 mm at 100%. Never move a grip target.
+                const float inset=.062f+.033f*(1.f-scale);
+                if (!vrEyes_->beltLogged)
+                    LOG_INFO("VR belt: stock_percent=",percent," width_mm=",66.f*scale,
+                             " height_mm=",46.f*scale," gap_mm=10");
                 // One read-only snapshot for both eyes, independent of the practice sip.
                 const auto now=std::chrono::steady_clock::now();
                 auto& stock=vrEyes_->beltStock;
@@ -1561,8 +1569,9 @@ void Renderer::vrRenderEyes() {
                 for (int i=0;i<2;++i) {
                     const auto& p=stock.slots[i];
                     cuff.stock[i]={!p.item && stock.pending ? -1.f : float(p.count), float(p.seconds)};
-                    const auto plate=glm::translate(belt.resting[i],glm::vec3(i ? -.062f : .062f,.065f,.008f));
-                    cuff.labels[i]=glm::rotate(plate,glm::radians(-65.f),glm::vec3(1,0,0));
+                    const auto plate=glm::translate(belt.resting[i],glm::vec3(i ? -inset : inset,.065f,.008f));
+                    const auto tilted=glm::rotate(plate,glm::radians(-65.f),glm::vec3(1,0,0));
+                    cuff.labels[i]=glm::scale(tilted,glm::vec3(scale,scale,1.f));
                 }
             }
             if (tracked.fake && core::envFlagEnabled("WOWEE_VR_BELT_PROBE",false) &&
