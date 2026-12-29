@@ -76,6 +76,9 @@ struct BeltFit {
     float gripWeight() const {
         return glm::smoothstep(0.f,1.f,float(last-takenAt)/100000000.f);
     }
+    float remaining() const {
+        return confirmed ? 1.f-glm::smoothstep(0.f,1.f,float(last-drankAt)/450000000.f) : 1.f;
+    }
     float glow() const {
         return confirmed ? 1.f-glm::smoothstep(0.f,1.f,float(last-drankAt)/420000000.f) : 0.f;
     }

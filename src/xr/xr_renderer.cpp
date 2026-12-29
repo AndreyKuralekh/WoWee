@@ -1508,6 +1508,24 @@ void Renderer::vrRenderEyes() {
                 cuff.belt[i+1] = belt.slot==i ? belt.held : belt.resting[i];
                 if (highlight) cuff.belt[i+1][3].y += .009f;
             }
+            cuff.uncorked = belt.slot;
+            cuff.remaining = belt.remaining();
+            if (tracked.fake && core::envFlagEnabled("WOWEE_VR_BELT_PROBE",false) &&
+                core::envFlagEnabled("WOWEE_VR_BELT_GLASS",false)) {
+                // Hold each phase for several eye dumps; use the real drain curve.
+                static const auto start=std::chrono::steady_clock::now();
+                const float t=std::chrono::duration<float>(std::chrono::steady_clock::now()-start).count();
+                auto sample=belt;
+                sample.confirmed = t>=4.f;
+                sample.drankAt = sample.last - (t>=8.f ? 450000000 : 225000000);
+                cuff.remaining=sample.remaining();
+                static float previous=-1;
+                if (previous!=cuff.remaining) {
+                    previous=cuff.remaining;
+                    LOG_INFO("VR belt: glass probe remaining=",previous);
+                }
+            }
+            vrEyes_->hands.prepareFlasks(frame,cuff);
             if (!vrEyes_->beltLogged) {
                 LOG_INFO("VR belt: fitting=",high ? "high" : "buckle"," drop_mm=",height,
                          " forward_mm=",reach," draw=3 practice=1");
