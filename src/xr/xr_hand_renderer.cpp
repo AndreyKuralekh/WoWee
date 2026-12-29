@@ -455,6 +455,11 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
             }
             beltCount_[i] = (bottle ? bottle->shell.first : uint32_t(indices.size()))-beltFirst_[i];
         }
+        labelFirst_ = static_cast<uint32_t>(indices.size());
+        const auto base = static_cast<uint32_t>(vertices.size());
+        for (float y : {-1.f,1.f}) for (float x : {-1.f,1.f})
+            vertices.push_back({{x*.033f,y*.023f,0},{x,y,0},{0,0,0,0},0});
+        for (auto idx : {0,1,2,2,1,3}) indices.push_back(base+idx);
     }
     const VkDevice device = ctx_->getDevice();
     rendering::VkShaderModule vert, frag;
@@ -783,6 +788,13 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
         if (cuff->drawRails && railCount_) draw(cuff->rails, railCount_, cuffCount_);
         if (cuff->drawBelt && beltReady()) {
             for (int i=0;i<3;++i) draw(cuff->belt[i],beltCount_[i],beltFirst_[i],i ? cuff->beltGlow[i-1] : 0.f);
+            if (cuff->showStock) for (int i=0;i<2;++i) {
+                const HandPush push{projection * (fromTracking * cuff->labels[i]),
+                                    glm::vec4(cuff->stock[i],float(i),1.f)};
+                vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0,sizeof(push),&push);
+                vkCmdDrawIndexed(cmd,6,1,labelFirst_,0,0);
+            }
             if (glassPipeline_) {
                 for (int i=0;i<2;++i) {
                     const auto& bottle=flasks_[i];

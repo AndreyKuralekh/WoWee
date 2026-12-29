@@ -65,6 +65,9 @@ public:
     bool railsReady() const { return cuffReady() && railCount_; }
     bool beltReady() const { return cuffReady() && beltCount_[2]; }
     struct Cuff {
+        bool showStock = false;
+        glm::mat4 labels[2]{glm::mat4(1), glm::mat4(1)};
+        glm::vec2 stock[2]{}; // count (-1 pending), rounded-up seconds
         glm::mat4 belt[3]{glm::mat4(1),glm::mat4(1),glm::mat4(1)};
         glm::vec2 beltGlow{0};
         int uncorked = -1;
@@ -116,6 +119,7 @@ private:
     rendering::AllocatedBuffer cuffIndices_{};
     uint32_t cuffCount_ = 0, railCount_ = 0;
     uint32_t beltFirst_[3]{}, beltCount_[3]{};
+    uint32_t labelFirst_ = 0;
     struct Range { uint32_t first=0, count=0; };
     struct Flask {
         Range shell, plug, seal;

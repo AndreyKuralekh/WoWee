@@ -91,12 +91,12 @@ Packet buildResponse(const std::array<std::pair<uint32_t, uint32_t>, 3>& sockets
     p.writeUInt32(0);            // AmmoType
     p.writeFloat(0.0f);          // RangedModRange
     for (int s = 0; s < 5; ++s) {           // MAX_ITEM_PROTO_SPELLS
-        p.writeUInt32(0);        // SpellId
+        p.writeUInt32(s==0 ? 437u : 0u); // SpellId
         p.writeUInt32(0);        // SpellTrigger
         p.writeUInt32(0);        // SpellCharges
         p.writeUInt32(0xFFFFFFFF);  // SpellCooldown
-        p.writeUInt32(0);        // SpellCategory
-        p.writeUInt32(0xFFFFFFFF);  // SpellCategoryCooldown
+        p.writeUInt32(s==0 ? 4u : 0u); // SpellCategory
+        p.writeUInt32(s==0 ? 60000u : 0xFFFFFFFFu); // SpellCategoryCooldown
     }
     p.writeUInt32(1);            // Bonding: picked up
     p.writeString("");           // Description
@@ -134,6 +134,17 @@ Packet buildResponse(const std::array<std::pair<uint32_t, uint32_t>, 3>& sockets
 }
 
 }  // namespace
+
+TEST_CASE("item query keeps the server cooldown group and the signed sentinel", "[item_query]") {
+    auto packet = buildResponse({});
+    ItemQueryResponseData data;
+    REQUIRE(ItemQueryResponseParser::parse(packet, data));
+    REQUIRE(data.spells[0].spellId == 437u);
+    CHECK(data.spells[0].spellCategory == 4u);
+    CHECK(data.spells[0].categoryCooldownMs == 60000);
+    CHECK(data.spells[1].categoryCooldownMs == -1);
+    CHECK(data.bindType == 1u);
+}
 
 TEST_CASE("item query reads socket colour and content per socket", "[item_query]") {
     SECTION("three sockets: every colour arrives, in order") {
