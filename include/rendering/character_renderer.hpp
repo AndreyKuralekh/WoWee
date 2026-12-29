@@ -357,6 +357,7 @@ private:
         uint32_t id;
         glm::vec3 origin;
         int slot; // -1 body, -2 item visual, otherwise attachment ID
+        bool inOccupiedHand = false;
     };
     std::vector<AvatarPart> avatarParts_;
     struct AvatarProbeEye {

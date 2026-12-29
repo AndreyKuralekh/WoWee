@@ -1,6 +1,7 @@
 // The player's hands in the eyes. See xr/xr_hands.hpp.
 
 #include "xr/xr_hands.hpp"
+#include "xr/xr_belt.hpp"
 #include "xr/xr_wrist_anchor.hpp"
 
 #include "core/logger.hpp"
@@ -353,16 +354,17 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
     const bool meridian = meridianMode();
-    const auto append = [&](bool left) {
+    const auto append = [&](bool left, const char* asset = nullptr, uint32_t triangles = 0) {
         Glb glb;
         const size_t first = indices.size();
-        if (!glb.load(left ? "assets/vr/left-rails.glb" :
-                      meridian ? "assets/vr/meridian.glb" : "assets/vr/northstar.glb")) return false;
+        const std::string file = asset ? std::string("assets/vr/")+asset+".glb" :
+            left ? "assets/vr/left-rails.glb" : meridian ? "assets/vr/meridian.glb" : "assets/vr/northstar.glb";
+        if (!glb.load(file.c_str())) return false;
         try {
             const auto& doc = glb.json();
             const auto& primitives = doc.at("meshes").at(0).at("primitives");
-            if (primitives.size() != (meridian && !left ? 8u : 7u) || doc.at("nodes").size() != 1) return false;
-            if (meridian && doc.at("nodes").at(0).value("name","") != (left ? "LeftRails401" : "Meridian401")) return false;
+            if (primitives.size() != (meridian && !left && !asset ? 8u : 7u) || doc.at("nodes").size() != 1) return false;
+            if (meridian && doc.at("nodes").at(0).value("name","") != (asset ? asset : left ? "LeftRails401" : "Meridian401")) return false;
             unsigned gauges = 0;
             for (const auto& primitive : primitives) {
                 if (primitive.value("mode", 4) != 4) return false;
@@ -395,8 +397,8 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
                 for (size_t i = 0; i < pos.size()/3; ++i)
                     vertices.push_back({glm::make_vec3(&pos[3*i]), glm::make_vec3(&normal[3*i]), pigment, meridian ? 0.f : uv[2*i]});
             }
-            if (gauges != (meridian ? 0u : 3u) || indices.size()-first != (left ? 4864u : meridian ? 3960u : 2788u)*3) return false;
-            if (meridian) LOG_INFO(left ? "VR rails: geometry loaded, triangles=" : "VR Meridian: geometry loaded, triangles=", (indices.size()-first)/3);
+            if (gauges != (meridian ? 0u : 3u) || indices.size()-first != (asset ? triangles : left ? 4864u : meridian ? 3960u : 2788u)*3) return false;
+            if (meridian && !asset) LOG_INFO(left ? "VR rails: geometry loaded, triangles=" : "VR Meridian: geometry loaded, triangles=", (indices.size()-first)/3);
         } catch (const nlohmann::json::exception&) {
             return false;
         }
@@ -413,6 +415,18 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
         }
     }
     railCount_ = static_cast<uint32_t>(indices.size()) - cuffCount_;
+    if (meridianM1() && beltMode() != BeltMode::Off) {
+        const char* names[]{beltMode()==BeltMode::High ? "BeltHigh" : "BeltLow", "BeltMana", "BeltLife"};
+        constexpr uint32_t triangles[]{7952,932,1352};
+        for (int i=0;i<3;++i) {
+            beltFirst_[i] = static_cast<uint32_t>(indices.size());
+            if (!append(false,names[i],triangles[i])) {
+                LOG_WARNING("VR belt: disabling fitting, invalid ",names[i]);
+                break;
+            }
+            beltCount_[i] = static_cast<uint32_t>(indices.size())-beltFirst_[i];
+        }
+    }
     const VkDevice device = ctx_->getDevice();
     rendering::VkShaderModule vert, frag;
     if (!vert.loadFromFile(device, "assets/shaders/vr_cuff.vert.spv") ||
@@ -607,6 +621,7 @@ void HandRenderer::destroy() {
     cuffVertices_ = {};
     cuffIndices_ = {};
     cuffCount_ = railCount_ = 0;
+    for (auto& count : beltCount_) count = 0;
     if (pipeline_) vkDestroyPipeline(device, pipeline_, nullptr);
     if (maskPipeline_) vkDestroyPipeline(device, maskPipeline_, nullptr);
     maskPipeline_ = VK_NULL_HANDLE;
@@ -681,6 +696,9 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
         vkCmdBindIndexBuffer(cmd, cuffIndices_.buffer, 0, VK_INDEX_TYPE_UINT32);
         if (cuff->drawPrimary) draw(cuff->model, cuffCount_, 0);
         if (cuff->drawRails && railCount_) draw(cuff->rails, railCount_, cuffCount_);
+        if (cuff->drawBelt && beltReady()) {
+            for (int i=0;i<3;++i) draw(cuff->belt[i],beltCount_[i],beltFirst_[i]);
+        }
         return;
     }
     const glm::mat4 viewProjection = projection * fromTracking;

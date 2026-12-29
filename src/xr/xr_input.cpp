@@ -16,6 +16,7 @@
 // pick along (Camera::setPickRay), and the click itself is the mouse's.
 
 #include "xr/xr_system.hpp"
+#include "xr/xr_belt.hpp"
 
 #include "core/application.hpp"
 #include "core/input.hpp"
@@ -788,6 +789,7 @@ bool XrSystem::setControlSetting(const std::string& key, int value) {
 }
 
 void XrSystem::releasePointer() {
+    if (beltMode() != BeltMode::Off) beltFit().suspend();
     wrist_.menuInput = {};
     if (!input_) return;
     for (size_t i = 0; i < std::size(kMouseButtons); ++i) {
@@ -1013,7 +1015,8 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     // button is down.
     const bool offTrigger =
         button(session_, leftHanded_ ? in.click : in.buttons[static_cast<size_t>(ControlButton::LeftTrigger)]);
-    const bool offGrip = button(session_, leftHanded_ ? in.grab : in.buttons[static_cast<size_t>(ControlButton::LeftGrip)]);
+    const bool rawOffGrip = button(session_, leftHanded_ ? in.grab : in.buttons[static_cast<size_t>(ControlButton::LeftGrip)]);
+    const bool offGrip = rawOffGrip && !(beltMode()!=BeltMode::Off && beltFit().swallow[leftHanded_ ? 1 : 0]);
     WristLayout::Hit rayKey = WristLayout::None, fingerKey = WristLayout::None;
     wrist_.hover = WristLayout::None;
     if (wrist_.strip) {
@@ -1288,7 +1291,91 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     const bool gripPressed = pointGrip && !in.gripWasDown;
     const char* result = nullptr;
     int selected = -1;
-    if (gripPressed && !menuTaken && !in.mouseHeld[1]) {
+    if (beltMode() != BeltMode::Off) {
+        // Compare to the last displayed loops. Consume the entire winning squeeze,
+        // even if that hand subsequently passes through a wrist menu or sheath.
+        auto& fit = beltFit();
+        const int point = leftHanded_ ? 0 : 1;
+        const int other = 1-point;
+        auto* game = core::Application::getInstance().getGameHandler();
+        const bool live = focused && inWorld && firstPerson() && game && !game->isMounted() &&
+            !game->isInVehicle() && !game->isOnTransport() && !game->isOnTaxiFlight() &&
+            !game->isPlayerDead() && fit.shown && localSpace_ && frameTime();
+        const auto locate = [&](XrSpace source, glm::mat4& pose) {
+            XrSpaceLocation loc{};
+            loc.type = XR_TYPE_SPACE_LOCATION;
+            constexpr auto flags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if (!source || XR_FAILED(xrLocateSpace(source,localSpace_,frameTime(),&loc)) ||
+                (loc.locationFlags & flags) != flags) return false;
+            const auto& p = loc.pose.position;
+            const auto& q = loc.pose.orientation;
+            pose = glm::mat4_cast(glm::quat(q.w,q.x,q.y,q.z));
+            pose[3] = glm::vec4(p.x,p.y,p.z,1);
+            return true;
+        };
+        BeltHand hands[2];
+        hands[point].grip = pointGrip;
+        hands[other].grip = rawOffGrip;
+        glm::mat4 head(1);
+        if (live && locate(viewSpace_,head)) {
+            const bool busy = anyHeld || trigger || offTrigger || moving || menuTaken || wrist_.blocked ||
+                menuPress || swallowed || game->isCasting() || game->isChanneling() ||
+                game->isAwaitingGroundTarget() || in.loadedWanted || (io && io->WantTextInput);
+            // Pick with the palm that belongs to the rendered hand, never the
+            // origin of the controller's pointing ray. Require its live action.
+            for (int h=0;h<2;++h) {
+                glm::mat4 aim(1);
+                hands[h].valid = handsInWorld_.tracked[h] &&
+                    locate(h==point ? pointingHandSpace() : offHandSpace(),aim);
+                if (!hands[h].valid) continue;
+                hands[h].pose = BeltFit::gripPose(handsInWorld_.joint[h][XR_HAND_JOINT_PALM_EXT]);
+            }
+            hands[point].blocked = busy || rawOffGrip || (onPanel && (overUi || actionRow || windowHit>=0)) ||
+                                   (drawByReach_ && handAtSheath());
+            hands[other].blocked = busy || pointGrip;
+            if (gripPressed && !hands[point].blocked && hands[point].valid) {
+                glm::vec3 from,along;
+                if (pickRay(from,along)) {
+                    rendering::Ray ray{};
+                    ray.origin=from;
+                    ray.direction=along;
+                    hands[point].blocked=ui::pickScene(*game,ray,ui::ScenePickParams{}).resolve()!=0;
+                }
+            }
+        }
+        for (int h=0;h<2;++h) {
+            if (!hands[h].grip || fit.down[h] || !hands[h].valid) continue;
+            const auto dist = [&](int i) {
+                return int(1000*glm::distance(glm::vec3(hands[h].pose[3]),glm::vec3(fit.resting[i][3])));
+            };
+            LOG_INFO("VR belt: squeeze hand=",h," mana_mm=",dist(0)," life_mm=",dist(1),
+                     " blocked=",hands[h].blocked);
+        }
+        const int oldNear[2]{fit.nearSlot[0],fit.nearSlot[1]};
+        const int oldOwner=fit.owner, oldSlot=fit.slot;
+        const auto event=fit.update(hands,glm::vec3(head[3]),-glm::vec3(head[2]),frameTime());
+        for (int h=0;h<2;++h) {
+            if (fit.nearSlot[h]>=0 && oldNear[h]!=fit.nearSlot[h]) {
+                LOG_INFO("VR belt: hover hand=",h," slot=",fit.nearSlot[h]);
+                in.pattern[h] = {{0,26,.32f}};
+                in.patternStart[h] = std::chrono::steady_clock::now();
+                in.patternNext[h] = 0;
+            }
+        }
+        if (event != BeltFit::Event::None) {
+            const int h = fit.owner>=0 ? fit.owner : oldOwner;
+            const int i = fit.slot>=0 ? fit.slot : oldSlot;
+            const char* action = event==BeltFit::Event::Take ? "take" :
+                event==BeltFit::Event::Drink ? "drink" : event==BeltFit::Event::Cancel ? "cancel" : "return";
+            LOG_INFO("VR belt: action=",action," hand=",h," slot=",i," practice=1");
+            if (event==BeltFit::Event::Drink) playHaptic(h,HapticPattern::SpellGo);
+        }
+        if (fit.swallow[point]) {
+            in.gripTaken = true;
+            result = "belt";
+        }
+    }
+    if (gripPressed && !menuTaken && !in.mouseHeld[1] && !result) {
         // Not in the saddle, on a taxi or in a vehicle: no weapon is drawn
         // there, and the grip stays the right button.
         game::GameHandler* game = core::Application::getInstance().getGameHandler();
@@ -1483,6 +1570,8 @@ void XrSystem::updateControllers(rendering::CameraController* camera, bool inWor
                            i == static_cast<size_t>(ControlButton::LeftGrip))) {
             down[i] = false;
         }
+        if (i == static_cast<size_t>(ControlButton::LeftGrip) && beltMode()!=BeltMode::Off &&
+            beltFit().swallow[leftHanded_ ? 1 : 0]) down[i] = false;
         if (down[i] && isModifierFunction(controls_.plain[i])) modifier = true;
     }
     bool keyWanted[kControlFunctionCount] = {};

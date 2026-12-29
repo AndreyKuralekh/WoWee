@@ -20,6 +20,7 @@
 #include "xr/xr_wrist_capture.hpp"
 #include "xr/xr_wrist_anchor.hpp"
 #include "xr/xr_avatar.hpp"
+#include "xr/xr_belt.hpp"
 #endif
 #include "rendering/m2_renderer.hpp"
 #include "rendering/pom_quality.hpp"
@@ -3262,6 +3263,13 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
 
         // Skip invisible instances (e.g., player in first-person mode)
         if (!instance.visible) continue;
+#ifdef WOWEE_VR
+        // Practice flasks only replace the held visual during the eye pass.
+        if (avatarDrawing_ && instance.hasOverrideModelMatrix && xr::beltMode()!=xr::BeltMode::Off &&
+            std::any_of(avatarParts_.begin(),avatarParts_.end(),[&](const AvatarPart& part) {
+                return part.inOccupiedHand && part.id == instance.id;
+            })) continue;
+#endif
 
         // Character instance culling: test both distance and frustum visibility
         if (!instance.hasOverrideModelMatrix && !instance.isSceneModel) {
@@ -4672,9 +4680,11 @@ void CharacterRenderer::prepareAvatar(uint32_t owner, glm::vec3 base, glm::vec2 
         const auto bone = wa.boneIndex < bones.size() ? bones[wa.boneIndex] : glm::mat4(1);
         const auto item = xr::avatarAttachment(linear,bone,wa.offset,wa.localTransform,
                                               !late && wa.attachmentId == 12 ? wa.sheathPush : 0.f);
-        avatarParts_.push_back({wa.weaponInstanceId,root+glm::vec3(item[3]),int(wa.attachmentId)});
+        const int hand = xr::beltMode()!=xr::BeltMode::Off ? xr::beltFit().owner : -1;
+        const bool hide = hand >= 0 && wa.attachmentId == (hand ? 1u : 2u);
+        avatarParts_.push_back({wa.weaponInstanceId,root+glm::vec3(item[3]),int(wa.attachmentId),hide});
         for (const auto& fx : wa.effects)
-            avatarParts_.push_back({fx.effectInstanceId,root+glm::vec3(item*glm::vec4(fx.offset,1)),-2});
+            avatarParts_.push_back({fx.effectInstanceId,root+glm::vec3(item*glm::vec4(fx.offset,1)),-2,hide});
     }
     avatarLocal_ = local;
     ++avatarFrame_;

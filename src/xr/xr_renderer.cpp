@@ -31,6 +31,7 @@
 #include "rendering/vk_utils.hpp"
 #include "xr/xr_glow.hpp"
 #include "xr/xr_hands.hpp"
+#include "xr/xr_belt.hpp"
 #include "xr/xr_wrist_capture.hpp"
 #include "xr/xr_system.hpp"
 
@@ -93,6 +94,8 @@ struct Renderer::VrEyes {
     bool handsThisFrame = false;
     xr::HandRenderer::Cuff cuff;
     bool cuffVisible = false;
+    bool beltLogged = false;
+    float beltFacing = 0;
     bool cuffReported = false;
     int cuffStep = -1;
     std::chrono::steady_clock::time_point cuffStart{};
@@ -767,6 +770,8 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
     vrBodyOffset_ = glm::vec2(0.0f);
     if (!vrBodyShown_ || !cameraController) return;
     if (animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) return;
+    // The belt follows the upper body, not the strafing legs or the walking bob.
+    if (vrEyes_) vrEyes_->beltFacing = glm::radians(cameraController->getYaw());
     // Strafing, the legs go the way it walks and the chest is turned back by
     // the torso's own twist: the model takes the view's yaw less that.
     characterRenderer->setInstanceRotation(characterInstanceId,
@@ -1444,6 +1449,45 @@ void Renderer::vrRenderEyes() {
                     LOG_INFO("VR cuff probe: ", step, " health=", cuff.levels.x, " mana=", cuff.levels.y);
                 }
             }
+        }
+    }
+
+    cuff.drawBelt = false;
+    if (xr::beltMode() != xr::BeltMode::Off) {
+        auto& belt = xr::beltFit();
+        const bool ready = vrEyes_->hands.beltReady() && vrBodyShown_ && vrInCharacterEyes_ &&
+            !xr::system().bodyArmsOnly() && vrGameHandler_ && !vrGameHandler_->isPlayerDead() &&
+            !vrGameHandler_->isOnTransport() && !vrGameHandler_->isInVehicle() &&
+            !vrGameHandler_->isMounted() && !vrGameHandler_->isOnTaxiFlight();
+        if (ready) {
+            const auto head = glm::inverse(vrEyes_->views.center.fromTracking);
+            const float yaw = vrEyes_->beltFacing;
+            const glm::vec3 worldAhead(std::cos(yaw),std::sin(yaw),0);
+            const auto world = glm::mat3(xr::system().handsInWorld().trackingToWorld);
+            const bool high = xr::beltMode() == xr::BeltMode::High;
+            static const int height = core::envIntClamped("WOWEE_VR_BELT_DROP_MM",555,380,740);
+            static const int reach = core::envIntClamped("WOWEE_VR_BELT_FORWARD_MM",0,-60,130);
+            belt.place(glm::vec3(head[3]),glm::transpose(world)*worldAhead,high,height*.001f,reach*.001f);
+            cuff.drawPrimary = vrEyes_->cuffVisible && cuff.drawPrimary;
+            cuff.drawBelt = vrEyes_->cuffVisible = true;
+            cuff.belt[0] = belt.base;
+            // Refresh the held model at the same display time as the hands.
+            const auto& tracked = xr::system().handsInWorld();
+            if (belt.owner>=0 && tracked.tracked[belt.owner]) {
+                belt.held = belt.carried(xr::BeltFit::gripPose(tracked.joint[belt.owner][XR_HAND_JOINT_PALM_EXT]));
+            }
+            for (int i=0;i<2;++i) {
+                const bool highlight = belt.nearSlot[0]==i || belt.nearSlot[1]==i;
+                cuff.belt[i+1] = belt.slot==i ? belt.held : belt.resting[i];
+                if (highlight) cuff.belt[i+1][3].y += .009f;
+            }
+            if (!vrEyes_->beltLogged) {
+                LOG_INFO("VR belt: fitting=",high ? "high" : "buckle"," drop_mm=",height,
+                         " forward_mm=",reach," draw=3 practice=1");
+                vrEyes_->beltLogged = true;
+            }
+        } else {
+            belt.suspend();
         }
     }
 

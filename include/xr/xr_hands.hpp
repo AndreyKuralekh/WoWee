@@ -62,7 +62,10 @@ public:
     void destroy();
     [[nodiscard]] bool ready() const { return pipeline_ != VK_NULL_HANDLE; }
     bool railsReady() const { return cuffReady() && railCount_; }
+    bool beltReady() const { return cuffReady() && beltCount_[2]; }
     struct Cuff {
+        glm::mat4 belt[3]{glm::mat4(1),glm::mat4(1),glm::mat4(1)};
+        bool drawBelt = false;
         glm::mat4 model{1.0f};
         glm::vec2 levels{0.0f};
         glm::mat4 rails{1};
@@ -107,6 +110,7 @@ private:
     rendering::AllocatedBuffer cuffVertices_{};
     rendering::AllocatedBuffer cuffIndices_{};
     uint32_t cuffCount_ = 0, railCount_ = 0;
+    uint32_t beltFirst_[3]{}, beltCount_[3]{};
     VkPipeline cuffPipeline_ = VK_NULL_HANDLE;
 
     rendering::VkContext* ctx_ = nullptr;
