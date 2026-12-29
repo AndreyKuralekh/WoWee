@@ -653,6 +653,22 @@ void Renderer::vrBeginViews() {
                 xr::watchArms().markWrist(hand, state.sampleNs);
                 if (hands.fake) state.probeWrist[hand] = wrist;
             }
+            // Offline eye dumps only. The same wrist drives the avatar and the held mesh.
+            if (hands.fake && xr::beltMode()!=xr::BeltMode::Off &&
+                core::envFlagEnabled("WOWEE_VR_BELT_PROBE",false)) {
+                auto& fit = xr::beltFit();
+                const int side = xr::beltMode()==xr::BeltMode::High ? 1 : 0;
+                const float sign = hand ? 1.f : -1.f;
+                static const auto start = std::chrono::steady_clock::now();
+                const float t = std::chrono::duration<float>(std::chrono::steady_clock::now()-start).count();
+                wrist = glm::rotate(glm::mat4(1),-sign*(1.65f+1.16f*std::sin(t)),glm::vec3(0,0,1));
+                wrist[3] = glm::vec4(sign*.235f,-.38f,-.22f,1);
+                if (hand==side) {
+                    wrist[3] = glm::vec4(sign*.105f,-.295f,-.28f,1);
+                    fit.owner = fit.slot = side;
+                    fit.held = xr::BeltFit::carried(wrist,side);
+                }
+            }
             vrWristSeen_[hand] = true;
             vrWristOffset_[hand] = glm::vec3(hands.trackingToWorld * wrist[3]) - reference;
             vrWristTurn_[hand] = trackingTurn * glm::mat3(wrist);
@@ -793,9 +809,19 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
         const Input input = !vrWristSeen_[hand] ? Input::Lost :
                             !hands.tracked[hand] ? Input::Fake :
                             hands.onController[hand] ? Input::Controller : Input::Tracked;
+        float bent[10];
+        glm::vec3 thumb[2]{};
+        const float* fingers = vrFingerBend_[hand];
+        const glm::vec3* aim = vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr;
+        if (xr::beltMode()!=xr::BeltMode::Off && xr::beltFit().owner==hand && input!=Input::Lost) {
+            std::copy_n(fingers,10,bent);
+            if (aim) std::copy_n(aim,2,thumb);
+            xr::BeltFit::curl(hand,aim ? xr::beltFit().gripWeight() : 1.f,bent,thumb);
+            fingers = bent;
+            aim = thumb;
+        }
         characterRenderer->setInstanceArmReach(characterInstanceId, hand, input,
-                                               eyes + vrWristOffset_[hand], vrWristTurn_[hand], vrFingerBend_[hand],
-                                               vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr,
+                                               eyes + vrWristOffset_[hand], vrWristTurn_[hand], fingers, aim,
                                                anchor ? &placement : nullptr);
     }
 }
@@ -1474,9 +1500,10 @@ void Renderer::vrRenderEyes() {
             // Refresh the held model at the same display time as the hands.
             const auto& tracked = xr::system().handsInWorld();
             if (belt.owner>=0 && tracked.tracked[belt.owner]) {
-                belt.held = belt.carried(xr::BeltFit::gripPose(tracked.joint[belt.owner][XR_HAND_JOINT_PALM_EXT]));
+                belt.held = xr::BeltFit::carried(tracked.joint[belt.owner][XR_HAND_JOINT_WRIST_EXT],belt.owner);
             }
             for (int i=0;i<2;++i) {
+                cuff.beltGlow[i] = belt.slot==i ? belt.glow() : 0.f;
                 const bool highlight = belt.nearSlot[0]==i || belt.nearSlot[1]==i;
                 cuff.belt[i+1] = belt.slot==i ? belt.held : belt.resting[i];
                 if (highlight) cuff.belt[i+1][3].y += .009f;
@@ -1484,6 +1511,7 @@ void Renderer::vrRenderEyes() {
             if (!vrEyes_->beltLogged) {
                 LOG_INFO("VR belt: fitting=",high ? "high" : "buckle"," drop_mm=",height,
                          " forward_mm=",reach," draw=3 practice=1");
+                if (tracked.fake && belt.owner>=0) LOG_INFO("VR belt: grip probe hand=",belt.owner);
                 vrEyes_->beltLogged = true;
             }
         } else {

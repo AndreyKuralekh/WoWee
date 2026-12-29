@@ -65,6 +65,7 @@ public:
     bool beltReady() const { return cuffReady() && beltCount_[2]; }
     struct Cuff {
         glm::mat4 belt[3]{glm::mat4(1),glm::mat4(1),glm::mat4(1)};
+        glm::vec2 beltGlow{0};
         bool drawBelt = false;
         glm::mat4 model{1.0f};
         glm::vec2 levels{0.0f};

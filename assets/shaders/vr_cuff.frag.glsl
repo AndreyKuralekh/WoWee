@@ -18,5 +18,8 @@ void main() {
                     1.0 - smoothstep(level-width, level+width, u);
         rgb = mix(vec3(0.014,0.019,0.030) + paint.rgb*0.038, rgb + paint.rgb*0.33, lit);
     }
+    // Only the saturated liquid and its enamel marker catch the sip pulse.
+    float liquid = smoothstep(0.08, 0.3, max(paint.r, paint.b) - 2.0 * paint.g);
+    rgb += cuff.levels.z * liquid * (paint.rgb * 0.8 + 0.15);
     color = vec4(rgb, 1.0);
 }

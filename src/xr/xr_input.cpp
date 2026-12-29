@@ -48,6 +48,7 @@ struct HapticPulse {
     int startMs;
     int durationMs;
     float amplitude;
+    const char* beltEvent = nullptr;
 };
 
 struct XrSystem::InputData {
@@ -669,12 +670,17 @@ void XrSystem::playHaptic(int hand, HapticPattern pattern) {
 void XrSystem::updateCastHaptics(game::GameHandler* game) {
     if (!input_ || session_ == XR_NULL_HANDLE) return;
     InputData& in = *input_;
-    if (!in.hapticLeft || !in.hapticRight) return;
+    if ((!in.hapticLeft || !in.hapticRight) && beltMode()==BeltMode::Off) return;
     const bool casting = game && game->isCasting() && !game->isChanneling();
     const XrAction hands[] = {in.hapticLeft, in.hapticRight};
     const auto now = std::chrono::steady_clock::now();
-    const auto apply = [this](XrAction hand, int64_t durationNs, float amplitude) {
-        if (hapticStrength_ <= 0.0f) return;
+    const auto apply = [this](XrAction hand, int64_t durationNs, float amplitude,
+                              const char* beltEvent = nullptr, int side = -1) {
+        if (!hand || hapticStrength_ <= 0.0f) {
+            if (beltEvent) LOG_INFO("VR belt: haptic=",beltEvent," hand=",side,
+                                    " skipped=",!hand ? "no_action" : "disabled");
+            return;
+        }
         amplitude *= hapticStrength_;
         XrHapticVibration vibration{};
         vibration.type = XR_TYPE_HAPTIC_VIBRATION;
@@ -684,7 +690,9 @@ void XrSystem::updateCastHaptics(game::GameHandler* game) {
         XrHapticActionInfo info{};
         info.type = XR_TYPE_HAPTIC_ACTION_INFO;
         info.action = hand;
-        xrApplyHapticFeedback(session_, &info, reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+        const auto result = xrApplyHapticFeedback(session_, &info, reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+        if (beltEvent) LOG_INFO("VR belt: haptic=",beltEvent," hand=",side," ms=",durationNs/1000000,
+                                " amplitude=",amplitude," xr_result=",int(result));
     };
     // The patterns, each pulse as its time comes. A hand playing one does
     // not hum meanwhile: the pulse would be lost in it.
@@ -694,7 +702,7 @@ void XrSystem::updateCastHaptics(game::GameHandler* game) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - in.patternStart[h]).count();
         while (in.patternNext[h] < pattern.size() && ms >= pattern[in.patternNext[h]].startMs) {
             const HapticPulse& pulse = pattern[in.patternNext[h]++];
-            apply(hands[h], static_cast<int64_t>(pulse.durationMs) * 1'000'000, pulse.amplitude);
+            apply(hands[h], static_cast<int64_t>(pulse.durationMs) * 1'000'000, pulse.amplitude, pulse.beltEvent, h);
         }
         // Until its last pulse has ended.
         patterned[h] = !pattern.empty() && ms < pattern.back().startMs + pattern.back().durationMs;
@@ -702,7 +710,7 @@ void XrSystem::updateCastHaptics(game::GameHandler* game) {
     if (!casting) {
         if (in.humming) {
             for (int h = 0; h < 2; ++h) {
-                if (patterned[h]) continue;
+                if (patterned[h] || !hands[h]) continue;
                 XrHapticActionInfo info{};
                 info.type = XR_TYPE_HAPTIC_ACTION_INFO;
                 info.action = hands[h];
@@ -1328,6 +1336,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                 hands[h].valid = handsInWorld_.tracked[h] &&
                     locate(h==point ? pointingHandSpace() : offHandSpace(),aim);
                 if (!hands[h].valid) continue;
+                hands[h].wrist = handsInWorld_.joint[h][XR_HAND_JOINT_WRIST_EXT];
                 hands[h].pose = BeltFit::gripPose(handsInWorld_.joint[h][XR_HAND_JOINT_PALM_EXT]);
             }
             hands[point].blocked = busy || rawOffGrip || (onPanel && (overUi || actionRow || windowHit>=0)) ||
@@ -1353,13 +1362,25 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         }
         const int oldNear[2]{fit.nearSlot[0],fit.nearSlot[1]};
         const int oldOwner=fit.owner, oldSlot=fit.slot;
+        const auto previousSince=fit.since;
         const auto event=fit.update(hands,glm::vec3(head[3]),-glm::vec3(head[2]),frameTime());
         for (int h=0;h<2;++h) {
             if (fit.nearSlot[h]>=0 && oldNear[h]!=fit.nearSlot[h]) {
                 LOG_INFO("VR belt: hover hand=",h," slot=",fit.nearSlot[h]);
-                in.pattern[h] = {{0,26,.32f}};
+                // Returning a flask near the belt must not cut off a queued double pulse.
+                if (in.patternNext[h]<in.pattern[h].size() && in.pattern[h].back().beltEvent) continue;
+                in.pattern[h] = {{0,26,.32f,"hover"}};
                 in.patternStart[h] = std::chrono::steady_clock::now();
                 in.patternNext[h] = 0;
+            }
+        }
+        if (oldOwner>=0 && fit.owner==oldOwner && !fit.confirmed) {
+            static int64_t nextSample = 0;
+            if (fit.last >= nextSample || previousSince != fit.since) {
+                LOG_INFO("VR belt: sip hand=",oldOwner," mm=",int(fit.distance*1000),
+                         " tilt=",fit.tilt," inward=",fit.inward," dwell_ms=",
+                         fit.since ? (fit.last-fit.since)/1000000 : 0);
+                nextSample = fit.last+100000000;
             }
         }
         if (event != BeltFit::Event::None) {
@@ -1368,7 +1389,17 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             const char* action = event==BeltFit::Event::Take ? "take" :
                 event==BeltFit::Event::Drink ? "drink" : event==BeltFit::Event::Cancel ? "cancel" : "return";
             LOG_INFO("VR belt: action=",action," hand=",h," slot=",i," practice=1");
-            if (event==BeltFit::Event::Drink) playHaptic(h,HapticPattern::SpellGo);
+            if (event==BeltFit::Event::Take || event==BeltFit::Event::Drink) {
+                if (event==BeltFit::Event::Take) {
+                    in.pattern[h] = {{0,60,.72f,"take"}};
+                } else {
+                    LOG_INFO("VR belt: sip confirmed hand=",h," mm=",int(fit.distance*1000),
+                             " tilt=",fit.tilt," inward=",fit.inward," dwell_ms=",(fit.last-fit.since)/1000000);
+                    in.pattern[h] = {{0,95,1.f,"drink1"},{180,120,.95f,"drink2"}};
+                }
+                in.patternStart[h] = std::chrono::steady_clock::now();
+                in.patternNext[h] = 0;
+            }
         }
         if (fit.swallow[point]) {
             in.gripTaken = true;

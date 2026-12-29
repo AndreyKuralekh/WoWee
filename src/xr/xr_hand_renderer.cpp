@@ -685,8 +685,8 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
         // M1 uses tracking metres directly, other cuffs use world yards.
         // In both cases keep scene depth and bypass the controller hand mask.
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cuffPipeline_);
-        const auto draw = [&](const glm::mat4& model, uint32_t count, uint32_t start) {
-            const HandPush push{projection * (fromTracking * model), glm::vec4(cuff->levels, 0, 0)};
+        const auto draw = [&](const glm::mat4& model, uint32_t count, uint32_t start, float glow = 0.f) {
+            const HandPush push{projection * (fromTracking * model), glm::vec4(cuff->levels, glow, 0)};
             vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                0, sizeof(push), &push);
             vkCmdDrawIndexed(cmd, count, 1, start, 0, 0);
@@ -697,7 +697,7 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
         if (cuff->drawPrimary) draw(cuff->model, cuffCount_, 0);
         if (cuff->drawRails && railCount_) draw(cuff->rails, railCount_, cuffCount_);
         if (cuff->drawBelt && beltReady()) {
-            for (int i=0;i<3;++i) draw(cuff->belt[i],beltCount_[i],beltFirst_[i]);
+            for (int i=0;i<3;++i) draw(cuff->belt[i],beltCount_[i],beltFirst_[i],i ? cuff->beltGlow[i-1] : 0.f);
         }
         return;
     }

@@ -21,13 +21,16 @@ inline BeltMode beltMode() {
 }
 
 struct BeltHand {
-    glm::mat4 pose{1};
+    glm::mat4 pose{1}, wrist{1};
     bool valid = false, grip = false, blocked = false;
 };
 
 struct BeltFit {
     glm::mat4 base{1}, resting[2]{glm::mat4(1),glm::mat4(1)}, held{1};
-    glm::mat3 pickup{1};
+    // The palm locates the loop. The wrist drives both the rendered bottle and the sip.
+    int64_t takenAt = 0, drankAt = 0;
+    float distance = 0, tilt = 0, inward = 0;
+    static constexpr float enter = .058f, leave = .077f;
     glm::vec3 forward{0,0,-1};
     bool shown = false, initialized = false;
     bool down[2]{true,true}, swallow[2]{};
@@ -37,7 +40,7 @@ struct BeltFit {
     bool confirmed = false;
 
     enum class Event { None, Take, Return, Drink, Cancel };
-    void drop() { owner = slot = -1; since = 0; confirmed = false; }
+    void drop() { owner = slot = -1; since = takenAt = drankAt = 0; confirmed = false; }
     void suspend() {
         drop();
         shown = initialized = false;
@@ -65,10 +68,24 @@ struct BeltFit {
         palm[3] -= .022f*palm[1]; // centre of the closed grip
         return palm;
     }
-    glm::mat4 carried(const glm::mat4& pose) const {
-        glm::mat4 model(glm::mat3(pose)*pickup);
-        model[3] = glm::vec4(glm::vec3(pose[3]) + glm::vec3(model[1])*.018f,1);
-        return model;
+    // Wrist axes: -Y palm side, -Z fingers, +X towards the left thumb.
+    static glm::mat4 carried(const glm::mat4& wrist, int side) {
+        const auto centre = glm::translate(wrist, glm::vec3(0,-.065f,-.061f));
+        return glm::rotate(centre, side ? 1.57079633f : -1.57079633f, glm::vec3(0,0,1));
+    }
+    float gripWeight() const {
+        return glm::smoothstep(0.f,1.f,float(last-takenAt)/100000000.f);
+    }
+    float glow() const {
+        return confirmed ? 1.f-glm::smoothstep(0.f,1.f,float(last-drankAt)/420000000.f) : 0.f;
+    }
+    // Pose only the fingers. Preserve the arm solution and the open-hand input.
+    static void curl(int side, float weight, float* bend, glm::vec3* thumb) {
+        constexpr float closed[10]{.6f,.9f,1.28f,.41f,1.0f,.50f,1.0f,.60f,1.0f,.45f};
+        for (int i=0;i<10;++i) bend[i]=glm::mix(bend[i],closed[i],weight);
+        const float sign=side ? -1.f : 1.f;
+        thumb[0]=glm::mix(thumb[0],glm::vec3(.40f*sign,-1.f,.45f),weight);
+        thumb[1]=glm::mix(thumb[1],glm::vec3(-.45f*sign,-.85f,-.40f),weight);
     }
     // Return an event exactly once. A held button cannot enter a loop by sweeping past it.
     Event update(const BeltHand (&hands)[2], glm::vec3 eyes, glm::vec3 ahead, int64_t now) {
@@ -88,20 +105,25 @@ struct BeltFit {
                     drop();
                     continue;
                 }
-                held = carried(hand.pose);
+                held = carried(hand.wrist,h);
                 const glm::vec3 axis(held[1]);
                 const auto neck = glm::vec3(held[3]) + .063f*axis;
                 ahead.y = 0;
                 const bool horizontal = glm::length(ahead) > .2f;
                 if (horizontal) ahead = glm::normalize(ahead);
                 const glm::vec3 mouth = eyes + .20f*ahead - glm::vec3(0,.105f,0);
-                const bool sip = horizontal && glm::length(neck-mouth) <= .080f &&
-                                 axis.y < .57357644f && glm::dot(axis,-ahead) > .55f;
+                distance = glm::length(neck-mouth);
+                tilt = glm::degrees(std::acos(glm::clamp(axis.y,-1.f,1.f)));
+                inward = glm::dot(axis,-ahead);
+                // Slightly wider exit band avoids resetting dwell on a noisy edge.
+                const bool sip = horizontal && distance <= (since ? .115f : .100f) &&
+                                 tilt >= 55.f && inward > .50f;
                 if (!sip) since = 0;
                 else if (!since) since = now;
                 else if (!confirmed && now-since >= 150000000) {
                     event = Event::Drink;
                     confirmed = true;
+                    drankAt = now;
                 }
                 continue;
             }
@@ -110,13 +132,13 @@ struct BeltFit {
             for (int i=0;i<2;++i) {
                 const auto delta = glm::vec3(hand.pose[3]-resting[i][3]);
                 const float range = glm::length(delta);
-                if (range > (i==previous ? .077f : .058f)) continue;
+                if (range > (i==previous ? leave : enter)) continue;
                 nearSlot[h] = i;
-                if (edge && range <= .058f) {
+                if (edge) {
                     slot = i;
                     owner = h;
-                    pickup = glm::transpose(glm::mat3(hand.pose))*glm::mat3(resting[i]);
-                    held = carried(hand.pose);
+                    takenAt = now;
+                    held = carried(hand.wrist,h);
                     swallow[h] = true;
                     nearSlot[0] = nearSlot[1] = -1;
                     event = Event::Take;
