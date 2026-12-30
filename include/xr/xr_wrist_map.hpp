@@ -11,8 +11,46 @@ inline bool wristPreview() {
     return watchMode() != WatchMode::Off;
 }
 
+// One shared texture. Each wrist has a 320 px round crop and a separate
+// 806 x 284 deck. The two planes deliberately have different normals.
+struct PairPose {
+    WatchPose deck{}, dial{};
+    bool open = false;
+    void place(glm::mat4& model, bool left, glm::vec3 eye, glm::vec3 forward, bool wasOpen) {
+        const float sign = left ? -1.f : 1.f;
+        const glm::vec3 axis(model[0]), normal(model[1]), up(-glm::vec3(model[2]));
+        const glm::vec3 wrist = glm::vec3(model[3]) - (left ? .090f : .070f)*axis;
+        model[3] = glm::vec4(wrist,1);
+        const auto tilted = .90630779f*normal + sign*.42261826f*up;
+        deck = {wrist+.17853f*axis+.067f*normal,axis,normal,true};
+        dial = {wrist+.058f*axis+.059f*tilted,axis,tilted,true};
+        const glm::vec3 v = eye-dial.centre;
+        const float d = glm::length(v);
+        open = d>.01f && d<(wasOpen?.70f:.59f) && glm::dot(v,tilted)>d*(wasOpen?.27f:.46f)
+               && -glm::dot(v,forward)>d*(wasOpen?.55f:.72f)
+               && glm::dot(eye-deck.centre,normal)>.025f;
+    }
+};
+
 struct WristLayout {
-    enum Hit { None, Switch, Menu, Strip };
+    enum Hit { None, Switch, Menu, Strip, Chat, Inspect, Bags, Map, Player, Native };
+    static int atlasW() { return pairedMeridian() ? 1152 : width; }
+    static int atlasH() { return pairedMeridian() ? 640 : height; }
+    struct Button {
+        Hit kind = None;
+        const char* name = nullptr;
+        glm::vec2 at{};
+    };
+    Button buttons[14]{};
+    bool paired = false, bags = false;
+    PairPose hand[2]{};
+    glm::vec4 playerRect{}, mapRect{}, arrow[2]{};
+    uint64_t target = 0;
+    static int cell(glm::vec2 uv) {
+        if (!(uv.x>=0 && uv.x<1 && uv.y>=0 && uv.y<1)) return -1;
+        const float x=uv.x*806.f;
+        return (uv.y>=.5f ? 7 : 0) + (x<111 ? 0 : 1+std::min(5,int((x-111)*6/695)));
+    }
     // The second view keeps all original buttons at their normal size.
     static constexpr int width = 830, height = 380, stripWidth = 750, stripHeight = 72;
     bool left = false;
@@ -33,6 +71,7 @@ struct WristLayout {
         return {left ? 18.f : 692.f, what == Switch ? 57.f : 201.f, 120.f, 122.f};
     }
     Hit hit(glm::vec2 uv) const {
+        if (paired) { const int i=cell(uv); return i>=0 && i<14 ? buttons[i].kind : None; }
         if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1) return None;
         auto p = uv * glm::vec2(width, strip ? stripHeight : height);
         if (strip && p.x < stripWidth) return Strip;
@@ -43,6 +82,10 @@ struct WristLayout {
         return None;
     }
     glm::vec2 toWindow(glm::vec2 uv) const {
+        if (paired) {
+            const int i=cell(uv);
+            return i>=0 && i<14 ? buttons[i].at : glm::vec2(0);
+        }
         const auto bar = clippedStrip;
         return hit(uv) == Menu ? menuPixel :
             glm::vec2(bar) + glm::vec2(uv.x * width / stripWidth * bar.z, uv.y * bar.w);
@@ -65,6 +108,8 @@ struct WristMenuInput {
     bool held = false, cancelled = false, finger = false;
     glm::vec2 at{};
     unsigned serial = 0;
+    WristLayout::Button command{};
+    uint64_t target = 0;
 
     bool sample(bool over, bool down, bool touch, glm::vec2 pixel) {
         edge = Edge::None;
@@ -84,6 +129,14 @@ struct WristMenuInput {
         return true;
     }
 
+    bool pairedSample(const WristLayout::Button& key, bool down, bool touch, uint64_t guid) {
+        const bool valid=key.kind!=WristLayout::None && (key.kind!=WristLayout::Inspect || guid);
+        if (!held) { command=key; target=guid; }
+        const bool same=key.kind==command.kind && key.name==command.name &&
+            (command.kind!=WristLayout::Inspect || target==guid);
+        return sample(valid && same,down,touch,key.at);
+    }
+
     bool consume(bool allowed) {
         const Edge current = edge;
         edge = Edge::None;
@@ -95,13 +148,19 @@ struct WristMenuInput {
 
 struct WristPicture {
     WristLayout layout;
-    glm::vec4 src[2]{}, dst[2]{}; // logical UI pixels to sheet pixels
+    static constexpr unsigned capacity = 32;
+    glm::vec4 src[capacity]{}, dst[capacity]{}; // logical UI pixels to sheet pixels
     unsigned count = 0, erase = 0;
 };
 
 struct WristState {
     WristLayout shown{};
-    WristMenuInput menuInput;
+    PairPose pair[2]{};
+    bool bags = false, showPlayer = false, showMap = false;
+    bool hidden[2]{};
+    int hot = -1;
+    bool paired() const { return active && shown.paired; }
+    WristMenuInput menuInput, leftInput;
     bool menuVisible() const {
         return active && !shown.strip && (!shown.meridian || shown.open);
     }

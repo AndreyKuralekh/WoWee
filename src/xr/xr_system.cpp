@@ -284,6 +284,7 @@ bool XrSystem::findHeadset() {
     XrSystemProperties systemProperties{};
     systemProperties.type = XR_TYPE_SYSTEM_PROPERTIES;
     if (XR_SUCCEEDED(xrGetSystemProperties(instance_, systemId_, &systemProperties))) {
+        wristLayerBudget = systemProperties.graphicsProperties.maxLayerCount;
         LOG_WARNING("VR: headset ", systemProperties.systemName, ", up to ",
                     systemProperties.graphicsProperties.maxSwapchainImageWidth, "x",
                     systemProperties.graphicsProperties.maxSwapchainImageHeight, " and ",

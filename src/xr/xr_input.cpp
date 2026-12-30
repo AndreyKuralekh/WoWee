@@ -1036,6 +1036,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         const bool low = located && where.y < -0.27f && where.y < where.z;
         wrist_.stow(low, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
     }
+    wrist_.hot=-1;
     bool rayOnMenu = false;
     bool rayNearMenu = false;
     float menuDistance = 0.0f;
@@ -1073,6 +1074,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                              fingerDepth > -kThrough;
                 if (wrist_.active) {
                     fingerKey = wrist_.shown.hit(uv);
+                    if (wrist_.paired() && fingerOver) wrist_.hot=WristLayout::cell(uv);
                     fingerOver = fingerOver && fingerKey != WristLayout::None;
                     fingerAt = wrist_.shown.toWindow(uv) * (window / handPanelWindow_);
                 } else fingerAt = pixel(uv);
@@ -1086,11 +1088,22 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                               uv.y >= -slack.y && uv.y <= 1.0f + slack.y;
                 if (wrist_.active) {
                     rayKey = wrist_.shown.hit(uv);
+                    if (wrist_.paired() && rayOnMenu) wrist_.hot=WristLayout::cell(uv);
                     rayOnMenu = rayOnMenu && rayKey != WristLayout::None;
                     rayNearMenu = rayOnMenu;
                     rayAt = wrist_.shown.toWindow(uv) * (window / handPanelWindow_);
                 } else rayAt = pixel(uv);
             }
+        }
+    }
+    if (focused && inWorld && wrist_.paired() && !rayOnMenu && !fingerOver) {
+        XrRect2Di crop{};
+        glm::vec2 uv{};
+        if (handPanelQuad(3,space,quad,size,crop) && handRay(offHandSpace(),space,frameTime(),origin,direction)
+            && meet(quad,size,menuDistance,uv) && glm::distance(uv,glm::vec2(.5f))<.49f) {
+            rayOnMenu=rayNearMenu=true;
+            rayKey=WristLayout::Map;
+            rayAt=in.mouseAt;
         }
     }
     auto& menuInput = wrist_.menuInput;
@@ -1119,7 +1132,16 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     if (wrist_.active && menuTaken) wrist_.hover = in.menuRay ? rayKey : fingerKey;
     // The switch belongs only to this surface. Never forward either edge to
     // FrameXML, even when the new strip moves under the held trigger.
-    const bool menuPress = directWristMenu() && menuInput.sample(
+    const bool pairedRight=wrist_.paired() && wrist_.shown.hand[1].deck.derived;
+    WristLayout::Button key{};
+    if (pairedRight && menuTaken && !anyHeld && !offGrip && focused && inWorld) {
+        if (wrist_.hover==WristLayout::Map) key.kind=WristLayout::Map;
+        else if (wrist_.hot>=0 && wrist_.hot<14 && wrist_.hover!=WristLayout::None)
+            key=wrist_.shown.buttons[wrist_.hot];
+    }
+    const bool menuPress = pairedRight ? menuInput.pairedSample(key,in.menuRay?offTrigger:in.fingerDown,
+                                                   in.fingerOnMenu,wrist_.shown.target) :
+        directWristMenu() && menuInput.sample(
         wrist_.menuVisible() && wrist_.hover == WristLayout::Menu && !wrist_.blocked &&
             !anyHeld && !offGrip && focused && inWorld,
         in.menuRay ? offTrigger : in.fingerDown, in.fingerOnMenu, wrist_.shown.menuPixel);
@@ -1142,11 +1164,14 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     int nearRow = 0;
     float nearMm = 12.0f;
     glm::vec2 nearUv(0.0f);
+    WristLayout::Button leftKey{};
+    const bool pairedLeft=wrist_.paired() && wrist_.shown.hand[0].deck.derived;
     if (menuTaken) {
         surface = in.menuRay ? "menu by the other ray" : "menu by the finger";
         onPanel = true;
         at = switching || swallowed ? in.mouseAt : in.menuRay ? rayAt : fingerAt;
         if (wrist_.active && wrist_.hover == WristLayout::None) at = in.mouseAt;
+        if (pairedRight && key.kind!=WristLayout::Native && key.kind!=WristLayout::Menu) at=in.mouseAt;
         in.beamLength = in.menuRay ? menuDistance : 0.0f;
     } else if (focused && inWorld && windowWidth > 0 && windowHeight > 0) {
         const glm::vec2 window(static_cast<float>(windowWidth), static_cast<float>(windowHeight));
@@ -1178,7 +1203,31 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                     nearUv = uv;
                 }
             }
-            if (hit && distance < nearest) {
+            if (hit && distance < nearest && pairedLeft) {
+                const auto& view=wrist_.shown;
+                if (which==1) {
+                    if (glm::distance(uv,glm::vec2(.5f))>=.49f) continue;
+                    leftKey.kind=WristLayout::Player;
+                    nearest=in.beamLength=distance;
+                    onPanel=true;
+                    at=in.mouseAt;
+                    surface="player medallion";
+                } else {
+                    const int row=uv.y>=.5f;
+                    if (uv.x>=695.f/806.f) {
+                        const auto& r=view.arrow[row];
+                        leftKey={WristLayout::Native,row?"ActionBarDownButton":"ActionBarUpButton",
+                                 glm::vec2(r)+glm::vec2(r.z,r.w)*.5f};
+                        take(distance,r,handPanelWindow_,{.5f,.5f});
+                        surface="page";
+                    } else {
+                        actionRow=row+1;
+                        const int col=glm::clamp(int(uv.x*(806.f*6.f/695.f)),0,5);
+                        take(distance,actionGrid_.cells[6*row+col],handPanelWindow_,{.5f,.5f});
+                        surface=row?"paired 7-12":"paired 1-6";
+                    }
+                }
+            } else if (hit && distance < nearest) {
                 actionRow = actions ? static_cast<int>(which) + 1 : 0;
                 if (actionRows_.active) {
                     take(distance, actionRows_.row[which].source, handPanelWindow_, uv);
@@ -1249,7 +1298,9 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         }
     }
 
-    if (!onPanel || windowHit >= 0 || moving) actionRow = 0;
+    if (!onPanel || windowHit >= 0 || moving) { actionRow = 0; leftKey={}; }
+    if (anyHeld || !focused || !inWorld) leftKey={};
+    const bool leftTaken=wrist_.leftInput.pairedSample(leftKey,trigger,false,0);
     if (in.pinned && anyHeld && onPanel) {
         // Some twenty pixels of the window: more than a hand shakes on the
         // small wrist panel, less than any drag that means it.
@@ -1268,7 +1319,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             LOG_WARNING("VR: pointer jumped from ", in.mouseAt.x, ",", in.mouseAt.y, " to ", at.x, ",", at.y,
                         " on the ", surface, anyHeld ? ", a button held" : "");
         }
-        if (moved < kSteadyWithin && wrist_.hover != WristLayout::Menu) at = in.mouseAt + (at - in.mouseAt) * 0.5f;
+        if (moved < kSteadyWithin && wrist_.hover != WristLayout::Menu && !wrist_.paired()) at = in.mouseAt + (at - in.mouseAt) * 0.5f;
         if (moved > 1.0f) {
             in.mouseAt = at;
             SDL_WarpMouseInWindow(window, at.x, at.y);
@@ -1464,6 +1515,11 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             result = "belt";
         }
     }
+    if (gripPressed && !menuTaken && !in.mouseHeld[1] && !result &&
+        (leftKey.kind!=WristLayout::None || leftTaken)) {
+        in.gripTaken=true;
+        result="wrist";
+    }
     if (gripPressed && !menuTaken && !in.mouseHeld[1] && !result) {
         // Not in the saddle, on a taxi or in a vehicle: no weapon is drawn
         // there, and the grip stays the right button.
@@ -1510,7 +1566,8 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         menuTaken ? (in.menuRay && offTrigger) || in.fingerDown : trigger && !moving && (barHit < 0 || in.mouseHeld[0]),
         menuTaken ? in.menuRay && offGrip : pointGrip && !in.gripTaken};
     for (size_t i = 0; i < std::size(kMouseButtons); ++i) {
-        const bool down = !switching && !swallowed && wanted[i] && (in.mouseHeld[i] || onPanel || tracked);
+        const bool down = !switching && !swallowed && !leftTaken &&
+            !(pairedRight && menuTaken && !anyHeld) && wanted[i] && (in.mouseHeld[i] || onPanel || tracked);
         if (down == in.mouseHeld[i]) continue;
         if (down && !in.mouseHeld[0] && !in.mouseHeld[1]) {
             in.steady = inWorld && !(onPanel && overUi);

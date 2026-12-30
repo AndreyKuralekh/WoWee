@@ -5623,9 +5623,17 @@ void Application::render() {
             });
 
 #ifdef WOWEE_VR
-            const bool wristClick = gameHandler && xr::directWristMenu() &&
-                xr::takeWristMenu(*gameHandler, engine->widgets(), overClientUi || engine->holdsMousePress() ||
-                    ImGui::IsMouseDown(0) || ImGui::IsMouseDown(1) || ImGui::IsMouseDown(2));
+            glm::vec2 wristAt{};
+            bool wristClick=false;
+            if (gameHandler && (xr::directWristMenu() || xr::pairedMeridian())) {
+                auto& state=xr::system().wristState();
+                const bool busy=overClientUi || engine->holdsMousePress() ||
+                    ImGui::IsMouseDown(0) || ImGui::IsMouseDown(1) || ImGui::IsMouseDown(2);
+                wristClick=xr::takeWristMenu(*gameHandler,engine->widgets(),busy,targetPanel,wristAt,state.menuInput);
+                if (!wristClick)
+                    wristClick=xr::takeWristMenu(*gameHandler,engine->widgets(),busy,targetPanel,wristAt,state.leftInput);
+                else state.leftInput.consume(false);
+            }
 #endif
             // A click that never reaches the interface and a click whose
             // handler does nothing look the same from the chair. Said once a
@@ -5666,7 +5674,7 @@ void Application::render() {
                 if (wristClick) {
                     // Only a completed gesture reaches FrameXML. Deliver both
                     // edges at the validated widget, without a world mouse event.
-                    const auto at = xr::system().wristState().menuInput.at;
+                    const auto at = wristAt;
                     mouseX = at.x;
                     mouseY = at.y;
                     engine->dispatchMouse(mouseX, mouseY, io.DisplaySize.y, {true, false, false});
@@ -6017,7 +6025,7 @@ void Application::render() {
                     if (xr::wristPreview() && gameHandler && gameHandler->isInWorld() && renderer->getMinimap()) {
                         xr::drawWrist(*gameHandler, widgets.get(minimapWidgetId_), widgets.get(portraitWidgetId_),
                                       widgets.get(menuButtons[8].id), widgets, menuBar, renderer->getMinimap()->isSquareShape(),
-                                      envFlagEnabled("WOWEE_VR_TARGET_PROBE"));
+                                      envFlagEnabled("WOWEE_VR_TARGET_PROBE"), targetPanel.canInspect);
                     }
                     // The slot its key casts, as the number keys find it.
                     if (uiManager) {

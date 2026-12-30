@@ -58,22 +58,45 @@ struct TargetTrial {
     }
 
     void sendInput() {
+        auto& pair=system().wristState();
+        // Only the explicitly enabled, isolated simulator trial sets elapsed.
+        // Exercise the very same local press/release ownership as XR input.
+        if (!aimed && !phase && elapsed>0 && !finished && system().fakeHeadset() && pair.paired()) {
+            static unsigned trial=0;
+            constexpr double times[]={4.8,5.5,11.5,13.4,17.7,18.4};
+            if (trial<6 && elapsed>=times[trial]) {
+                auto& input=trial<2?pair.leftInput:pair.menuInput;
+                const auto key=trial<2?WristLayout::Button{WristLayout::Player}:
+                    pair.shown.buttons[trial<4?8:7];
+                if (key.kind==WristLayout::Inspect && !pair.shown.target) return;
+                if (input.pairedSample(key,!input.held,false,pair.shown.target) && !input.held) ++trial;
+                return;
+            }
+        }
         if (!aimed && !phase) return;
         auto& io = ImGui::GetIO();
         // Replay the observed 61-pixel displacement. The actual details
         // command still uses normal ImGui mouse input.
         const bool wrist = directWristMenu() && !paging && (step==0 || step==2);
-        if (wrist) {
+        const bool pageKey=paging && pair.paired();
+        if (pageKey) {
+            const int r=pageStep<2?0:1;
+            const auto& rect=pair.shown.arrow[r];
+            const WristLayout::Button key{WristLayout::Native,r?"ActionBarDownButton":"ActionBarUpButton",
+                                         glm::vec2(rect)+glm::vec2(rect.z,rect.w)*.5f};
+            pair.leftInput.pairedSample(key,phase==1,false,0);
+        } else if (wrist) {
             auto& state = system().wristState();
             io.AddMousePosEvent(cursor.x,cursor.y-61.f);
-            state.menuInput.sample(aimed && !finished && state.menuVisible(),phase==1,
+            if (pair.paired()) state.menuInput.pairedSample(pair.shown.buttons[1],phase==1,false,0);
+            else state.menuInput.sample(aimed && !finished && state.menuVisible(),phase==1,
                                    false,state.shown.menuPixel);
         } else {
             io.AddMousePosEvent(cursor.x, cursor.y);
             if (phase == 1 && aimed && !finished) io.AddMouseButtonEvent(0, true);
         }
         if (phase == 2) {
-            if (!wrist) io.AddMouseButtonEvent(0, false);
+            if (!wrist && !pageKey) io.AddMouseButtonEvent(0, false);
             if (paging) {
                 LOG_INFO("VR paging trial: release step=", pageStep, " x=", cursor.x, " y=", cursor.y);
                 ++pageStep;

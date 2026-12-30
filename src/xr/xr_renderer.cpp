@@ -1258,7 +1258,14 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
     const auto& from = cuff && !direct ? view.view : view.fromTracking;
     if (direct && cuff->drawPrimary) {
         auto& vr = xr::system();
-        vr.wristState().projections[eye].capture(view.projection,from,cuff->model,view.view,
+        auto reference=cuff->model;
+        if (xr::pairedMeridian()) {
+            // MeridianProjection samples +59 mm along local Y. Align that
+            // diagnostic basis with the tilted disk of the paired asset.
+            reference=glm::translate(reference,glm::vec3(.058f,0,0));
+            reference=glm::rotate(reference,glm::radians(-25.f),glm::vec3(1,0,0));
+        }
+        vr.wristState().projections[eye].capture(view.projection,from,reference,view.view,
             vr.handsInWorld().trackingToWorld,glm::vec2(vrEyes_->extent.width,vrEyes_->extent.height));
     }
     if (secondaryOnly) {
@@ -1429,8 +1436,13 @@ void Renderer::vrRenderEyes() {
                               state.active && state.shown.meridian && state.shown.open);
             if (state.mount.valid) {
                 cuff.model = direct ? state.mount.model : world * state.mount.model;
+                if (xr::pairedMeridian() && vr.leftRailsWanted() && vrEyes_->hands.railsReady()) {
+                    state.pair[1].place(cuff.model,false,eye,forward,state.shown.hand[1].open);
+                    state.mount.open=state.pair[1].open;
+                    state.mount.sheet=state.pair[1].deck;
+                }
                 cuff.levels = {};
-                vrEyes_->cuffVisible = true;
+                vrEyes_->cuffVisible = !xr::pairedMeridian() || state.pair[1].deck.derived;
             }
         }
         if (!state.mount.valid) state.stability = {};
@@ -1444,6 +1456,14 @@ void Renderer::vrRenderEyes() {
                 const auto axis = glm::inverse(glm::mat3(world))*arm;
                 if (state.rails.place(state.railAnchor,axis)) {
                     cuff.rails = state.rails.model;
+                    if (xr::pairedMeridian()) {
+                        const auto camera=glm::inverse(vrEyes_->views.center.fromTracking);
+                        cuff.rails[0] *= -1.f;
+                        cuff.rails[2] *= -1.f;
+                        state.pair[0].place(cuff.rails,true,glm::vec3(camera[3]),-glm::normalize(glm::vec3(camera[2])),
+                                            state.shown.hand[0].open);
+                        state.rails.sheet=state.pair[0].deck;
+                    }
                     cuff.drawRails = vrEyes_->cuffVisible = true;
                 }
             }

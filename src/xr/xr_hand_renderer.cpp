@@ -364,14 +364,15 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
         std::vector<uint32_t> shell, stopper, seal;
         Glb glb;
         const size_t first = indices.size();
-        const std::string file = asset ? std::string("assets/vr/")+asset+".glb" :
+        const bool paired = pairedMeridian() && !asset;
+        const std::string file = paired ? (left ? "assets/vr/PairLeft.glb" : "assets/vr/PairRight.glb") : asset ? std::string("assets/vr/")+asset+".glb" :
             left ? "assets/vr/left-rails.glb" : meridian ? "assets/vr/meridian.glb" : "assets/vr/northstar.glb";
         if (!glb.load(file.c_str())) return false;
         try {
             const auto& doc = glb.json();
             const auto& primitives = doc.at("meshes").at(0).at("primitives");
-            if (primitives.size() != (bottle || (meridian && !left && !asset) ? 8u : 7u) || doc.at("nodes").size() != 1) return false;
-            if (meridian && doc.at("nodes").at(0).value("name","") != (asset ? asset : left ? "LeftRails401" : "Meridian401")) return false;
+            if (primitives.size() != (paired ? (left ? 13u : 14u) : bottle || (meridian && !left && !asset) ? 8u : 7u) || doc.at("nodes").size() != 1) return false;
+            if (meridian && doc.at("nodes").at(0).value("name","") != (paired ? (left ? "PairLeft" : "PairRight") : asset ? asset : left ? "LeftRails401" : "Meridian401")) return false;
             unsigned gauges = 0;
             for (const auto& primitive : primitives) {
                 if (primitive.value("mode", 4) != 4) return false;
@@ -424,7 +425,7 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
                 store(bottle->seal,seal);
                 return true;
             }
-            if (gauges != (meridian ? 0u : 3u) || indices.size()-first != (asset ? triangles : left ? 4864u : meridian ? 3960u : 2788u)*3) return false;
+            if (gauges != (meridian ? 0u : 3u) || indices.size()-first != (paired ? 6360u : asset ? triangles : left ? 4864u : meridian ? 3960u : 2788u)*3) return false;
             if (meridian && !asset) LOG_INFO(left ? "VR rails: geometry loaded, triangles=" : "VR Meridian: geometry loaded, triangles=", (indices.size()-first)/3);
         } catch (const nlohmann::json::exception&) {
             return false;

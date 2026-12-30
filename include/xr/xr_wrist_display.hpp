@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xr/xr_system.hpp"
+#include "xr/xr_paired_display.hpp"
 #include "core/logger.hpp"
 #include "game/game_handler.hpp"
 #include "game/entity.hpp"
@@ -12,8 +13,9 @@ namespace wowee::xr {
 
 // Validate against the live FrameXML tree at the wrist's own pixel, even
 // if SDL has moved the desktop cursor away from the virtual pointer.
-inline bool takeWristMenu(game::GameHandler& game, ui::WidgetTree& tree, bool busy) {
-    auto& input = system().wristState().menuInput;
+inline bool takeWristMenu(game::GameHandler& game, ui::WidgetTree& tree, bool busy,
+                          combat::TargetPanel& target, glm::vec2& at, WristMenuInput& input) {
+    auto& state=system().wristState();
     using Edge = WristMenuInput::Edge;
     const auto edge = input.edge;
     if (edge == Edge::None) return false;
@@ -21,23 +23,39 @@ inline bool takeWristMenu(game::GameHandler& game, ui::WidgetTree& tree, bool bu
     const float scale = tree.uiScale();
     const auto hit = tree.hitTest(input.at.x/scale,(io.DisplaySize.y-input.at.y)/scale);
     const auto* widget = tree.get(hit);
-    const bool valid = !busy && game.isInWorld() && widget && widget->visible &&
-                       widget->enabled && widget->mouseEnabled && widget->name=="MainMenuMicroButton";
+    const auto kind=input.command.kind;
+    using W=WristLayout;
+    const bool custom=kind!=W::None && kind!=W::Menu && kind!=W::Native;
+    const bool available=kind!=W::Inspect ||
+        (target.canInspect && input.target && input.target==game.getTargetGuid());
+    const bool valid=!busy && game.isInWorld() && available &&
+        (kind==W::None || state.paired()) && (custom || (widget && widget->visible &&
+            widget->enabled && widget->mouseEnabled &&
+            widget->name==(input.command.name?input.command.name:"MainMenuMicroButton")));
+    at=input.at;
     const bool click = input.consume(valid);
     if (edge != Edge::Hold) {
-        LOG_INFO("VR wrist menu: id=", input.serial, " source=", input.finger ? "finger" : "ray",
+        LOG_INFO(kind==W::None || kind==W::Menu ? "VR wrist menu: id=" : "VR paired key: id=", input.serial, " source=", input.finger ? "finger" : "ray",
                  " edge=", edge == Edge::Press ? "down" : "up",
                  " wrist=",input.at.x,",",input.at.y," imgui=",io.MousePos.x,",",io.MousePos.y,
                  " hit=",hit," busy=",busy," cancelled=",input.cancelled," click=",click,
-                 " guid=",game.getTargetGuid());
+                 " guid=",game.getTargetGuid()," cmd=",int(kind)," name=",input.command.name?input.command.name:"-");
     }
-    return click;
+    if (!click || !custom) return click;
+    if (kind==W::Chat) game.runInterfaceCommand("GameMenuFrame:Hide() ChatFrame_OpenChat(\"\")");
+    if (kind==W::Inspect) target.selection.details=target.selection.details?0:input.target;
+    if (kind==W::Bags) state.bags=!state.bags;
+    if (kind==W::Player) state.showPlayer=!state.showPlayer;
+    if (kind==W::Map) state.showMap=!state.showMap;
+    LOG_INFO("VR paired command: kind=",int(kind)," details=",target.selection.details,
+             " player=",state.showPlayer," map=",state.showMap," bags=",state.bags);
+    return false;
 }
 
 // Render just the trim and live gauges. The map (including markers), portrait
 // and legacy strip are copied underneath from this frame's actual interface.
 inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::Widget* face,
-                      const ui::Widget* menu, const ui::WidgetTree& tree, glm::vec4 bar, bool square, bool probe) {
+                      const ui::Widget* menu, const ui::WidgetTree& tree, glm::vec4 bar, bool square, bool probe, bool inspect) {
     auto& vr = system();
     auto& state = vr.wristState();
     state.stage = "menu_missing";
@@ -72,7 +90,11 @@ inline void drawWrist(game::GameHandler& game, const ui::Widget* map, const ui::
     if (!layout.clip(bar,{ImGui::GetIO().DisplaySize.x,h})) return;
     layout.menuPixel = {(menu->left + menu->rectW * 0.5f) * scale,
                         h - (menu->bottom + (menu->rectH - 18) * 0.5f) * scale};
-    if (probe && vr.fakeHeadset()) {
+    if (pairedMeridian() && vr.leftRailsWanted() && (state.pair[0].deck.derived || state.pair[1].deck.derived)) {
+        drawPaired(game,*self,tree,map,face,inspect,square,pic,box,covered);
+        return;
+    }
+    if (probe && vr.fakeHeadset() && !pairedMeridian()) {
         static const double start = ImGui::GetTime();
         const double t = ImGui::GetTime() - start;
         layout.strip = t >= 5 && t < 9;

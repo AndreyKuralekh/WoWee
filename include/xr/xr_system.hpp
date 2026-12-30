@@ -227,6 +227,7 @@ public:
     bool leftRailsWanted() const {
         return leftRailsMode() && handPanels_ && actionRows_.active && rightHandPoints() && standardWristScale();
     }
+    const ActionGrid& wristGrid() const { return actionGrid_; }
     WristState& wristState() { return wrist_; }
     void setWristPicture(const ImDrawList& list, const WristPicture& picture, VkDescriptorSet atlas);
     void setHeadPicture(const ImDrawList& list, float width, float height, VkDescriptorSet texture);

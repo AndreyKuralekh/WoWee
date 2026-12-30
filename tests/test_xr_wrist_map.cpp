@@ -187,7 +187,42 @@ static void testMeridian() {
     assert(!mount.valid && !mount.open);
 }
 
+static void testPair() {
+    using namespace wowee::xr;
+    using W=WristLayout;
+    for (bool left : {true,false}) {
+        glm::mat4 model(1.f);
+        model[3].x=left?.090f:.070f;
+        PairPose pose;
+        pose.place(model,left,{0,.4f,0},{0,-1,0},false);
+        assert(pose.open && glm::length(glm::vec3(model[3]))<1.e-6f);
+        assert(std::abs(glm::dot(pose.deck.back,pose.dial.back)-.90630779f)<1.e-6f);
+        assert(std::abs(pose.dial.centre.x-.058f)<1.e-6f);
+        assert(std::abs(pose.deck.centre.x-.17853f)<1.e-6f);
+    }
+    for (int i=0;i<14;++i) {
+        const float x=i%7 ? (111+(i%7-.5f)*695/6)/806 : .06f;
+        assert(W::cell({x,i<7?.25f:.75f})==i);
+    }
+    assert(W::cell({1,.5f})==-1 && W::cell({.1f,-.01f})==-1);
+    WristMenuInput input;
+    W::Button target{W::Inspect};
+    assert(!input.pairedSample(target,true,false,0));
+    assert(input.pairedSample(target,true,false,101));
+    assert(!input.consume(true));
+    assert(input.pairedSample(target,false,false,102));
+    assert(!input.consume(true));
+    assert(input.pairedSample(target,true,false,101));
+    assert(input.pairedSample(target,false,false,101));
+    assert(input.consume(true) && !input.consume(true));
+    assert(input.pairedSample(target,true,false,101));
+    assert(input.pairedSample({W::Chat},false,false,101));
+    assert(!input.consume(true));
+    std::cout<<"Paired dials, 14 commands, changed target and drag cancellation passed\n";
+}
+
 static void testMenuInput() {
+    testPair();
     using namespace wowee::xr;
     WristMenuInput input;
     const glm::vec2 pos(1297,991);

@@ -29,6 +29,15 @@ inline std::string_view meridianVariant() {
 inline bool meridianM1() { return meridianVariant() == "meridian-m1"; }
 inline bool meridianMode() { return !meridianVariant().empty(); }
 
+inline uint32_t wristLayerBudget = 16; // Simulator. Replaced by runtime properties on Quest.
+inline bool pairedMeridian() {
+    static const bool requested = [] {
+        const auto* p = std::getenv("WOWEE_VR_PAIRED");
+        return p && std::string_view(p) == "1" && meridianM1();
+    }();
+    return requested && wristLayerBudget >= 15;
+}
+
 inline bool leftRailsMode() {
     static const bool active = [] {
         const auto* flag = std::getenv("WOWEE_VR_LEFT_RAILS");

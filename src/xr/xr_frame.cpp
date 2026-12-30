@@ -309,7 +309,7 @@ struct XrSystem::FrameData {
 
     // The sheet fixed to the head (setHeadPicture). Its swapchain is made the
     // first time something is drawn for it.
-    HeadPicture wrist{VkExtent2D{WristLayout::width, WristLayout::height}};
+    HeadPicture wrist{VkExtent2D{uint32_t(WristLayout::atlasW()), uint32_t(WristLayout::atlasH())}};
     WristPicture watch;
     WatchPose watchPoseShown;
     WatchCorrection watchCorrection;
@@ -734,6 +734,22 @@ bool XrSystem::panelCrop(const glm::vec4& r, const glm::vec2& window, XrRect2Di&
 // way round.
 bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrExtent2Df& size,
                              XrRect2Di& crop) const {
+    if (wrist_.paired() && which<4) {
+        const auto& mount=wrist_.shown.hand[which/2];
+        const bool dial=(which&1)!=0;
+        if (mount.deck.derived) {
+            if (!mount.open || !handPanels_ || !frame_ || (!fake_ && localSpace_==XR_NULL_HANDLE)) return false;
+            const auto& face=dial ? mount.dial : mount.deck;
+            const auto across=which<2 ? -face.along : face.along;
+            const auto q=glm::quat_cast(glm::mat3(across,glm::cross(face.back,across),face.back));
+            space=localSpace_;
+            pose={{q.x,q.y,q.z,q.w},{face.centre.x,face.centre.y,face.centre.z}};
+            size=dial ? XrExtent2Df{.064f,.064f} : XrExtent2Df{.16106f,.05702f};
+            crop=dial ? XrRect2Di{{0,which<2?0:320},{320,320}}
+                      : XrRect2Di{{336,which<2?16:336},{806,284}};
+            return true;
+        }
+    }
     if (!handPanels_ || !frame_ || which > 2 || handPanelWindow_.x <= 0.0f || handPanelWindow_.y <= 0.0f) return false;
     // Shared by submission and ray picking: no invisible target over the action bar.
     const bool split = which < 2 && actionRows_.active;
@@ -753,7 +769,7 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
     constexpr float kTargetWidth = 0.14f;
     constexpr float kGap = 0.01f;
     const glm::vec3 base(0.0f, 0.07f, 0.10f);
-    const bool watch = which == 2 && wrist_.active;
+    const bool watch = which == 2 && wrist_.active && !wrist_.paired();
     // Use the last submitted layout for input even while computing the
     // next display frame. The closed compass has no invisible buttons.
     if (watch && wrist_.shown.meridian && !wrist_.shown.open) return false;
@@ -871,6 +887,7 @@ void XrSystem::updateCrouch(float headDropMetres) {
 }
 
 void XrSystem::beginFrame() {
+    wrist_.pair[0] = wrist_.pair[1] = {};
     wrist_.stage = "no_ui";
     wrist_.sampleNs = 0;
     wrist_.late = {};
@@ -1094,8 +1111,7 @@ void XrSystem::beginFrame() {
         if (f.shouldRender && hands.handle != XR_NULL_HANDLE) acquireImage(hands);
     }
     if (wristPreview() && !f.watchRefused && handPanels_) {
-        if (!f.watchSheet.handle && !createColorSwapchain(session_, f.eyeFormat, WristLayout::width,
-                                                         WristLayout::height, f.watchSheet)) {
+        if (!f.watchSheet.handle && !createColorSwapchain(session_, f.eyeFormat, WristLayout::atlasW(), WristLayout::atlasH(), f.watchSheet)) {
             f.watchRefused = true;
             LOG_WARNING("VR wrist map: swapchain unavailable, keeping original strip");
         }
@@ -1209,6 +1225,11 @@ void XrSystem::recordFakePreview(VkCommandBuffer cmd, VkImage windowImage, VkExt
 bool XrSystem::liftedWindowAt(const glm::vec2& at, const glm::vec2& window) const {
     if (!frame_ || window.x <= 0.0f || window.y <= 0.0f) return false;
     const glm::vec2 p = at * (windowPixels_ / window);
+    for (int i=0;i<2;++i) if (wrist_.hidden[i]) {
+        const auto& r=i?wrist_.shown.mapRect:wrist_.shown.playerRect;
+        const auto q=at*(handPanelWindow_/window);
+        if (q.x>=r.x && q.x<r.x+r.z && q.y>=r.y && q.y<r.y+r.w) return true;
+    }
     for (uint32_t i = 0; i < 2; ++i) {
         const glm::vec4& r = windowRect_[i];
         if ((frame_->windowsLifted >> i & 1u) != 0 && p.x >= r.x && p.y >= r.y && p.x < r.x + r.z &&
@@ -1352,7 +1373,7 @@ void XrSystem::setWristPicture(const ImDrawList& list, const WristPicture& pictu
     if (!atlas || !frame_ || frame_->watchRefused || frame_->wrist.failed()) return;
     wrist_.stage = "awaiting_copy";
     frame_->watch = picture;
-    frame_->wrist.set(list, WristLayout::width, WristLayout::height, atlas);
+    frame_->wrist.set(list, WristLayout::atlasW(), WristLayout::atlasH(), atlas);
 }
 
 void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D extent) {
@@ -1360,7 +1381,7 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
     if (!ctx_ || !f.wrist.pending()) return;
     if (!fake_ && !f.watchSheet.acquired) { wrist_.stage = "sheet_not_acquired"; return; }
     wrist_.stage = "invalid_crop";
-    if (handPanelWindow_.x <= 0 || handPanelWindow_.y <= 0 || f.watch.count > 2) return;
+    if (handPanelWindow_.x <= 0 || handPanelWindow_.y <= 0 || f.watch.count > WristPicture::capacity) return;
     const auto format = plainFormat(fake_ ? ctx_->getSwapchainFormat() : f.eyeFormat);
     if (!f.wrist.image()) {
         VkFormatProperties src{}, dst{};
@@ -1373,7 +1394,7 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
             return;
         }
     }
-    VkImageBlit regions[2]{};
+    VkImageBlit regions[WristPicture::capacity]{};
     const glm::vec2 scale = glm::vec2(extent.width, extent.height) / handPanelWindow_;
     for (unsigned i = 0; i < f.watch.count; ++i) {
         auto& b = regions[i];
@@ -1384,6 +1405,8 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
         if (b.srcOffsets[0].x < 0 || b.srcOffsets[0].y < 0 || b.srcOffsets[1].x > int(extent.width) ||
             b.srcOffsets[1].y > int(extent.height) || b.srcOffsets[1].x <= b.srcOffsets[0].x ||
             b.srcOffsets[1].y <= b.srcOffsets[0].y) return;
+        if (!(d.x>=0 && d.y>=0 && d.z>=1 && d.w>=1 &&
+              d.x+d.z<=WristLayout::atlasW() && d.y+d.w<=WristLayout::atlasH())) return;
         b.dstOffsets[0] = {int(d.x), int(d.y), 0};
         b.dstOffsets[1] = {int(d.x + d.z), int(d.y + d.w), 1};
     }
@@ -1392,7 +1415,7 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
                         opaqueWatch() && !f.watch.layout.strip, f.watch.erase)) return;
     if (!fake_) {
         const auto image = f.watchSheet.images[f.watchSheet.imageIndex];
-        const auto copy = copyOf({{0, 0}, {WristLayout::width, WristLayout::height}});
+        const auto copy = copyOf({{0, 0}, {WristLayout::atlasW(), WristLayout::atlasH()}});
         transition(cmd, image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         vkCmdCopyImage(cmd, f.wrist.image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image,
                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
@@ -1476,6 +1499,7 @@ void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D 
     const bool drawnLarge = frame_ && std::exchange(frame_->interfaceDrawn, false);
     if (frame_) frame_->watchDrawn = false;
     wrist_.active = false;
+    wrist_.hidden[0]=wrist_.hidden[1]=false;
     if (frame_ && ctx_) {
         FrameData& f = *frame_;
         if (f.begun && f.shouldRender && f.eyesCopied == (1u << kEyeCount) - 1u) {
@@ -1635,6 +1659,18 @@ void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D 
     const VkImage target = f.panel.images[f.panel.imageIndex];
     transition(cmd, source, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     recordWrist(cmd, source, sourceExtent);
+    if (wrist_.paired() && f.worldShown && f.barsLifted) {
+        for (int i=0;i<2;++i) {
+            const auto& w=wrist_.shown;
+            const auto rect=i?w.mapRect:w.playerRect;
+            XrRect2Di cropped{};
+            if (w.hand[i].deck.derived && !(i?wrist_.showMap:wrist_.showPlayer) &&
+                panelCrop(rect,handPanelWindow_,cropped)) {
+                holes.push_back(cropped);
+                wrist_.hidden[i]=true;
+            }
+        }
+    }
     // Overwritten whole, so what the image held does not matter. The runtime
     // wants it back in COLOR_ATTACHMENT_OPTIMAL.
     transition(cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -1715,7 +1751,7 @@ void XrSystem::recordDump(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D w
     };
     // The panel keeps its alpha: where it is clear the world shows through.
     if (windowImage != VK_NULL_HANDLE) take(windowImage, windowExtent.width, windowExtent.height, "panel", false);
-    if (f.watchDrawn) take(f.wrist.image(), WristLayout::width, WristLayout::height, "wrist", false);
+    if (f.watchDrawn) take(f.wrist.image(), WristLayout::atlasW(), WristLayout::atlasH(), "wrist", false);
     if (f.headDrawn) take(f.head.image(), HeadPicture::kExtent.width, HeadPicture::kExtent.height, "head", false);
     if (world) {
         take(f.eyeSource[0], eyeWidth_, eyeHeight_, "left", true);
@@ -1733,6 +1769,7 @@ void XrSystem::finishDump(bool submitted) {
     const VkFormat format = ctx_->getSwapchainFormat();
     const bool blueFirst = format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_B8G8R8A8_SRGB;
 
+    std::vector<uint8_t> pairedSheet;
     for (const FrameData::DumpShot& shot : f.dumpShots) {
         void* mapped = nullptr;
         if (submitted && vmaMapMemory(allocator, shot.allocation, &mapped) == VK_SUCCESS) {
@@ -1740,6 +1777,52 @@ void XrSystem::finishDump(bool submitted) {
             std::vector<uint8_t> pixels(static_cast<const uint8_t*>(mapped),
                                         static_cast<const uint8_t*>(mapped) + bytes);
             vmaUnmapMemory(allocator, shot.allocation);
+            // The simulator has no OpenXR compositor. Save a separate preview
+            // using the submitted quad corners, independently for each eye.
+            if (fake_ && wrist_.paired() && std::string_view(shot.what)=="wrist") pairedSheet=pixels;
+            if (!pairedSheet.empty() && shot.opaque) {
+                auto preview=pixels;
+                const int eye=std::string_view(shot.what)=="right";
+                const auto& projection=wrist_.projections[eye].tracking;
+                for (unsigned i=0;i<4;++i) {
+                    XrSpace space{};
+                    XrPosef pose{};
+                    XrExtent2Df size{};
+                    XrRect2Di crop{};
+                    if (!wrist_.shown.hand[i/2].deck.derived || !handPanelQuad(i,space,pose,size,crop)) continue;
+                    auto q=pose.orientation;
+                    auto p=pose.position;
+                    const glm::quat turn(q.w,q.x,q.y,q.z);
+                    const auto clip=[&](float x,float y) {
+                        const auto point=glm::vec3(p.x,p.y,p.z)+turn*glm::vec3((x-.5f)*size.width,(.5f-y)*size.height,0);
+                        const auto v=projection*glm::vec4(point,1);
+                        return glm::vec3((v.x+v.w)*shot.width*.5f,(v.y+v.w)*shot.height*.5f,v.w);
+                    };
+                    const auto a=clip(0,0), b=clip(1,0), c=clip(0,1), d=clip(1,1);
+                    if (std::min({a.z,b.z,c.z,d.z})<=.01f) continue;
+                    const glm::mat3 inv=glm::inverse(glm::mat3(b-a,c-a,a));
+                    const auto lo=glm::min(glm::min(a/a.z,b/b.z),glm::min(c/c.z,d/d.z));
+                    const auto hi=glm::max(glm::max(a/a.z,b/b.z),glm::max(c/c.z,d/d.z));
+                    for (int y=std::max(0,int(lo.y));y<std::min(int(shot.height),int(hi.y)+1);++y)
+                        for (int x=std::max(0,int(lo.x));x<std::min(int(shot.width),int(hi.x)+1);++x) {
+                            const auto uv=inv*glm::vec3(x+.5f,y+.5f,1);
+                            if (!(uv.x>=0 && uv.y>=0 && uv.x<uv.z && uv.y<uv.z)) continue;
+                            const int sx=crop.offset.x+std::min(crop.extent.width-1,int(uv.x/uv.z*crop.extent.width));
+                            const int sy=crop.offset.y+std::min(crop.extent.height-1,int(uv.y/uv.z*crop.extent.height));
+                            const auto* src=&pairedSheet[4*(sy*WristLayout::atlasW()+sx)];
+                            if (src[3]>127) std::copy_n(src,4,&preview[4*(y*shot.width+x)]);
+                        }
+                }
+                for (size_t k=0;k<preview.size();k+=4) {
+                    if (blueFirst) std::swap(preview[k],preview[k+2]);
+                    preview[k+3]=255;
+                }
+                char file[64];
+                std::snprintf(file,sizeof(file),"vr-dump-%03d-pair-%s.png",f.dumpIndex,shot.what);
+                const auto path=(std::filesystem::path(f.dumpDir)/file).string();
+                if (!stbi_write_png(path.c_str(),shot.width,shot.height,4,preview.data(),shot.width*4))
+                    LOG_WARNING("VR: could not write ",path);
+            }
             char name[64];
             std::snprintf(name, sizeof(name), "vr-dump-%03d-%s.png", f.dumpIndex, shot.what);
             const std::string path = (std::filesystem::path(f.dumpDir) / name).string();
@@ -1912,9 +1995,12 @@ void XrSystem::endFrame(bool submitted) {
     }
     finishDump(submitted);
     if (fake_) {
-        if (meridianM1() && wrist_.active && wrist_.shown.meridian && wrist_.shown.open)
+        if (meridianM1() && wrist_.active && !wrist_.paired() && wrist_.shown.meridian && wrist_.shown.open)
             for (auto& eye : wrist_.projections)
                 eye.compare(f.watchPoseShown.centre,f.watchPoseShown.along,.166f);
+        if (wrist_.paired() && wrist_.shown.hand[1].open)
+            for (auto& eye:wrist_.projections)
+                eye.compare(wrist_.shown.hand[1].dial.centre,{},0);
         saveWatch(false, false, 0);
         f.begun = false;
         return;
@@ -1954,7 +2040,7 @@ void XrSystem::endFrame(bool submitted) {
     const bool showWorld = usable && f.eyesCopied == (1u << kEyeCount) - 1u;
     const bool showPanel = usable && f.panelCopied;
     const bool show = showWorld || showPanel;
-    const XrCompositionLayerBaseHeader* layers[14] = {};
+    const XrCompositionLayerBaseHeader* layers[15] = {};
     uint32_t layerCount = 0;
 
     std::array<XrCompositionLayerProjectionView, kEyeCount> projectionViews{};
@@ -2079,8 +2165,8 @@ void XrSystem::endFrame(bool submitted) {
     // panel's own image, so nothing is copied for them. Over the hands, since
     // they lie on the back of the wrist and are only shown while it faces the
     // eyes; the other hand passes under them.
-    XrCompositionLayerQuad handPanels[3]{};
-    for (uint32_t i = 0; i < 3; ++i) {
+    XrCompositionLayerQuad handPanels[4]{};
+    for (uint32_t i = 0; i < (wrist_.paired()?4u:3u); ++i) {
         XrCompositionLayerQuad& quad = handPanels[i];
         quad.type = XR_TYPE_COMPOSITION_LAYER_QUAD;
         if (!showWorld || !showPanel || !handPanelQuad(i, quad.space, quad.pose, quad.size, quad.subImage.imageRect)) {
@@ -2091,7 +2177,8 @@ void XrSystem::endFrame(bool submitted) {
         // The bars from where they were lifted to, the target frame from the
         // panel, which keeps it.
         const bool usesBars = i != 1 || actionRows_.active;
-        quad.subImage.swapchain = i == 2 && wrist_.active ? f.watchSheet.handle :
+        const bool useWatch=wrist_.paired()?wrist_.shown.hand[i/2].deck.derived:i==2 && wrist_.active;
+        quad.subImage.swapchain = useWatch ? f.watchSheet.handle :
                                    f.barsLifted && usesBars ? f.windowSheet.handle : f.panel.handle;
         layers[layerCount++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
@@ -2157,13 +2244,17 @@ void XrSystem::endFrame(bool submitted) {
             const float facing = glm::dot(face.back, glm::normalize(head - face.centre));
             wrist_.stage = located && facing < 0.15f ? "edge_on" : "quad_unavailable";
         }
-        if (meridianM1() && visible && wrist_.shown.meridian && handPanels[2].space == localSpace_) {
+        if (meridianM1() && visible && !wrist_.paired() && wrist_.shown.meridian && handPanels[2].space == localSpace_) {
             const auto& quad = handPanels[2];
             const auto& p = quad.pose.position;
             const auto& q = quad.pose.orientation;
             const auto axis = glm::quat(q.w,q.x,q.y,q.z)*glm::vec3(1,0,0);
             for (auto& eye : wrist_.projections)
                 eye.compare({p.x,p.y,p.z},axis,quad.size.width);
+        }
+        if (visible && wrist_.paired() && handPanels[3].space==localSpace_) {
+            const auto p=handPanels[3].pose.position;
+            for (auto& eye:wrist_.projections) eye.compare({p.x,p.y,p.z},{},0);
         }
         if (!sent && meridianM1()) wrist_.stability = {};
         saveWatch(visible, sent, duration);
