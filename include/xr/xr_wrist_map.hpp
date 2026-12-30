@@ -11,8 +11,22 @@ inline bool wristPreview() {
     return watchMode() != WatchMode::Off;
 }
 
-// One shared texture. Each wrist has a 320 px round crop and a separate
-// 806 x 284 deck. Both lie on the same face of the paired_export.py mesh.
+// Mesh dimensions in mm (paired_model.py), live crops in pixels. The left
+// page column is beside the dial, the right deck has seven equal columns.
+struct PairGrid {
+    static constexpr int width=133, height=40, start=98, px=6;
+    static constexpr int cols=7, icon=18*px, arrows=10*px;
+    static constexpr int w=width*px, h=height*px, row=h/2;
+    static constexpr int spell=(w-arrows)/6, key=w/cols;
+    static constexpr int x=336, top=(320-h)/2;
+    static_assert(key*cols==w && spell*6+arrows==w && x+w<=1152);
+    static int spellColumn(float u) {
+        // Six is the page column. Ray hits on the outside edge stay in it.
+        return std::clamp(int(u*w/spell),0,6);
+    }
+};
+
+// Dial and deck lie on the same face of the paired_export.py mesh.
 struct PairPose {
     static constexpr float height = .067f;
     WatchPose deck{}, dial{};
@@ -24,7 +38,7 @@ struct PairPose {
         model[3] = glm::vec4(wrist,1);
         const auto tilted = .90630779f*normal + sign*.42261826f*up;
         const auto surface = wrist + height*tilted;
-        deck = {surface+.17853f*axis,axis,tilted,true};
+        deck = {surface+((PairGrid::start+.5f*PairGrid::width)*.001f)*axis,axis,tilted,true};
         dial = {surface+.058f*axis,axis,tilted,true};
         const glm::vec3 v = eye-dial.centre;
         const float d = glm::length(v);
@@ -62,8 +76,7 @@ struct WristLayout {
     }
     static int cell(glm::vec2 uv) {
         if (!(uv.x>=0 && uv.x<1 && uv.y>=0 && uv.y<1)) return -1;
-        const float x=uv.x*806.f;
-        return (uv.y>=.5f ? 7 : 0) + (x<111 ? 0 : 1+std::min(5,int((x-111)*6/695)));
+        return (uv.y>=.5f ? 7 : 0) + std::min(6,int(uv.x*PairGrid::cols));
     }
     // The second view keeps all original buttons at their normal size.
     static constexpr int width = 830, height = 380, stripWidth = 750, stripHeight = 72;

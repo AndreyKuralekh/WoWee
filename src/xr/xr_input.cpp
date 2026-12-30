@@ -1214,7 +1214,8 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                     surface="player medallion";
                 } else {
                     const int row=uv.y>=.5f;
-                    if (uv.x>=695.f/806.f) {
+                    const int col=PairGrid::spellColumn(uv.x);
+                    if (col==6) {
                         const auto& r=view.arrow[row];
                         leftKey={WristLayout::Native,row?"ActionBarDownButton":"ActionBarUpButton",
                                  glm::vec2(r)+glm::vec2(r.z,r.w)*.5f};
@@ -1222,7 +1223,6 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                         surface="page";
                     } else {
                         actionRow=row+1;
-                        const int col=glm::clamp(int(uv.x*(806.f*6.f/695.f)),0,5);
                         take(distance,actionGrid_.cells[6*row+col],handPanelWindow_,{.5f,.5f});
                         surface=row?"paired 7-12":"paired 1-6";
                     }

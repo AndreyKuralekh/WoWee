@@ -202,7 +202,7 @@ static void testPair() {
         assert(std::abs(pose.dial.back.y-.90630779f)<1.e-6f);
         assert(std::abs(pose.dial.back.z-(left?.42261826f:-.42261826f))<1.e-6f);
         assert(std::abs(pose.dial.centre.x-.058f)<1.e-6f);
-        assert(std::abs(pose.deck.centre.x-.17853f)<1.e-6f);
+        assert(std::abs(pose.deck.centre.x-.1645f)<1.e-6f);
     }
     for (const float scale : {1.f,1.328125f,2.f}) {
         const auto frame=glm::vec4(-19,4,232,100)*scale;
@@ -213,9 +213,18 @@ static void testPair() {
         assert(W::playerCutout({},scale,{}).z==0);
     }
     for (int i=0;i<14;++i) {
-        const float x=i%7 ? (111+(i%7-.5f)*695/6)/806 : .06f;
+        const float x=(i%7+.5f)/7;
+        assert(PairGrid::spellColumn((i%7==6?128.f:(i%7+.5f)*20.5f)/133)==i%7);
         assert(W::cell({x,i<7?.25f:.75f})==i);
     }
+    static_assert(PairGrid::icon==18*PairGrid::px && PairGrid::arrows==10*PairGrid::px);
+    for (int x=0;x<PairGrid::w;++x) {
+        const float u=(x+.5f)/PairGrid::w;
+        assert(PairGrid::spellColumn(u)==std::min(6,x/123));
+        assert(W::cell({u,.499f})==x/114);
+        assert(W::cell({u,.5f})==7+x/114);
+    }
+    assert(PairGrid::spellColumn(123.f/133)==6 && PairGrid::spellColumn(1)==6);
     assert(W::cell({1,.5f})==-1 && W::cell({.1f,-.01f})==-1);
     WristMenuInput input;
     W::Button target{W::Inspect};

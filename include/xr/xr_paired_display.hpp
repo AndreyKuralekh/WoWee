@@ -163,39 +163,42 @@ inline void drawPaired(game::GameHandler& game, const game::Unit& self, const ui
     // A single physical page column. The number has no separate hit target.
     w.arrow[0]=grid.up;
     w.arrow[1]=grid.down;
+    using G=PairGrid;
+    constexpr float half=G::icon*.5f;
+    constexpr float pageX=G::x+6*G::spell+G::arrows*.5f;
+    auto frame=[&](float x,float y,ImU32 colour,bool hot=false) {
+        dl.AddRect({x-half-1,y-half-1},{x+half+1,y+half+1},colour,7,0,hot?6.f:3.f);
+    };
     for (int row=0;row<2;++row) {
-        const float y=16.f+row*142;
-        // Keep each occupied cell separate even when the page is sparse.
+        const float y=G::top+(row+.5f)*G::row;
         for (int i=0;i<6;++i) {
-            const float x=336.f+std::round(i*695.f/6);
+            const float x=G::x+(i+.5f)*G::spell;
             const auto& r=grid.cells[6*row+i];
             const int slot=ui::ActionBarPanel::actionSlotForPage(grid.page,row*6+i);
             if (slot>=0 && slot<int(game.getActionBar().size()) && !game.getActionBar()[slot].isEmpty())
-                copy(r,{x+4,y+17,108,108});
-            dl.AddRect({x+2,y+15},{x+113,y+127},gold,7,0,3);
+                copy(r,{std::round(x-half),y-half,G::icon,G::icon});
+            frame(x,y,gold);
         }
-        dl.AddRectFilled({1034,y+2},{1139,y+140},IM_COL32(26,65,80,255),9);
-        dl.AddRect({1034,y+2},{1139,y+140},gold,9,0,4);
+        constexpr float r=G::arrows*.5f-2;
+        dl.AddRectFilled({pageX-r,y-58},{pageX+r,y+58},IM_COL32(26,65,80,255),7);
+        dl.AddRect({pageX-r,y-58},{pageX+r,y+58},gold,7,0,3);
         const float s=row?1.f:-1.f;
-        dl.AddLine({1058,y+71},{1086,y+71+s*26},white,8);
-        dl.AddLine({1114,y+71},{1086,y+71+s*26},white,8);
+        for (float dx : {-16.f,16.f})
+            dl.AddLine({pageX+dx,y-5*s},{pageX,y+12*s},white,6);
     }
-    dl.AddCircleFilled({1086,158},31,ink);
-    dl.AddCircle({1086,158},30,gold,40,4);
-    text(1086,158,36,48,std::to_string(grid.page));
+    dl.AddCircleFilled({pageX,160},25,ink);
+    dl.AddCircle({pageX,160},24,gold,40,3);
+    text(pageX,160,32,40,std::to_string(grid.page));
     static combat::FrameRef widgets[]={{"CharacterMicroButton"},{"SpellbookMicroButton"},{"TalentMicroButton"},
         {"AchievementMicroButton"},{"QuestLogMicroButton"},{"SocialsMicroButton"},{"PVPMicroButton"},
         {"LFDMicroButton"},{"MainMenuMicroButton"},{"HelpMicroButton"},{"MainMenuBarBackpackButton"},
         {"CharacterBag0Slot"},{"CharacterBag1Slot"},{"CharacterBag2Slot"},{"CharacterBag3Slot"},{"KeyRingButton"}};
     constexpr int mainKeys[]={-1,8,10,0,1,2,3,-2,-3,4,5,6,7,9};
     constexpr int bagKeys[]={-1,8,10,11,12,13,14,-2,-3,15,4,5,7,9};
-    constexpr const char* labels[]={"Герой","Книга","Таланты","Успехи","Задания","Друзья","PvP","Группа","Меню",
-        "Помощь","Рюкзак","Сумка 1","Сумка 2","Сумка 3","Сумка 4","Ключи"};
     for (int i=0;i<14;++i) {
-        const int col=i%7, n=(w.bags?bagKeys:mainKeys)[i];
-        const float x=col?447.f+std::round((col-1)*695.f/6):336.f, y=336.f+142*(i/7);
+        const int n=(w.bags?bagKeys:mainKeys)[i];
+        const float x=G::x+(i%7+.5f)*G::key, y=320+G::top+(i/7+.5f)*G::row;
         auto& k=w.buttons[i];
-        const char* label=n>=0?labels[n]:n==-1?"Чат":n==-2?"Цель":w.bags?"Назад":"Сумки";
         bool icon=false;
         if (n<0) {
             k.kind=n==-1?W::Chat:n==-2?W::Inspect:W::Bags;
@@ -205,21 +208,39 @@ inline void drawPaired(game::GameHandler& game, const game::Unit& self, const ui
             k.at=glm::vec2(r)+.5f*glm::vec2(r.z,r.w);
             k.name=widgets[n].name;
             if (b->enabled && b->mouseEnabled) k.kind=n==8?W::Menu:W::Native;
-            if (n!=8) icon=copy(r,{x+19,y+15,76,76});
+            if (n!=8) icon=copy(r,{x-half,y-half,G::icon,G::icon});
         }
         const bool enabled=k.kind!=W::None && (k.kind!=W::Inspect || w.target);
         const bool hot=state.hot==i && enabled;
-        dl.AddRect({x+3,y+5},{x+108,y+137},!enabled?dim:hot?jade:gold,10,0,hot?7.f:3.f);
-        if (!icon) {
-            if (n==8) for (int line=0;line<3;++line) dl.AddLine({x+28,y+33+line*16},{x+83,y+33+line*16},jade,6);
-            else if (n==-2) { dl.AddCircle({x+55,y+53},30,gold,32,5);dl.AddCircleFilled({x+55,y+53},9,white); }
-            else if (n==-1) {
-                dl.AddRect({x+23,y+31},{x+89,y+72},white,9,0,5);
-                dl.AddLine({x+34,y+71},{x+31,y+85},white,6);
-                for (int j=0;j<3;++j) dl.AddCircleFilled({x+40+16*j,y+51},4,jade);
-            } else text(x+55,y+54,40,86,n==-3?(w.bags?"<":"+"): "—");
+        frame(x,y,!enabled?dim:hot?jade:gold,hot);
+        if (icon) continue;
+        const auto fg=enabled?white:dim, accent=enabled?jade:dim;
+        if (n==8) {
+            for (int j=-1;j<=1;++j) dl.AddLine({x-32,y+j*21},{x+32,y+j*21},accent,8);
+        } else if (n==-2) {
+            dl.AddCircle({x,y},29,enabled?gold:dim,32,5);
+            for (float s : {-1.f,1.f}) {
+                dl.AddLine({x+s*19,y},{x+s*40,y},fg,5);
+                dl.AddLine({x,y+s*19},{x,y+s*40},fg,5);
+            }
+            dl.AddCircleFilled({x,y},7,accent);
+        } else if (n==-1) {
+            dl.AddRect({x-37,y-31},{x+37,y+18},fg,10,0,5);
+            dl.AddTriangleFilled({x-24,y+16},{x-5,y+16},{x-26,y+35},fg);
+            for (int j=-1;j<=1;++j) dl.AddCircleFilled({x+j*18,y-6},5,accent);
+        } else if (n==-3 && !w.bags) {
+            // Bag clasp and handle distinguish the bank of slots from the backpack.
+            dl.AddRect({x-16,y-33},{x+16,y-18},fg,5,0,5);
+            dl.AddRect({x-34,y-18},{x+34,y+31},fg,8,0,5);
+            dl.AddLine({x-34,y+1},{x+34,y+1},fg,4);
+            dl.AddRectFilled({x-7,y-6},{x+7,y+9},accent,2);
+        } else if (n==-3) {
+            dl.AddLine({x-32,y},{x+33,y},accent,7);
+            for (float s : {-1.f,1.f}) dl.AddLine({x-32,y},{x-5,y+s*26},accent,7);
+        } else {
+            // Unavailable native slot, never turn it into a different command.
+            dl.AddLine({x-20,y},{x+20,y},dim,5);
         }
-        text(x+55,y+112,27,97,label,enabled?white:dim);
     }
     const auto first=dl.IdxBuffer.Size;
     dl.Flags &= ~ImDrawListFlags_AntiAliasedFill;

@@ -744,9 +744,10 @@ bool XrSystem::handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrEx
             const auto q=glm::quat_cast(glm::mat3(across,glm::cross(face.back,across),face.back));
             space=localSpace_;
             pose={{q.x,q.y,q.z,q.w},{face.centre.x,face.centre.y,face.centre.z}};
-            size=dial ? XrExtent2Df{.064f,.064f} : XrExtent2Df{.16106f,.05702f};
+            using G=PairGrid;
+            size=dial ? XrExtent2Df{.064f,.064f} : XrExtent2Df{G::width*.001f,G::height*.001f};
             crop=dial ? XrRect2Di{{0,which<2?0:320},{320,320}}
-                      : XrRect2Di{{336,which<2?16:336},{806,284}};
+                      : XrRect2Di{{G::x,G::top+(which<2?0:320)},{G::w,G::h}};
             return true;
         }
     }
