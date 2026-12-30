@@ -12,8 +12,9 @@ inline bool wristPreview() {
 }
 
 // One shared texture. Each wrist has a 320 px round crop and a separate
-// 806 x 284 deck. The two planes deliberately have different normals.
+// 806 x 284 deck. Both lie on the same face of the paired_export.py mesh.
 struct PairPose {
+    static constexpr float height = .067f;
     WatchPose deck{}, dial{};
     bool open = false;
     void place(glm::mat4& model, bool left, glm::vec3 eye, glm::vec3 forward, bool wasOpen) {
@@ -22,13 +23,14 @@ struct PairPose {
         const glm::vec3 wrist = glm::vec3(model[3]) - (left ? .090f : .070f)*axis;
         model[3] = glm::vec4(wrist,1);
         const auto tilted = .90630779f*normal + sign*.42261826f*up;
-        deck = {wrist+.17853f*axis+.067f*normal,axis,normal,true};
-        dial = {wrist+.058f*axis+.059f*tilted,axis,tilted,true};
+        const auto surface = wrist + height*tilted;
+        deck = {surface+.17853f*axis,axis,tilted,true};
+        dial = {surface+.058f*axis,axis,tilted,true};
         const glm::vec3 v = eye-dial.centre;
         const float d = glm::length(v);
         open = d>.01f && d<(wasOpen?.70f:.59f) && glm::dot(v,tilted)>d*(wasOpen?.27f:.46f)
                && -glm::dot(v,forward)>d*(wasOpen?.55f:.72f)
-               && glm::dot(eye-deck.centre,normal)>.025f;
+               && glm::dot(eye-deck.centre,tilted)>.025f;
     }
 };
 
@@ -46,6 +48,18 @@ struct WristLayout {
     PairPose hand[2]{};
     glm::vec4 playerRect{}, mapRect{}, arrow[2]{};
     uint64_t target = 0;
+    // WotLK PlayerFrameFlash spans x=13..255 in a 232-unit PlayerFrame.
+    // Include that overhang even between flashes, plus a small filtering margin.
+    // Stop at the adjacent target when the user opens target details.
+    static glm::vec4 playerCutout(glm::vec4 r, float scale, glm::vec4 targetBox) {
+        if (r.z<=1 || r.w<=1 || scale<=0) return {};
+        const float pad = 4*scale;
+        float right = r.x+r.z+23*scale+pad;
+        if (targetBox.z>0 && targetBox.x>=r.x+r.z &&
+            targetBox.y<r.y+r.w+pad && targetBox.y+targetBox.w>r.y-pad)
+            right = std::min(right,targetBox.x);
+        return {r.x-pad,r.y-pad,right-r.x+pad,r.w+2*pad};
+    }
     static int cell(glm::vec2 uv) {
         if (!(uv.x>=0 && uv.x<1 && uv.y>=0 && uv.y<1)) return -1;
         const float x=uv.x*806.f;

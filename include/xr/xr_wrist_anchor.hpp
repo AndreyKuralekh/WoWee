@@ -267,8 +267,8 @@ struct MeridianProjection {
 
     void capture(const glm::mat4& projection, const glm::mat4& view,
                  const glm::mat4& model, const glm::mat4& worldView,
-                 const glm::mat4& world, glm::vec2 extent) {
-        const glm::vec4 hub(0,.059f,0,1);
+                 const glm::mat4& world, glm::vec2 extent, float height=.059f) {
+        const glm::vec4 hub(0,height,0,1);
         tracking = projection*view;
         drawn = (projection*(view*model))*hub;
         legacy = (projection*(worldView*(world*model)))*hub;

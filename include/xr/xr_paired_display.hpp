@@ -57,7 +57,12 @@ inline void drawPaired(game::GameHandler& game, const game::Unit& self, const ui
     const bool portrait=!covered(face,"PlayerFrame") && face->externalTexture &&
                          copy(inset(box(face),.09f),{84,45,152,152});
     const bool liveMap=!covered(map,"MinimapCluster") && copy(inset(box(map),square?0.f:.04f),{4,324,312,312});
-    if (auto* frame=player.get(tree); portrait && frame && frame->visible) w.playerRect=box(frame);
+    if (auto* frame=player.get(tree); portrait && frame && frame->visible) {
+        static combat::FrameRef target{"TargetFrame"};
+        const auto* next=target.get(tree);
+        w.playerRect=W::playerCutout(box(frame),tree.uiScale(),
+                                     next && next->visible ? box(next) : glm::vec4{});
+    }
     if (auto* frame=cluster.get(tree); liveMap && frame && frame->visible) w.mapRect=box(frame);
     if (!portrait) text(160,115,34,150,"Игрок");
     if (!liveMap) text(160,480,36,220,"Карта");

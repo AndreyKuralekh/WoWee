@@ -196,9 +196,21 @@ static void testPair() {
         PairPose pose;
         pose.place(model,left,{0,.4f,0},{0,-1,0},false);
         assert(pose.open && glm::length(glm::vec3(model[3]))<1.e-6f);
-        assert(std::abs(glm::dot(pose.deck.back,pose.dial.back)-.90630779f)<1.e-6f);
+        assert(glm::length(pose.deck.back-pose.dial.back)<1.e-6f);
+        assert(std::abs(glm::dot(pose.deck.centre-pose.dial.centre,pose.dial.back))<1.e-6f);
+        assert(std::abs(glm::dot(pose.dial.centre,pose.dial.back)-.067f)<1.e-6f);
+        assert(std::abs(pose.dial.back.y-.90630779f)<1.e-6f);
+        assert(std::abs(pose.dial.back.z-(left?.42261826f:-.42261826f))<1.e-6f);
         assert(std::abs(pose.dial.centre.x-.058f)<1.e-6f);
         assert(std::abs(pose.deck.centre.x-.17853f)<1.e-6f);
+    }
+    for (const float scale : {1.f,1.328125f,2.f}) {
+        const auto frame=glm::vec4(-19,4,232,100)*scale;
+        const auto crop=W::playerCutout(frame,scale,{});
+        assert(crop.x<=0 && crop.y<=0 && crop.x+crop.z>236*scale);
+        const auto near=W::playerCutout(frame,scale,glm::vec4(228,4,232,100)*scale);
+        assert(near.x+near.z==228*scale);
+        assert(W::playerCutout({},scale,{}).z==0);
     }
     for (int i=0;i<14;++i) {
         const float x=i%7 ? (111+(i%7-.5f)*695/6)/806 : .06f;

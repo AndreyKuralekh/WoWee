@@ -1260,13 +1260,13 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
         auto& vr = xr::system();
         auto reference=cuff->model;
         if (xr::pairedMeridian()) {
-            // MeridianProjection samples +59 mm along local Y. Align that
-            // diagnostic basis with the tilted disk of the paired asset.
+            // Measure the centre of the right dial in the paired asset's local basis.
             reference=glm::translate(reference,glm::vec3(.058f,0,0));
             reference=glm::rotate(reference,glm::radians(-25.f),glm::vec3(1,0,0));
         }
         vr.wristState().projections[eye].capture(view.projection,from,reference,view.view,
-            vr.handsInWorld().trackingToWorld,glm::vec2(vrEyes_->extent.width,vrEyes_->extent.height));
+            vr.handsInWorld().trackingToWorld,glm::vec2(vrEyes_->extent.width,vrEyes_->extent.height),
+            xr::pairedMeridian() ? xr::PairPose::height : .059f);
     }
     if (secondaryOnly) {
         const VkCommandBuffer hands =
