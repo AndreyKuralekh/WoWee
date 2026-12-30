@@ -1593,7 +1593,8 @@ void Renderer::vrRenderEyes() {
             vrEyes_->hands.prepareFlasks(frame,cuff);
             if (!vrEyes_->beltLogged) {
                 LOG_INFO("VR belt: fitting=",high ? "high" : "buckle"," drop_mm=",height,
-                         " forward_mm=",reach," draw=3 practice=",int(!realUse));
+                         " forward_mm=",reach," draw=3 practice=",int(!realUse),
+                         " grip_mm=",belt.entryRadius()*1000.f," leave_mm=",belt.leave*1000.f);
                 if (tracked.fake && belt.owner>=0) LOG_INFO("VR belt: grip probe hand=",belt.owner);
                 vrEyes_->beltLogged = true;
             }

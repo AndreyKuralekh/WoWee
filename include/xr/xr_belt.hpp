@@ -30,7 +30,14 @@ struct BeltFit {
     // The palm locates the loop. The wrist drives both the rendered bottle and the sip.
     int64_t takenAt = 0, drankAt = 0;
     float distance = 0, tilt = 0, inward = 0;
-    static constexpr float enter = .058f, leave = .077f;
+    static constexpr float leave = .077f;
+    static float entryRadius() {
+        static const float radius=[] {
+            const auto* value=std::getenv("WOWEE_VR_BELT_GRIP_MM");
+            return value && std::string_view(value)=="58" ? .058f : .075f;
+        }();
+        return radius;
+    }
     glm::vec3 forward{0,0,-1};
     bool shown = false, initialized = false;
     bool down[2]{true,true}, swallow[2]{};
@@ -147,7 +154,8 @@ struct BeltFit {
             for (int i=0;i<2;++i) {
                 const auto delta = glm::vec3(hand.pose[3]-resting[i][3]);
                 const float range = glm::length(delta);
-                if (range > (i==previous ? leave : enter)) continue;
+                // Allow one micrometre for float rounding when subtracting XR poses.
+                if (range > (i==previous ? leave : entryRadius())+1e-6f) continue;
                 nearSlot[h] = i;
                 if (edge) {
                     slot = i;

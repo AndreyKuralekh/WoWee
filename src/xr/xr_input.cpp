@@ -1361,7 +1361,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         for (int h=0;h<2;++h) {
             if (!hands[h].grip || fit.down[h] || !hands[h].valid) continue;
             const auto dist = [&](int i) {
-                return int(1000*glm::distance(glm::vec3(hands[h].pose[3]),glm::vec3(fit.resting[i][3])));
+                return 1000.f*glm::distance(glm::vec3(hands[h].pose[3]),glm::vec3(fit.resting[i][3]));
             };
             LOG_INFO("VR belt: squeeze hand=",h," mana_mm=",dist(0)," life_mm=",dist(1),
                      " blocked=",hands[h].blocked);

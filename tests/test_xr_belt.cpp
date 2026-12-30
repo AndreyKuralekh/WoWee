@@ -47,7 +47,9 @@ static int replay(bool grace, bool dry) {
 }
 
 int main(int argc, char** argv) {
-    if (argc>1) return replay(std::string_view(argv[1])!="--legacy",std::string_view(argv[1])=="--live-dry");
+    const bool small=argc>1 && std::string_view(argv[1])=="--small";
+    if (argc>1 && !small) return replay(std::string_view(argv[1])!="--legacy",std::string_view(argv[1])=="--live-dry");
+    assert(BeltFit::entryRadius()==(small ? .058f : .075f));
     const glm::vec3 head(0), ahead(0,0,-1);
     for (bool high : {false,true}) for (int side : {0,1}) for (int slot : {0,1}) {
         BeltFit b;
@@ -149,13 +151,23 @@ int main(int argc, char** argv) {
         h.grip=false;
         assert(tick()==Event::Return && b.owner==-1 && !b.swallow[side]);
         h.pose=rest;
-        h.pose[3].x+=.070f;
-        h.grip=true;
-        assert(tick()==Event::None); // no previous hover
-        h.grip=false;
+        // Approach without a prior hover. Include the near misses seen in Quest.
+        for (float mm : {56.f,59.f,71.f,75.f,75.1f,76.f,93.f}) {
+            h.pose=rest;
+            h.pose[3].x+=.12f;
+            assert(tick()==Event::None && b.nearSlot[side]==-1);
+            h.pose=rest;
+            h.pose[3].x+=mm/1000.f;
+            h.grip=true;
+            const bool take=mm<=(small ? 58.f : 75.f);
+            assert(tick()==(take ? Event::Take : Event::None));
+            assert(b.owner==(take ? side : -1));
+            h.grip=false;
+            assert(tick()==(take ? Event::Return : Event::None));
+        }
         h.pose=rest;
         assert(tick()==Event::None && b.nearSlot[side]==slot);
-        h.pose[3].x+=.071f;
+        h.pose[3].x+=.076f;
         h.grip=true;
         assert(tick()==Event::Take);
         h.grip=false;
