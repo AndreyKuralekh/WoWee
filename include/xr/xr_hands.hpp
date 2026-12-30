@@ -66,6 +66,7 @@ public:
     bool beltReady() const { return cuffReady() && beltCount_[2]; }
     struct Cuff {
         bool showStock = false;
+        bool liveStock = false;
         glm::mat4 labels[2]{glm::mat4(1), glm::mat4(1)};
         glm::vec2 stock[2]{}; // count (-1 pending), rounded-up seconds
         glm::mat4 belt[3]{glm::mat4(1),glm::mat4(1),glm::mat4(1)};

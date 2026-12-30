@@ -32,10 +32,8 @@
 #include "xr/xr_glow.hpp"
 #include "xr/xr_hands.hpp"
 #include "xr/xr_belt.hpp"
-#include "xr/xr_belt_stock.hpp"
-#include "pipeline/asset_manager.hpp"
-#include "pipeline/dbc_loader.hpp"
-#include "pipeline/dbc_layout.hpp"
+#include "xr/xr_belt_inventory.hpp"
+#include "xr/xr_belt_use.hpp"
 #include "xr/xr_wrist_capture.hpp"
 #include "xr/xr_system.hpp"
 
@@ -49,29 +47,6 @@
 #include <utility>
 
 namespace wowee::rendering {
-
-static xr::BeltStock beltInventory(const game::GameHandler& game) {
-    const auto* layouts = pipeline::getActiveDBCLayout();
-    const auto* layout = layouts ? layouts->getLayout("Spell") : nullptr;
-    auto* assets = game.services().assetManager;
-    const auto dbc = assets ? assets->loadDBC("Spell.dbc") : nullptr;
-    if (!layout || !dbc || !dbc->isLoaded()) return {{},true};
-    uint32_t effect[3], power[3];
-    for (int i=0;i<3;++i) {
-        effect[i]=layout->field("Effect"+std::to_string(i));
-        power[i]=layout->field("EffectMiscValue"+std::to_string(i));
-        if (std::max(effect[i],power[i])>=dbc->getFieldCount()) return {{},true};
-    }
-    return xr::readBeltStock(game,[&](uint32_t spell) {
-        xr::BeltEffect e;
-        const auto row=dbc->findRecordById(spell);
-        if (row>=0) {
-            for (int i=0;i<3;++i)
-                e.add(dbc->getUInt32(row,effect[i]),dbc->getUInt32(row,power[i]));
-        }
-        return e;
-    });
-}
 
 // The eyes' near plane: nearer than the flat client's half a yard, since a head
 // gets closer to things. The water turns its depth copy into yards with it.
@@ -123,6 +98,7 @@ struct Renderer::VrEyes {
     bool cuffVisible = false;
     bool beltLogged = false;
     xr::BeltStock beltStock;
+    bool beltEligible[2]{};
     std::chrono::steady_clock::time_point stockRefresh{};
     float beltFacing = 0;
     bool cuffReported = false;
@@ -1540,6 +1516,9 @@ void Renderer::vrRenderEyes() {
             cuff.uncorked = belt.slot;
             cuff.remaining = belt.remaining();
             static const bool stockEnabled=core::envFlagEnabled("WOWEE_VR_BELT_STOCK",false);
+            const bool realUse=xr::beltUseEnabled() && !tracked.fake && !xr::system().fakeHeadset();
+            const bool preview=tracked.fake && core::envFlagEnabled("WOWEE_VR_BELT_USE_PREVIEW",false);
+            cuff.liveStock=realUse || preview;
             cuff.showStock = stockEnabled;
             if (stockEnabled) {
                 static const int percent=core::envIntClamped("WOWEE_VR_BELT_STOCK_PERCENT",80,80,100);
@@ -1554,21 +1533,32 @@ void Renderer::vrRenderEyes() {
                 const auto now=std::chrono::steady_clock::now();
                 auto& stock=vrEyes_->beltStock;
                 if (now>=vrEyes_->stockRefresh) {
-                    const auto next=beltInventory(*vrGameHandler_);
-                    if (vrEyes_->stockRefresh.time_since_epoch().count()==0 || next!=stock) {
+                    const auto next=xr::beltInventory(*vrGameHandler_);
+                    const bool changed=vrEyes_->stockRefresh.time_since_epoch().count()==0 || next!=stock;
+                    if (changed || cuff.liveStock) {
                         stock=next;
                         for (int i=0;i<2;++i) {
                             const auto& p=stock.slots[i];
+                            const auto stack=cuff.liveStock ? xr::findBeltStack(*vrGameHandler_,p) : xr::BeltStack{};
+                            if (!changed && vrEyes_->beltEligible[i]==bool(stack.guid)) continue;
+                            vrEyes_->beltEligible[i]=bool(stack.guid);
                             LOG_INFO("VR belt: inventory slot=",i," item=",p.item," spell=",p.spell,
                                      " count=",p.count," seconds=",p.seconds," category=",p.category," pending=",stock.pending,
-                                     " practice=1");
+                                     " practice=",int(!realUse));
+                            if (cuff.liveStock) {
+                                LOG_INFO("VR belt: eligibility slot=",i," bound=",int(stack.guid!=0),
+                                         " category_ms=",stack.durationMs," preview=",int(preview));
+                            }
                         }
                     }
                     vrEyes_->stockRefresh=now+std::chrono::milliseconds(100);
                 }
+                const int shared=realUse ? xr::beltUse().display(now) : 0;
                 for (int i=0;i<2;++i) {
                     const auto& p=stock.slots[i];
-                    cuff.stock[i]={!p.item && stock.pending ? -1.f : float(p.count), float(p.seconds)};
+                    const bool blocked=realUse && p.count && !vrEyes_->beltEligible[i];
+                    const float seconds=shared<0 || blocked ? -1.f : std::max(float(shared),float(p.seconds));
+                    cuff.stock[i]={!p.item && stock.pending ? -1.f : float(p.count), seconds};
                     const auto plate=glm::translate(belt.resting[i],glm::vec3(i ? -inset : inset,.065f,.008f));
                     const auto tilted=glm::rotate(plate,glm::radians(-65.f),glm::vec3(1,0,0));
                     cuff.labels[i]=glm::scale(tilted,glm::vec3(scale,scale,1.f));
@@ -1588,7 +1578,12 @@ void Renderer::vrRenderEyes() {
                     previous=cuff.remaining;
                     LOG_INFO("VR belt: glass probe remaining=",previous);
                 }
-                if (stockEnabled && core::envFlagEnabled("WOWEE_VR_BELT_STOCK_DEMO",false)) {
+                if (stockEnabled && preview) {
+                    // Only the display changes. Real stacks are read for diagnostics.
+                    const float state=t<4 ? -1.f : std::max(0.f,std::ceil(9.f-t));
+                    for (auto& label : cuff.stock) label.y=state;
+                    if (!vrEyes_->beltLogged) LOG_INFO("VR belt: use preview, no dispatch");
+                } else if (stockEnabled && core::envFlagEnabled("WOWEE_VR_BELT_STOCK_DEMO",false)) {
                     // Fake eyes only. Do not touch bag data, cooldowns or the cached snapshot.
                     cuff.stock[0]={12.f,t<7 ? std::ceil(7.f-t) : 0.f};
                     cuff.stock[1]=t<4 ? glm::vec2(0) : glm::vec2(5.f,std::ceil(std::max(0.f,15.f-t)));
@@ -1598,7 +1593,7 @@ void Renderer::vrRenderEyes() {
             vrEyes_->hands.prepareFlasks(frame,cuff);
             if (!vrEyes_->beltLogged) {
                 LOG_INFO("VR belt: fitting=",high ? "high" : "buckle"," drop_mm=",height,
-                         " forward_mm=",reach," draw=3 practice=1");
+                         " forward_mm=",reach," draw=3 practice=",int(!realUse));
                 if (tracked.fake && belt.owner>=0) LOG_INFO("VR belt: grip probe hand=",belt.owner);
                 vrEyes_->beltLogged = true;
             }

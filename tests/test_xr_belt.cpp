@@ -8,7 +8,7 @@ using Event = BeltFit::Event;
 
 // Read reconstructed wrist samples from tools/blender/replay_belt.py.
 // Each segment starts with a previously recorded successful pickup.
-static int replay(bool grace) {
+static int replay(bool grace, bool dry) {
     BeltFit fit;
     BeltHand hands[2]{};
     int id, prev=-1, side;
@@ -37,7 +37,9 @@ static int replay(bool grace) {
             for (int j=0;j<3;++j) if (!(std::cin >> (*v)[j])) return 2;
         for (int col=0;col<4;++col)
             for (int row=0;row<3;++row) if (!(std::cin >> h.wrist[col][row])) return 2;
-        if (fit.update(hands,eyes,ahead,ns,grace)==Event::Drink) ++drinks;
+        const auto event=fit.update(hands,eyes,ahead,ns,grace,dry);
+        if (dry && (fit.confirmed || fit.remaining()!=1.f || event==Event::Drink)) return 3;
+        if (event==(dry ? Event::Request : Event::Drink)) ++drinks;
     }
     if (prev<0) return 2;
     report();
@@ -45,7 +47,7 @@ static int replay(bool grace) {
 }
 
 int main(int argc, char** argv) {
-    if (argc>1) return replay(std::string_view(argv[1])!="--legacy");
+    if (argc>1) return replay(std::string_view(argv[1])!="--legacy",std::string_view(argv[1])=="--live-dry");
     const glm::vec3 head(0), ahead(0,0,-1);
     for (bool high : {false,true}) for (int side : {0,1}) for (int slot : {0,1}) {
         BeltFit b;
@@ -107,6 +109,14 @@ int main(int argc, char** argv) {
         assert(tick()==Event::None);
         const auto beforeGap = b;
         const auto beforeTime = t;
+        auto pending=b;
+        assert(pending.update(hands,head,ahead,t+100000000,true,true)==Event::None);
+        assert(pending.update(hands,head,ahead,t+166000000,true,true)==Event::Request);
+        assert(pending.update(hands,head,ahead,t+266000000,true,true)==Event::None);
+        assert(pending.attempted && !pending.confirmed && pending.remaining()==1.f);
+        pending.confirmDrink();
+        assert(pending.update(hands,head,ahead,t+366000000,true,true)==Event::None);
+        assert(pending.confirmed && pending.remaining()<1.f);
         for (int64_t gap : {150'000'000,180'000'000,181'910'000,190'104'000,250'000'000}) {
             b=beforeGap;
             t=beforeTime+gap;

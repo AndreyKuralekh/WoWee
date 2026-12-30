@@ -46,6 +46,9 @@ vec3 plaque(vec2 p) {
     vec3 base=vec3(.009,.008,.013)+tint*(.04+.03*p.y/23.);
     base=mix(base,vec3(.64,.36,.105),1.-smoothstep(.45-aa,.45+aa,abs(rim+1.6)));
     base+=tint*.24*(1.-smoothstep(.2,1.1,abs(p.y)))*(1.-smoothstep(17.,26.,q.x));
+    // Gold studs identify the live inventory belt, including when ready.
+    if (cuff.levels.w>1.5)
+        base=mix(base,vec3(1.,.68,.16),1.-smoothstep(3.-aa,3.+aa,abs(q.x-26.)+q.y));
     vec2 a=p-vec2(5,10.);
     float mark=min(stroke(a,vec2(-26,-2.8),vec2(-20,2.8)),stroke(a,vec2(-26,2.8),vec2(-20,-2.8)));
     float top=count<0 ? stroke(a,vec2(-11,0),vec2(2,0)) : min(mark,digits(a,count));
@@ -53,7 +56,12 @@ vec3 plaque(vec2 p) {
     vec2 b=p-vec2(0,-10.);
     float d;
     vec3 ink;
-    if (count<=0) {
+    if (seconds<0) {
+        float body=max(abs(b.x)-5.8,abs(b.y+2.5)-3.5);
+        float loop=abs(length(vec2(b.x,max(0.,b.y-2.)))-3.5);
+        d=min(max(body,2.5-length(b+vec2(0,2.5))),max(loop,-b.y));
+        ink=vec3(1.,.54,.10);
+    } else if (count<=0) {
         d=stroke(b,vec2(-6,0),vec2(6,0));
         ink=vec3(.3,.25,.21);
     } else if (seconds>0) {

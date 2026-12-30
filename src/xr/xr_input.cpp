@@ -1,6 +1,6 @@
 // The controllers: the OpenXR actions, and what is done with them.
 //
-// Nothing here reaches the game directly. A stick holds down the keys a
+// The optional live belt uses the standard inventory actions. A stick holds down the keys a
 // keyboard would, a turn is the turn a mouse makes, and from there on the
 // client does what it always did with them - the checks that stop a seated
 // character walking or a chat line being typed into the world included.
@@ -17,6 +17,8 @@
 
 #include "xr/xr_system.hpp"
 #include "xr/xr_belt.hpp"
+#include "xr/xr_belt_use.hpp"
+#include "xr/xr_belt_inventory.hpp"
 
 #include "core/application.hpp"
 #include "core/input.hpp"
@@ -1306,6 +1308,10 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         const int point = leftHanded_ ? 0 : 1;
         const int other = 1-point;
         auto* game = core::Application::getInstance().getGameHandler();
+        const bool useItems=beltUseEnabled() && !fake_;
+        auto& use=beltUse();
+        const auto now=BeltUse::Clock::now();
+        if (useItems && game && inWorld) use.sync(game->getPlayerGuid(),game->isInCombat(),now);
         const bool live = focused && inWorld && firstPerson() && game && !game->isMounted() &&
             !game->isInVehicle() && !game->isOnTransport() && !game->isOnTaxiFlight() &&
             !game->isPlayerDead() && fit.shown && localSpace_ && frameTime();
@@ -1368,7 +1374,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             return !value || std::string_view(value) != "0";
         }();
         const auto previousTime=fit.last;
-        const auto event=fit.update(hands,glm::vec3(head[3]),-glm::vec3(head[2]),frameTime(),gripGrace);
+        const auto event=fit.update(hands,glm::vec3(head[3]),-glm::vec3(head[2]),frameTime(),gripGrace,useItems);
         if (oldOwner>=0 && previousTime && (fit.last<=previousTime || fit.last-previousTime>=BeltFit::sipNs)) {
             LOG_INFO("VR belt: timing hand=",oldOwner," gap_ms=",double(fit.last-previousTime)/1e6,
                      " valid=",hands[oldOwner].valid," grip=",hands[oldOwner].grip,
@@ -1384,7 +1390,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                 in.patternNext[h] = 0;
             }
         }
-        if (oldOwner>=0 && fit.owner==oldOwner && !fit.confirmed) {
+        if (oldOwner>=0 && fit.owner==oldOwner && !fit.attempted) {
             static int64_t nextSample = 0;
             if (fit.last >= nextSample || previousSince != fit.since) {
                 LOG_INFO("VR belt: sip hand=",oldOwner," mm=",int(fit.distance*1000),
@@ -1393,22 +1399,64 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                 nextSample = fit.last+100000000;
             }
         }
+        const auto feedback=[&](int h,bool success) {
+            if (success) in.pattern[h]={{0,95,1.f,"drink1"},{180,120,.95f,"drink2"}};
+            else in.pattern[h]={{0,55,.38f,"refused"}};
+            in.patternStart[h]=now;
+            in.patternNext[h]=0;
+        };
+        if (useItems) {
+            const auto reply=use.poll();
+            if (reply.result!=BeltUse::Reply::None) {
+                const bool success=reply.result==BeltUse::Reply::Success;
+                const bool same=fit.owner==reply.hand && fit.takenAt==reply.grip;
+                LOG_INFO("VR belt: reply=",success ? "success" :
+                         reply.result==BeltUse::Reply::Timeout ? "timeout" : "failed",
+                         " item=",use.request.item," hand=",reply.hand," same_grip=",same,
+                         " combat_lock=",use.combatLock," practice=0");
+                if (same && success) fit.confirmDrink();
+                if (same || (live && fit.owner<0)) feedback(reply.hand,success);
+            }
+        }
         if (event != BeltFit::Event::None) {
             const int h = fit.owner>=0 ? fit.owner : oldOwner;
             const int i = fit.slot>=0 ? fit.slot : oldSlot;
             const char* action = event==BeltFit::Event::Take ? "take" :
+                event==BeltFit::Event::Request ? "request" :
                 event==BeltFit::Event::Drink ? "drink" : event==BeltFit::Event::Cancel ? "cancel" : "return";
-            LOG_INFO("VR belt: action=",action," hand=",h," slot=",i," practice=1");
-            if (event==BeltFit::Event::Take || event==BeltFit::Event::Drink) {
-                if (event==BeltFit::Event::Take) {
-                    in.pattern[h] = {{0,60,.72f,"take"}};
-                } else {
-                    LOG_INFO("VR belt: sip confirmed hand=",h," mm=",int(fit.distance*1000),
-                             " tilt=",fit.tilt," inward=",fit.inward," dwell_ms=",(fit.last-fit.since)/1000000);
-                    in.pattern[h] = {{0,95,1.f,"drink1"},{180,120,.95f,"drink2"}};
+            LOG_INFO("VR belt: action=",action," hand=",h," slot=",i," practice=",int(!useItems));
+            if (event==BeltFit::Event::Take) {
+                if (useItems) {
+                    const auto potion=beltInventory(*game).slots[i];
+                    use.picked=use.display(now)==0 && !potion.seconds ? findBeltStack(*game,potion) : BeltStack{};
+                    LOG_INFO("VR belt: pickup item=",potion.item," bound=",bool(use.picked.guid),
+                             " category_ms=",use.picked.durationMs);
                 }
-                in.patternStart[h] = std::chrono::steady_clock::now();
-                in.patternNext[h] = 0;
+                in.pattern[h]={{0,60,.72f,"take"}};
+                in.patternStart[h]=now;
+                in.patternNext[h]=0;
+            } else if (event==BeltFit::Event::Drink) {
+                LOG_INFO("VR belt: sip confirmed hand=",h," mm=",int(fit.distance*1000),
+                         " tilt=",fit.tilt," inward=",fit.inward," dwell_ms=",(fit.last-fit.since)/1000000);
+                feedback(h,true);
+            } else if (event==BeltFit::Event::Request && useItems && live) {
+                const auto potion=beltInventory(*game).slots[i];
+                const auto player=std::dynamic_pointer_cast<game::Unit>(
+                    game->getEntityManager().getEntity(game->getPlayerGuid()));
+                const bool safe=sessionState_==XR_SESSION_STATE_FOCUSED && !fake_ && hands[h].valid &&
+                    hands[h].grip && !hands[h].blocked && game->getState()==game::WorldState::IN_WORLD &&
+                    game->getSocket() && player && player->getHealth()>0 && !game->isLoggingOut() &&
+                    !game->isRestoring() && !game->isTradeOpen() && !game->isBankOpen() &&
+                    !game->isAwaitingItemTarget() && !game->isAwaitingUnitTarget();
+                const bool needs=player && (i==1 ? player->getHealth()<player->getMaxHealth() :
+                    player->getPowerType()==0 && player->getPowerByType(0)<player->getMaxPowerByType(0));
+                const char* reason=use.sip(*game,findBeltStack(*game,potion),safe,needs,potion.seconds,
+                                           h,fit.takenAt,now);
+                LOG_INFO("VR belt: use=",reason ? reason : "pending"," item=",potion.item,
+                         " spell=",potion.spell," hand=",h," seconds=",potion.seconds," practice=0");
+                if (reason) feedback(h,false);
+            } else if (useItems) {
+                use.picked={};
             }
         }
         if (fit.swallow[point]) {

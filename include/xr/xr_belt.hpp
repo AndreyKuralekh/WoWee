@@ -9,7 +9,7 @@
 
 namespace wowee::xr {
 
-// Practice only. No inventory, spell or network dependencies. Metres in XR local space.
+// Gesture detection only. No inventory, spell or network dependencies. Metres in XR local space.
 enum class BeltMode { Off, Buckle, High };
 inline BeltMode beltMode() {
     static const auto mode = [] {
@@ -37,13 +37,14 @@ struct BeltFit {
     int nearSlot[2]{-1,-1}, owner = -1, slot = -1;
     int64_t since = 0, last = 0;
     float yaw = 0;
-    bool confirmed = false;
+    bool attempted = false, confirmed = false;
     static constexpr int64_t sipNs = 150'000'000;
     static constexpr int64_t staleNs = 180'000'000;
     static constexpr int64_t holdNs = 250'000'000;
 
-    enum class Event { None, Take, Return, Drink, Cancel };
-    void drop() { owner = slot = -1; since = takenAt = drankAt = 0; confirmed = false; }
+    enum class Event { None, Take, Return, Drink, Cancel, Request };
+    void drop() { owner = slot = -1; since = takenAt = drankAt = 0; attempted = confirmed = false; }
+    void confirmDrink() { confirmed = true; drankAt = last; }
     void suspend() {
         drop();
         shown = initialized = false;
@@ -95,7 +96,7 @@ struct BeltFit {
     }
     // Return an event exactly once. A held button cannot enter a loop by sweeping past it.
     Event update(const BeltHand (&hands)[2], glm::vec3 eyes, glm::vec3 ahead, int64_t now,
-                 bool gripGrace = true) {
+                 bool gripGrace = true, bool requireReply = false) {
         Event event = Event::None;
         const bool rewind = last && now <= last;
         const int64_t gap = last && !rewind ? now-last : 0;
@@ -134,10 +135,10 @@ struct BeltFit {
                                  tilt >= 55.f && inward > .50f;
                 if (!sip) since = 0;
                 else if (!since) since = now;
-                else if (!confirmed && now-since >= sipNs) {
-                    event = Event::Drink;
-                    confirmed = true;
-                    drankAt = now;
+                else if (!attempted && now-since >= sipNs) {
+                    attempted = true;
+                    event = requireReply ? Event::Request : Event::Drink;
+                    if (!requireReply) confirmDrink();
                 }
                 continue;
             }

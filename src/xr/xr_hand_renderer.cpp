@@ -790,7 +790,7 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
             for (int i=0;i<3;++i) draw(cuff->belt[i],beltCount_[i],beltFirst_[i],i ? cuff->beltGlow[i-1] : 0.f);
             if (cuff->showStock) for (int i=0;i<2;++i) {
                 const HandPush push{projection * (fromTracking * cuff->labels[i]),
-                                    glm::vec4(cuff->stock[i],float(i),1.f)};
+                                    glm::vec4(cuff->stock[i],float(i),cuff->liveStock ? 2.f : 1.f)};
                 vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                                    0,sizeof(push),&push);
                 vkCmdDrawIndexed(cmd,6,1,labelFirst_,0,0);
