@@ -1,6 +1,6 @@
 #pragma once
 
-#include "xr/xr_target_ui.hpp"
+#include "xr/xr_action_rows.hpp"
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <algorithm>
@@ -14,9 +14,26 @@ namespace wowee::xr {
 
 enum class WatchMode { Off, Preview, Wrist, Forearm, B2, B3, B4 };
 
+// Default for the two-row HUD. Keep explicit experimental layouts and
+// standalone cuff runs independent from this default.
+inline bool requestPairedWrists() {
+    static const bool requested = [] {
+        const char* pair = std::getenv("WOWEE_VR_PAIRED");
+        const char* left = std::getenv("WOWEE_VR_LEFT_RAILS");
+        const char* right = std::getenv("WOWEE_VR_RIGHT_WRIST");
+        const char* cuff = std::getenv("WOWEE_VR_CUFF");
+        if (!twoRowsRequested() || (left && std::string_view(left)!="1") ||
+            (right && std::string_view(right)!="meridian-m1")) return false;
+        if (pair) return std::string_view(pair)=="1";
+        return !left && !right && !(cuff && std::string_view(cuff)=="1");
+    }();
+    return requested;
+}
+
 inline std::string_view meridianVariant() {
     static const std::string_view variant = []() -> std::string_view {
         const char* v = std::getenv("WOWEE_VR_RIGHT_WRIST");
+        if (requestPairedWrists()) return "meridian-m1";
         if (!v || !combat::singleTarget()) return {};
         const std::string_view name(v);
         if (name == "meridian-m1") return "meridian-m1";
@@ -31,17 +48,13 @@ inline bool meridianMode() { return !meridianVariant().empty(); }
 
 inline uint32_t wristLayerBudget = 16; // Simulator. Replaced by runtime properties on Quest.
 inline bool pairedMeridian() {
-    static const bool requested = [] {
-        const auto* p = std::getenv("WOWEE_VR_PAIRED");
-        return p && std::string_view(p) == "1" && meridianM1();
-    }();
-    return requested && wristLayerBudget >= 15;
+    return requestPairedWrists() && wristLayerBudget >= 15;
 }
 
 inline bool leftRailsMode() {
     static const bool active = [] {
         const auto* flag = std::getenv("WOWEE_VR_LEFT_RAILS");
-        return flag && std::string_view(flag) == "1" && meridianM1();
+        return requestPairedWrists() || (flag && std::string_view(flag) == "1" && meridianM1());
     }();
     return active;
 }
@@ -49,9 +62,10 @@ inline bool leftRailsMode() {
 inline WatchMode watchMode() {
     static const auto selected = [] {
         const char* value = std::getenv("WOWEE_VR_RIGHT_WRIST");
+        if (meridianMode()) return WatchMode::B4;
         if (!value || !combat::singleTarget()) return WatchMode::Off;
         const std::string_view key(value);
-        if (key == "forearm-b4" || meridianMode()) return WatchMode::B4;
+        if (key == "forearm-b4") return WatchMode::B4;
         if (key == "forearm-b3") return WatchMode::B3;
         if (key == "forearm-b2") return WatchMode::B2;
         if (key == "wrist") return WatchMode::Wrist;

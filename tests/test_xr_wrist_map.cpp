@@ -350,6 +350,20 @@ static void replayMeridian(bool direct) {
 }
 
 int main(int argc, char** argv) {
+    if (argc==3 && std::string_view(argv[1])=="--layout") {
+        using namespace wowee::xr;
+        const std::string_view expected(argv[2]);
+        assert(pairedMeridian()==(expected=="paired"));
+        assert(leftRailsMode()==(expected=="paired" || expected=="rails"));
+        assert(meridianM1()==(expected=="paired" || expected=="rails" || expected=="m1"));
+        assert(wristPreview()==(expected!="off"));
+        if (expected=="paired") {
+            assert(watchMode()==WatchMode::B4 && WristLayout::atlasW()==1152);
+            wristLayerBudget=14;
+            assert(!pairedMeridian() && leftRailsMode() && WristLayout::atlasW()==830);
+        }
+        return 0;
+    }
     testMeridian();
     testMeridianM1();
     testMenuInput();
