@@ -703,6 +703,7 @@ set(WOWEE_SOURCES
     src/game/inventory.cpp
 
     # Audio
+    extern/stb_vorbis.c
     src/audio/audio_engine.cpp
     src/audio/audio_coordinator.cpp
     src/audio/music_manager.cpp
@@ -1317,6 +1318,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_source_files_properties(src/rendering/amd_fsr3_runtime.cpp PROPERTIES
         COMPILE_OPTIONS "-Wno-unknown-pragmas;-Wno-unused-variable"
     )
+endif()
+
+# The client's PCH contains C++ headers. This decoder is compiled as C.
+set_source_files_properties(extern/stb_vorbis.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+# Upstream stb_vorbis.c checks pointer wraparound in set_file_offset().
+if(CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set_source_files_properties(extern/stb_vorbis.c PROPERTIES COMPILE_OPTIONS "-Wno-tautological-compare")
 endif()
 
 # Compile GLSL shaders to SPIR-V

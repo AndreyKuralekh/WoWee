@@ -4,7 +4,7 @@
 #include "pipeline/asset_manager.hpp"
 
 
-#include "../../extern/miniaudio.h"
+#include "sfx_decoder.hpp"
 
 #include <cstring>
 #include <cstdlib>
@@ -117,15 +117,10 @@ static bool decodeWavCached(const std::vector<uint8_t>& wavData, DecodedWavCache
     }
 
     ma_decoder decoder;
-    ma_decoder_config decoderConfig = ma_decoder_config_init_default();
-    ma_result result = ma_decoder_init_memory(
-        wavData.data(),
-        wavData.size(),
-        &decoderConfig,
-        &decoder
-    );
+    ma_result result = openSfxDecoder(wavData,decoder);
     if (result != MA_SUCCESS) {
-        LOG_ERROR("AudioEngine: Failed to decode WAV data (", wavData.size(), " bytes): error ", result);
+        LOG_ERROR("AudioEngine: Failed to decode ", isOggClip(wavData) ? "Ogg" : "SFX",
+                  " data (", wavData.size(), " bytes): error ", result);
         return false;
     }
 
@@ -145,9 +140,12 @@ static bool decodeWavCached(const std::vector<uint8_t>& wavData, DecodedWavCache
     result = ma_decoder_read_pcm_frames(&decoder, pcmData->data(), totalFrames, &framesRead);
     ma_decoder_uninit(&decoder);
     if (result != MA_SUCCESS || framesRead == 0) {
-        LOG_ERROR("AudioEngine: Failed to read frames from WAV: error ", result, ", framesRead=", framesRead);
+        LOG_ERROR("AudioEngine: Failed to read SFX frames: error ", result, ", framesRead=", framesRead);
         return false;
     }
+    if (isOggClip(wavData))
+        LOG_INFO("AudioEngine: Vorbis SFX bytes=",wavData.size()," frames=",framesRead,
+                 " rate=",sampleRate," channels=",channels);
 
     pcmData->resize(framesRead * channels * ma_get_bytes_per_sample(format));
 
