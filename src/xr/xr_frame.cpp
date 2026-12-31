@@ -1531,11 +1531,13 @@ void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D 
     }
     // The fake window contains the side-by-side preview and the shared UI.
     // Capture it after ImGui, alongside the two uncomposited eyes.
-    if (fake_ && frame_ && frame_->begun && frame_->dumpsLeft > 0 &&
+    // F captures its before/after pairs before the input trial. Keep the
+    // simulated panel and hit tests alive after the last PNG.
+    if (fake_ && frame_ && frame_->begun && (frame_->dumpsLeft > 0 || delayBracers()) &&
         frame_->eyesCopied == (1u << kEyeCount) - 1u && core::envFlagEnabled("WOWEE_VR_UI_PROBE")) {
         transition(cmd, windowImage, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         recordWrist(cmd, windowImage, windowExtent);
-        recordDump(cmd, windowImage, windowExtent);
+        if (frame_->dumpsLeft > 0) recordDump(cmd, windowImage, windowExtent);
         transition(cmd, windowImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     }
     if (fake_ || !frame_ || !frame_->begun || !frame_->shouldRender) return;
@@ -1740,7 +1742,14 @@ void XrSystem::recordPanel(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D 
 void XrSystem::recordDump(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D windowExtent) {
     FrameData& f = *frame_;
     const auto now = std::chrono::steady_clock::now();
-    if (!ctx_ || !f.dumpShots.empty() || now - f.lastDump < std::chrono::milliseconds(dumpIntervalMs_)) return;
+    if (!ctx_ || !f.dumpShots.empty()) return;
+    if (fake_ && delayBracers() && core::envFlagEnabled("WOWEE_VR_ATLAS_PROBE", false)) {
+        const auto& probe = wrist_.atlasProbe;
+        if (!wrist_.paired() || probe.hands != 3) return;
+        if (f.dumpIndex == 0 && (probe.delay.elapsedMs < 2000 || probe.cuffs || !probe.skipped)) return;
+        if (f.dumpIndex == 1 && (probe.cuffs != 3 || !probe.skipped)) return;
+        if (f.dumpIndex == 2 && (probe.cuffs != 3 || !f.watchDrawn || wrist_.shown.openMask() != 3)) return;
+    } else if (now - f.lastDump < std::chrono::milliseconds(dumpIntervalMs_)) return;
     // The frames asked for are frames of the world. Before there is one - the
     // login screen, the loading screens - a single picture of the panel is
     // taken and not counted, or the count would be spent before the world came.
@@ -1867,6 +1876,12 @@ void XrSystem::finishDump(bool submitted) {
     f.dumpShots.clear();
     if (!submitted) return;
     if (debug_) LOG_WARNING("VR: frame ", f.dumpIndex, " written to ", f.dumpDir);
+    if (fake_ && delayBracers() && submitted && world) {
+        auto& probe = wrist_.atlasProbe;
+        LOG_INFO("VR bracers F: dump=", f.dumpIndex, " frame=", probe.frame,
+                 " cuffs=", probe.cuffs, " open=", wrist_.shown.openMask());
+        probe.previewStep = f.dumpIndex + 1;
+    }
     ++f.dumpIndex;
     if (world && --f.dumpsLeft == 0) LOG_WARNING("VR: all ", dumpFrames_, " frames written");
 }
@@ -1959,10 +1974,16 @@ void XrSystem::endFrame(bool submitted) {
         const bool paired = wrist_.paired();
         const unsigned open = paired ? wrist_.shown.openMask() : 0u;
         const bool drawn = paired && f.watchDrawn;
+        const unsigned mounts = wrist_.pair[0].deck.derived | (wrist_.pair[1].deck.derived << 1);
         const unsigned state = probe.hands | (probe.cuffs << 2) | (open << 4) |
-                               (presented << 6) | (drawn << 8) | (probe.skipped << 9);
+                               (presented << 6) | (drawn << 8) | (probe.skipped << 9) |
+                               (delayBracers() ? mounts << 10 : 0u);
         if (state == probe.last) return;
         probe.last = state;
+        if (delayBracers())
+            LOG_INFO("VR bracers F: frame=", probe.frame, " submitId=", trace.id,
+                     " mounts=", mounts, " trackedMs=", probe.delay.elapsedMs,
+                     " enabled=", probe.delay.visible(), " cuffs=", probe.cuffs);
         LOG_INFO("VR atlas E: frame=", probe.frame, " submitId=", trace.id,
                  " hands=", probe.hands, " cuffs=", probe.cuffs, " open=", open,
                  " skipped=", probe.skipped, " drawn=", drawn,

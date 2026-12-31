@@ -17,6 +17,27 @@ inline bool skipClosedAtlas() {
     return enabled && pairedMeridian();
 }
 
+inline bool delayBracers() {
+    static const bool enabled = core::envFlagEnabled("WOWEE_VR_DELAY_BRACERS", false);
+    return enabled && skipClosedAtlas();
+}
+
+// F: count only consecutive frames with both mounts. Decide once for both
+// eyes, then keep drawing normally even if either controller goes to sleep.
+struct BracerDelay {
+    static constexpr int64_t durationMs = 15000;
+    int64_t elapsedMs = 0, lastMs = -1;
+    uint64_t lastFrame = 0;
+    bool visible() const { return elapsedMs >= durationMs; }
+    void update(uint64_t frame, int64_t nowMs, bool both) {
+        if (visible() || frame == lastFrame) return;
+        if (both && lastMs >= 0 && frame == lastFrame + 1 && nowMs > lastMs)
+            elapsedMs += nowMs - lastMs;
+        lastMs = both ? nowMs : -1;
+        lastFrame = frame;
+    }
+};
+
 // Mesh dimensions in mm (paired_model.py), live crops in pixels. The left
 // page column is beside the dial, the right deck has seven equal columns.
 struct PairGrid {
@@ -199,6 +220,8 @@ struct WristState {
         uint64_t frame = 0;
         unsigned hands = 0, cuffs = 0, last = ~0u;
         bool skipped = false;
+        BracerDelay delay;
+        unsigned previewStep = 0;
     } atlasProbe;
     WristLayout shown{};
     PairPose pair[2]{};

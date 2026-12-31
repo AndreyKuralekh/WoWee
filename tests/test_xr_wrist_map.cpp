@@ -351,6 +351,23 @@ static void replayMeridian(bool direct) {
 
 int main(int argc, char** argv) {
     {
+        wowee::xr::BracerDelay delay;
+        delay.update(1, 0, false);
+        delay.update(2, 25000, true);
+        delay.update(3, 30000, true);
+        delay.update(4, 30100, false);
+        delay.update(5, 50000, true);
+        delay.update(6, 59999, true);
+        delay.update(6, 60000, true);
+        assert(!delay.visible() && delay.elapsedMs == 14999);
+        delay.update(8, 65000, true);
+        assert(!delay.visible());
+        delay.update(9, 65001, true);
+        assert(delay.visible() && delay.elapsedMs == 15000);
+        delay.update(10, 65002, false);
+        assert(delay.visible());
+    }
+    {
         wowee::xr::WristLayout layout;
         assert(layout.needsAtlas(true)); // legacy fallback
         layout.paired = true;

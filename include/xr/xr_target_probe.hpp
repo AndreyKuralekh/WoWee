@@ -122,6 +122,8 @@ struct TargetTrial {
         static const bool enabled = core::envFlagEnabled("WOWEE_VR_TARGET_PROBE") &&
             core::envFlagEnabled("WOWEE_VR_UI_PROBE") && std::getenv("WOWEE_VR_WRIST_CAPTURE");
         if (!enabled) return false;
+        if (delayBracers() && core::envFlagEnabled("WOWEE_VR_ATLAS_PROBE", false) &&
+            system().wristState().atlasProbe.previewStep < 3) return false;
         if (start == Clock::time_point{}) start = Clock::now();
         elapsed = std::chrono::duration<double>(Clock::now() - start).count();
         if (elapsed < 14) return false;

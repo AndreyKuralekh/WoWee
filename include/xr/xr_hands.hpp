@@ -78,6 +78,7 @@ public:
         glm::vec2 levels{0.0f};
         glm::mat4 rails{1};
         bool drawPrimary = true, drawRails = false;
+        bool hideBracers = false;
     };
     void prepareFlasks(uint32_t frame, const Cuff& cuff);
     [[nodiscard]] bool cuffReady() const { return cuffPipeline_ != VK_NULL_HANDLE; }
