@@ -888,6 +888,12 @@ void XrSystem::updateCrouch(float headDropMetres) {
 }
 
 void XrSystem::beginFrame() {
+    if (skipClosedAtlas()) {
+        auto& probe = wrist_.atlasProbe;
+        ++probe.frame;
+        probe.hands = probe.cuffs = 0;
+        probe.skipped = false;
+    }
     wrist_.pair[0] = wrist_.pair[1] = {};
     wrist_.stage = "no_ui";
     wrist_.sampleNs = 0;
@@ -1381,6 +1387,21 @@ void XrSystem::recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D exten
     FrameData& f = *frame_;
     if (!ctx_ || !f.wrist.pending()) return;
     if (!fake_ && !f.watchSheet.acquired) { wrist_.stage = "sheet_not_acquired"; return; }
+    // A closed pair still owns the front-panel cutouts, pose hysteresis
+    // and hit tests. Publish the current layout without publishing an image.
+    // The first open frame must pass through the normal draw/copy path.
+    if (!f.watch.layout.needsAtlas(skipClosedAtlas())) {
+        f.wrist.drop();
+        if (!fake_) {
+            transition(cmd, f.watchSheet.images[f.watchSheet.imageIndex], VK_IMAGE_LAYOUT_UNDEFINED,
+                       VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        }
+        wrist_.shown = f.watch.layout;
+        wrist_.active = true;
+        wrist_.stage = "atlas_closed";
+        wrist_.atlasProbe.skipped = true;
+        return;
+    }
     wrist_.stage = "invalid_crop";
     if (handPanelWindow_.x <= 0 || handPanelWindow_.y <= 0 || f.watch.count > WristPicture::capacity) return;
     const auto format = plainFormat(fake_ ? ctx_->getSwapchainFormat() : f.eyeFormat);
@@ -1932,6 +1953,21 @@ bool XrSystem::panelQuad(XrSpace& space, XrPosef& pose, XrExtent2Df& size) const
 void XrSystem::endFrame(bool submitted) {
     if (!frame_ || !frame_->begun) return;
     FrameData& f = *frame_;
+    const auto reportAtlas = [&](unsigned presented) {
+        if (!skipClosedAtlas()) return;
+        auto& probe = wrist_.atlasProbe;
+        const bool paired = wrist_.paired();
+        const unsigned open = paired ? wrist_.shown.openMask() : 0u;
+        const bool drawn = paired && f.watchDrawn;
+        const unsigned state = probe.hands | (probe.cuffs << 2) | (open << 4) |
+                               (presented << 6) | (drawn << 8) | (probe.skipped << 9);
+        if (state == probe.last) return;
+        probe.last = state;
+        LOG_INFO("VR atlas E: frame=", probe.frame, " submitId=", trace.id,
+                 " hands=", probe.hands, " cuffs=", probe.cuffs, " open=", open,
+                 " skipped=", probe.skipped, " drawn=", drawn,
+                 fake_ ? " preview=" : " submitted=", presented);
+    };
     const int side = (fake_ && wrist_.active ? wrist_.shown.left : leftHanded_) ? 0 : 1;
     const bool located = fake_ || handsInWorld_.tracked[side];
     const glm::mat4 joint = fake_ ? wrist_.probeWrist[side] :
@@ -1996,6 +2032,7 @@ void XrSystem::endFrame(bool submitted) {
     }
     finishDump(submitted);
     if (fake_) {
+        reportAtlas(submitted && f.watchDrawn && wrist_.paired() ? wrist_.shown.openMask() : 0u);
         if (meridianM1() && wrist_.active && !wrist_.paired() && wrist_.shown.meridian && wrist_.shown.open)
             for (auto& eye : wrist_.projections)
                 eye.compare(f.watchPoseShown.centre,f.watchPoseShown.along,.166f);
@@ -2230,6 +2267,15 @@ void XrSystem::endFrame(bool submitted) {
         f.endCallMs += endCallMs;
         f.maxEndCallMs = std::max(f.maxEndCallMs, endCallMs);
         if (showWorld && XR_SUCCEEDED(result)) ++f.stereoSubmitted;
+    }
+    if (skipClosedAtlas()) {
+        unsigned presented = 0;
+        if (submitted && showWorld && XR_SUCCEEDED(result) && wrist_.paired()) {
+            for (unsigned i = 0; i < 4; ++i)
+                if (handPanels[i].subImage.swapchain == f.watchSheet.handle && f.watchSheet.handle)
+                    presented |= 1u << (i / 2);
+        }
+        reportAtlas(presented);
     }
     if (opaqueWatch()) {
         const double duration = millisecondsSince(submitStart);

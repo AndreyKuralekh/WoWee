@@ -20,6 +20,16 @@ inline void drawPaired(game::GameHandler& game, const game::Unit& self, const ui
     w.paired=true;
     w.hand[0]=state.pair[0];
     w.hand[1]=state.pair[1];
+    // The simulator normally keeps the left arm raised throughout the input trial.
+    // Exercise both edges before paging, without changing either physical pose.
+    if (vr.fakeHeadset() && core::envFlagEnabled("WOWEE_VR_ATLAS_PROBE", false)) {
+        static unsigned step = 0;
+        if (step < 24) {
+            w.hand[0].open = w.hand[0].open && step >= 8 && step < 16;
+            w.hand[1].open = false;
+            ++step;
+        }
+    }
     w.meridian=w.hand[1].deck.derived;
     w.open=w.hand[1].open;
     w.bags=state.bags;

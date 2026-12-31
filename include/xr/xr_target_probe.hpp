@@ -59,6 +59,12 @@ struct TargetTrial {
 
     void sendInput() {
         auto& pair=system().wristState();
+        // During the isolated wrist trial the simulated ray owns the page
+        // and dial clicks. Don't leave the desktop cursor over the popup
+        // that the trial just opened. Keep normal input arbitration intact.
+        if (elapsed > 3 && elapsed < 18.8 && !finished && system().fakeHeadset() &&
+            core::envFlagEnabled("WOWEE_VR_ATLAS_PROBE", false))
+            ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
         // Only the explicitly enabled, isolated simulator trial sets elapsed.
         // Exercise the very same local press/release ownership as XR input.
         if (!aimed && !phase && elapsed>0 && !finished && system().fakeHeadset() && pair.paired()) {

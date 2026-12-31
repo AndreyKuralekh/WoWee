@@ -350,6 +350,22 @@ static void replayMeridian(bool direct) {
 }
 
 int main(int argc, char** argv) {
+    {
+        wowee::xr::WristLayout layout;
+        assert(layout.needsAtlas(true)); // legacy fallback
+        layout.paired = true;
+        for (unsigned derived = 0; derived < 4; ++derived) {
+            for (unsigned open = 0; open < 4; ++open) {
+                for (unsigned i = 0; i < 2; ++i) {
+                    layout.hand[i].deck.derived = (derived & (1u << i)) != 0;
+                    layout.hand[i].open = (open & (1u << i)) != 0;
+                }
+                assert(layout.needsAtlas(false));
+                assert(layout.openMask() == (open & derived));
+                assert(layout.needsAtlas(true) == ((open & derived) != 0));
+            }
+        }
+    }
     if (argc==3 && std::string_view(argv[1])=="--layout") {
         using namespace wowee::xr;
         const std::string_view expected(argv[2]);

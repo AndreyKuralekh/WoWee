@@ -1759,6 +1759,13 @@ void Renderer::vrRenderEyes() {
         vrFinishEye(eye);
     }
 
+    if (xr::skipClosedAtlas()) {
+        auto& probe = xr::system().wristState().atlasProbe;
+        // The avatar includes both hands. Mark tracked wrists on its eye pass,
+        // not visibility of individual pixels after clipping and depth tests.
+        if (vrBodyShown_) probe.hands = (vrWristSeen_[0] ? 1u : 0u) | (vrWristSeen_[1] ? 2u : 0u);
+        if (vrEyes_->cuffVisible) probe.cuffs = (cuff.drawRails ? 1u : 0u) | (cuff.drawPrimary ? 2u : 0u);
+    }
     // WOWEE_FRAME_PROFILE: what the two eyes cost the main thread together.
     static const bool profile = [] {
         const char* v = std::getenv("WOWEE_FRAME_PROFILE");

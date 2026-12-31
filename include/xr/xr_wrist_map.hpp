@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xr/xr_wrist_anchor.hpp"
+#include "core/env_flag.hpp"
 #include <glm/glm.hpp>
 #include <cstdlib>
 #include <string_view>
@@ -9,6 +10,11 @@ namespace wowee::xr {
 
 inline bool wristPreview() {
     return watchMode() != WatchMode::Off;
+}
+
+inline bool skipClosedAtlas() {
+    static const bool enabled = core::envFlagEnabled("WOWEE_VR_SKIP_CLOSED_ATLAS", false);
+    return enabled && pairedMeridian();
 }
 
 // Mesh dimensions in mm (paired_model.py), live crops in pixels. The left
@@ -60,6 +66,13 @@ struct WristLayout {
     Button buttons[14]{};
     bool paired = false, bags = false;
     PairPose hand[2]{};
+    unsigned openMask() const {
+        return (hand[0].deck.derived && hand[0].open ? 1u : 0u) |
+               (hand[1].deck.derived && hand[1].open ? 2u : 0u);
+    }
+    bool needsAtlas(bool skipClosed) const {
+        return !skipClosed || !paired || openMask() != 0;
+    }
     glm::vec4 playerRect{}, mapRect{}, arrow[2]{};
     uint64_t target = 0;
     // WotLK PlayerFrameFlash spans x=13..255 in a 232-unit PlayerFrame.
@@ -181,6 +194,12 @@ struct WristPicture {
 };
 
 struct WristState {
+    // Main-thread diagnostic only. The simulator has no OpenXR submission ID.
+    struct {
+        uint64_t frame = 0;
+        unsigned hands = 0, cuffs = 0, last = ~0u;
+        bool skipped = false;
+    } atlasProbe;
     WristLayout shown{};
     PairPose pair[2]{};
     bool bags = false, showPlayer = false, showMap = false;
