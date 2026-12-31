@@ -22,19 +22,45 @@ inline bool delayBracers() {
     return enabled && skipClosedAtlas();
 }
 
-// F: count only consecutive frames with both mounts. Decide once for both
+// F is the default delayed trial. G varies only its time and draw mask.
+// The hidden control crosses the late checkpoint without issuing a draw.
+struct BracerTrial {
+    int64_t durationMs = 15000;
+    unsigned mask = 3; // bit 0 left, bit 1 right
+    bool diagnosticG = false;
+    static constexpr BracerTrial parse(std::string_view value) {
+        if (value == "hidden") return {30000, 0, true};
+        if (value == "early") return {5000, 3, true};
+        if (value == "late") return {30000, 3, true};
+        if (value == "left") return {5000, 1, true};
+        if (value == "right") return {5000, 2, true};
+        return {};
+    }
+};
+
+inline const BracerTrial& bracerTrial() {
+    static const auto trial = [] {
+        const char* value = std::getenv("WOWEE_VR_BRACER_TRIAL");
+        return BracerTrial::parse(value ? value : "");
+    }();
+    return trial;
+}
+
+// Count only consecutive frames with both mounts. Decide once for both
 // eyes, then keep drawing normally even if either controller goes to sleep.
 struct BracerDelay {
-    static constexpr int64_t durationMs = 15000;
     int64_t elapsedMs = 0, lastMs = -1;
     uint64_t lastFrame = 0;
-    bool visible() const { return elapsedMs >= durationMs; }
-    void update(uint64_t frame, int64_t nowMs, bool both) {
-        if (visible() || frame == lastFrame) return;
+    bool reached = false;
+    unsigned update(uint64_t frame, int64_t nowMs, bool both, BracerTrial trial = {}) {
+        if (reached) return trial.mask;
+        if (frame == lastFrame) return 0;
         if (both && lastMs >= 0 && frame == lastFrame + 1 && nowMs > lastMs)
             elapsedMs += nowMs - lastMs;
         lastMs = both ? nowMs : -1;
         lastFrame = frame;
+        reached = elapsedMs >= trial.durationMs;
+        return reached ? trial.mask : 0;
     }
 };
 
@@ -221,6 +247,7 @@ struct WristState {
         unsigned hands = 0, cuffs = 0, last = ~0u;
         bool skipped = false;
         BracerDelay delay;
+        int64_t sampleStartMs = -1;
         unsigned previewStep = 0;
     } atlasProbe;
     WristLayout shown{};

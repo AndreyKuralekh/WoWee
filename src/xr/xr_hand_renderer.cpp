@@ -785,10 +785,8 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
         const VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &cuffVertices_.buffer, &offset);
         vkCmdBindIndexBuffer(cmd, cuffIndices_.buffer, 0, VK_INDEX_TYPE_UINT32);
-        if (!cuff->hideBracers) {
-            if (cuff->drawPrimary) draw(cuff->model, cuffCount_, 0);
-            if (cuff->drawRails && railCount_) draw(cuff->rails, railCount_, cuffCount_);
-        }
+        if (cuff->drawPrimary && (cuff->bracerMask & 2u)) draw(cuff->model, cuffCount_, 0);
+        if (cuff->drawRails && railCount_ && (cuff->bracerMask & 1u)) draw(cuff->rails, railCount_, cuffCount_);
         if (cuff->drawBelt && beltReady()) {
             for (int i=0;i<3;++i) draw(cuff->belt[i],beltCount_[i],beltFirst_[i],i ? cuff->beltGlow[i-1] : 0.f);
             if (cuff->showStock) for (int i=0;i<2;++i) {

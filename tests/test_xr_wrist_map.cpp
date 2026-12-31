@@ -359,13 +359,32 @@ int main(int argc, char** argv) {
         delay.update(5, 50000, true);
         delay.update(6, 59999, true);
         delay.update(6, 60000, true);
-        assert(!delay.visible() && delay.elapsedMs == 14999);
+        assert(!delay.reached && delay.elapsedMs == 14999);
         delay.update(8, 65000, true);
-        assert(!delay.visible());
-        delay.update(9, 65001, true);
-        assert(delay.visible() && delay.elapsedMs == 15000);
+        assert(!delay.reached);
+        assert(delay.update(9, 65001, true) == 3);
+        assert(delay.reached && delay.elapsedMs == 15000);
         delay.update(10, 65002, false);
-        assert(delay.visible());
+        assert(delay.reached);
+    }
+    {
+        using namespace wowee::xr;
+        const auto check = [](const char* name, int ms, unsigned mask) {
+            auto trial = BracerTrial::parse(name);
+            assert(trial.durationMs == ms && trial.mask == mask && trial.diagnosticG);
+            BracerDelay timer;
+            assert(timer.update(1, 0, true, trial) == 0);
+            assert(timer.update(2, ms-1, true, trial) == 0 && !timer.reached);
+            assert(timer.update(3, ms, true, trial) == mask && timer.reached);
+            assert(timer.update(3, ms+1, true, trial) == mask);
+            assert(timer.update(4, ms+2, false, trial) == mask);
+        };
+        check("early", 5000, 3);
+        check("late", 30000, 3);
+        check("hidden", 30000, 0);
+        check("left", 5000, 1);
+        check("right", 5000, 2);
+        assert(!BracerTrial::parse("invalid").diagnosticG);
     }
     {
         wowee::xr::WristLayout layout;

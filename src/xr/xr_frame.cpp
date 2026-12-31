@@ -1747,8 +1747,8 @@ void XrSystem::recordDump(VkCommandBuffer cmd, VkImage windowImage, VkExtent2D w
         const auto& probe = wrist_.atlasProbe;
         if (!wrist_.paired() || probe.hands != 3) return;
         if (f.dumpIndex == 0 && (probe.delay.elapsedMs < 2000 || probe.cuffs || !probe.skipped)) return;
-        if (f.dumpIndex == 1 && (probe.cuffs != 3 || !probe.skipped)) return;
-        if (f.dumpIndex == 2 && (probe.cuffs != 3 || !f.watchDrawn || wrist_.shown.openMask() != 3)) return;
+        if (f.dumpIndex == 1 && (!probe.delay.reached || probe.cuffs != bracerTrial().mask || !probe.skipped)) return;
+        if (f.dumpIndex == 2 && (probe.cuffs != bracerTrial().mask || !f.watchDrawn || wrist_.shown.openMask() != 3)) return;
     } else if (now - f.lastDump < std::chrono::milliseconds(dumpIntervalMs_)) return;
     // The frames asked for are frames of the world. Before there is one - the
     // login screen, the loading screens - a single picture of the panel is
@@ -1977,13 +1977,29 @@ void XrSystem::endFrame(bool submitted) {
         const unsigned mounts = wrist_.pair[0].deck.derived | (wrist_.pair[1].deck.derived << 1);
         const unsigned state = probe.hands | (probe.cuffs << 2) | (open << 4) |
                                (presented << 6) | (drawn << 8) | (probe.skipped << 9) |
-                               (delayBracers() ? mounts << 10 : 0u);
+                               (delayBracers() ? mounts << 10 : 0u) | (unsigned(probe.delay.reached) << 12);
+        // Fake XR has no submission trace. Record elapsed time and frame numbers
+        // once per second and at the boundary, even for the zero-mask control.
+        if (fake_ && delayBracers() && bracerTrial().diagnosticG && mounts == 3) {
+            const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (probe.sampleStartMs < 0 || probe.last != state || now - probe.sampleStartMs >= 1000) {
+                LOG_INFO("VR G sample: frame=", probe.frame, " timeMs=", now,
+                         " reached=", probe.delay.reached, " cuffs=", probe.cuffs, " open=", open);
+                probe.sampleStartMs = now;
+            }
+        }
         if (state == probe.last) return;
         probe.last = state;
-        if (delayBracers())
+        if (delayBracers() && bracerTrial().diagnosticG)
+            LOG_INFO("VR bracers G: frame=", probe.frame, " submitId=", trace.id,
+                     " mounts=", mounts, " trackedMs=", probe.delay.elapsedMs,
+                     " reached=", probe.delay.reached, " cuffs=", probe.cuffs,
+                     " delayMs=", bracerTrial().durationMs, " mask=", bracerTrial().mask);
+        else if (delayBracers())
             LOG_INFO("VR bracers F: frame=", probe.frame, " submitId=", trace.id,
                      " mounts=", mounts, " trackedMs=", probe.delay.elapsedMs,
-                     " enabled=", probe.delay.visible(), " cuffs=", probe.cuffs);
+                     " enabled=", probe.delay.reached, " cuffs=", probe.cuffs);
         LOG_INFO("VR atlas E: frame=", probe.frame, " submitId=", trace.id,
                  " hands=", probe.hands, " cuffs=", probe.cuffs, " open=", open,
                  " skipped=", probe.skipped, " drawn=", drawn,
