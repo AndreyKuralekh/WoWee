@@ -1,4 +1,6 @@
 #include "xr/xr_system.hpp"
+#include "xr/xr_desktop_window.hpp"
+#include "core/window.hpp"
 
 #include "core/config_paths.hpp"
 #include "core/env_flag.hpp"
@@ -22,6 +24,7 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -29,6 +32,42 @@
 #include <string>
 
 namespace wowee::xr {
+
+bool applyDesktopWindow(core::Window& window) {
+    if ((!system().fakeHeadset() && system().session() == XR_NULL_HANDLE) ||
+        !core::envFlagEnabled("WOWEE_VR_CENTER_WINDOW", true)) return false;
+
+    SDL_Window* native = window.getSDLWindow();
+    if (!native || window.isFullscreen()) return false;
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(native);
+    SDL_Rect work{};
+    if (!display || !SDL_GetDisplayUsableBounds(display, &work)) {
+        LOG_WARNING("VR window: no work area, using saved mode: ", SDL_GetError());
+        return false;
+    }
+    // The work area and borders already use window coordinates. Only convert
+    // the extra logical padding, never scale the work area a second time.
+    const float density = SDL_GetWindowPixelDensity(native);
+    const float scale = SDL_GetWindowDisplayScale(native);
+    const float units = density > 0 && scale > 0 ? scale / density : 1.0f;
+    int top = 0, left = 0, bottom = 0, right = 0;
+    if (!SDL_GetWindowBordersSize(native, &top, &left, &bottom, &right))
+        top = static_cast<int>(std::ceil(32 * units));
+    const auto rect = desktopWindowRect({work.x, work.y, work.w, work.h},
+        left, top, right, bottom, static_cast<int>(std::ceil(6 * units)));
+    if (!rect) return false;
+
+    window.applyResolution(rect->w, rect->h);
+    if (!SDL_SetWindowPosition(native, rect->x, rect->y)) {
+        LOG_WARNING("VR window: could not center, restoring saved mode: ", SDL_GetError());
+        return false;
+    }
+    window.setVsync(false);
+    LOG_INFO("VR window: centered client=", window.getWidth(), "x", window.getHeight(),
+             " at ", rect->x, ",", rect->y, " work=", work.x, ",", work.y,
+             " ", work.w, "x", work.h, " scale=", scale, " density=", density);
+    return true;
+}
 
 #ifdef _WIN32
 static PFN_xrConvertTimeToWin32PerformanceCounterKHR convertDisplayTime = nullptr;

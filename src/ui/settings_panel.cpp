@@ -423,8 +423,10 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
     }
 
     if (!settingsInit) {
-        pendingFullscreen = window->isFullscreen();
-        pendingVsync = window->isVsyncEnabled();
+        if (!temporaryDisplayMode) {
+            pendingFullscreen = window->isFullscreen();
+            pendingVsync = window->isVsyncEnabled();
+        }
         if (renderer) {
             renderer->setShadowsEnabled(pendingShadows);
             renderer->setShadowDistance(pendingShadowDistance);
@@ -442,7 +444,7 @@ void SettingsPanel::renderSettingsWindow(ChatPanel& chatPanel,
         pendingResIndex = 0;
         int curW = window->getWidth();
         int curH = window->getHeight();
-        if (!displaySettingsLoaded_) {
+        if (!temporaryDisplayMode && !displaySettingsLoaded_) {
             pendingResolutionWidth = curW;
             pendingResolutionHeight = curH;
         }

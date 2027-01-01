@@ -68,6 +68,7 @@
 #include <unordered_set>
 #ifdef WOWEE_VR
 #include "xr/xr_system.hpp"
+#include "xr/xr_desktop_window.hpp"
 #include "xr/xr_chat_gate.hpp"
 #endif
 
@@ -163,6 +164,10 @@ void GameScreen::applySavedAntiAliasing(rendering::Renderer* renderer) {
 
 void GameScreen::applySavedDisplayMode(core::Window* window) {
     if (!window) return;
+#ifdef WOWEE_VR
+    settingsPanel_.temporaryDisplayMode = xr::applyDesktopWindow(*window);
+    if (settingsPanel_.temporaryDisplayMode) return;
+#endif
     // Saved on every change and read back by the panel, and applied by nobody
     // at startup: the window is built from a WindowConfig with the field left
     // at its default, so every session began windowed however it was left.
@@ -245,7 +250,7 @@ void GameScreen::setServices(const UIServices& services) {
     services_ = services;
     // Settings are loaded by the constructor before services are injected.
     // Apply the saved display pacing as soon as the actual window is available.
-    if (services_.window &&
+    if (services_.window && !settingsPanel_.temporaryDisplayMode &&
         services_.window->isVsyncEnabled() != settingsPanel_.pendingVsync) {
         services_.window->setVsync(settingsPanel_.pendingVsync);
     }
@@ -267,7 +272,7 @@ void GameScreen::setServices(const UIServices& services) {
         caj.local        = chatPanel_.chatAutoJoinLocal;
     }
 
-    if (services_.window && settingsPanel_.displaySettingsLoaded_) {
+    if (services_.window && !settingsPanel_.temporaryDisplayMode && settingsPanel_.displaySettingsLoaded_) {
         services_.window->setFullscreen(settingsPanel_.pendingFullscreen);
         services_.window->applyResolution(settingsPanel_.pendingResolutionWidth,
                                           settingsPanel_.pendingResolutionHeight);
