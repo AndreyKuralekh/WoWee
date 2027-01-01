@@ -1283,7 +1283,7 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
     VkRect2D scissor{};
     scissor.extent = vrEyes_->extent;
     vkCmdSetScissor(currentCmd, 0, 1, &scissor);
-    vrEyes_->hands.record(currentCmd, frame, view.projection, from, cuff);
+    vrEyes_->hands.record(currentCmd, frame, view.projection, from, scissor, cuff);
 }
 
 // The world, once per eye, before the window's own pass opens.

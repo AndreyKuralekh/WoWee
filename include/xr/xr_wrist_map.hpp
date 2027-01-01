@@ -46,6 +46,25 @@ inline const BracerTrial& bracerTrial() {
     return trial;
 }
 
+// H varies only the left mesh draw in the delayed G-left experiment.
+enum class BracerPass { Default, Normal, Pixel, Flat };
+
+constexpr BracerPass parseBracerPass(std::string_view value, bool delayed, BracerTrial trial) {
+    if (!delayed || !trial.diagnosticG || trial.mask != 1) return BracerPass::Default;
+    if (value == "normal") return BracerPass::Normal;
+    if (value == "pixel") return BracerPass::Pixel;
+    if (value == "flat") return BracerPass::Flat;
+    return BracerPass::Default;
+}
+
+inline BracerPass bracerPass() {
+    static const auto pass = [] {
+        const char* value = std::getenv("WOWEE_VR_BRACER_PASS");
+        return value ? parseBracerPass(value, delayBracers(), bracerTrial()) : BracerPass::Default;
+    }();
+    return pass;
+}
+
 // Count only consecutive frames with both mounts. Decide once for both
 // eyes, then keep drawing normally even if either controller goes to sleep.
 struct BracerDelay {

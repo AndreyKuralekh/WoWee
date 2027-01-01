@@ -4,6 +4,7 @@
 #include "xr/xr_belt.hpp"
 #include "xr/xr_fluid.hpp"
 #include "xr/xr_wrist_anchor.hpp"
+#include "xr/xr_wrist_map.hpp"
 
 #include "core/logger.hpp"
 #include "core/env_flag.hpp"
@@ -495,6 +496,18 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
         .build(device, ctx_->getPipelineCache());
     };
     cuffPipeline_ = pipeline(false);
+    if (bracerPass() == BracerPass::Flat) {
+        if (!frag.loadFromFile(device, "assets/shaders/vr_bracer_flat.frag.spv") ||
+            !(flatBracerPipeline_ = pipeline(false))) {
+            LOG_ERROR("VR bracers H: flat pipeline unavailable, discard this run");
+            return false;
+        }
+    }
+    if (bracerPass() != BracerPass::Default && cuffPipeline_ && railCount_) {
+        LOG_INFO("VR bracers H: pass=", bracerPass() == BracerPass::Flat ? "flat" :
+                 bracerPass() == BracerPass::Pixel ? "pixel" : "normal",
+                 " indices=", railCount_, " first=", cuffCount_);
+    }
     if (glass && beltReady()) {
         const auto setup = [&]() {
             if (!vert.loadFromFile(device,"assets/shaders/vr_flask.vert.spv") ||
@@ -682,6 +695,8 @@ void HandRenderer::destroy() {
     glassPipeline_=liquidPipeline_=VK_NULL_HANDLE;
     if (cuffPipeline_) vkDestroyPipeline(device, cuffPipeline_, nullptr);
     cuffPipeline_ = VK_NULL_HANDLE;
+    if (flatBracerPipeline_) vkDestroyPipeline(device, flatBracerPipeline_, nullptr);
+    flatBracerPipeline_ = VK_NULL_HANDLE;
     if (cuffVertices_.buffer) rendering::destroyBuffer(allocator, cuffVertices_);
     if (cuffIndices_.buffer) rendering::destroyBuffer(allocator, cuffIndices_);
     cuffVertices_ = {};
@@ -769,7 +784,7 @@ void HandRenderer::prepareFlasks(uint32_t frame, const Cuff& cuff) {
 }
 
 void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& projection,
-                          const glm::mat4& fromTracking, const Cuff* cuff) const {
+                          const glm::mat4& fromTracking, const VkRect2D& eyeScissor, const Cuff* cuff) const {
     if (!ready() || frame >= kFrames) return;
     if (cuff) {
         if (!cuffReady()) return;
@@ -786,7 +801,17 @@ void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& 
         vkCmdBindVertexBuffers(cmd, 0, 1, &cuffVertices_.buffer, &offset);
         vkCmdBindIndexBuffer(cmd, cuffIndices_.buffer, 0, VK_INDEX_TYPE_UINT32);
         if (cuff->drawPrimary && (cuff->bracerMask & 2u)) draw(cuff->model, cuffCount_, 0);
-        if (cuff->drawRails && railCount_ && (cuff->bracerMask & 1u)) draw(cuff->rails, railCount_, cuffCount_);
+        if (cuff->drawRails && railCount_ && (cuff->bracerMask & 1u)) {
+            // Keep the same indexed draw in all H trials. Limit the scissor to
+            // the top-left pixel or substitute only the fragment shader.
+            const bool pixel = bracerPass() == BracerPass::Pixel;
+            const VkRect2D onePixel{eyeScissor.offset, {1, 1}};
+            if (pixel) vkCmdSetScissor(cmd, 0, 1, &onePixel);
+            if (flatBracerPipeline_) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, flatBracerPipeline_);
+            draw(cuff->rails, railCount_, cuffCount_);
+            if (flatBracerPipeline_) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cuffPipeline_);
+            if (pixel) vkCmdSetScissor(cmd, 0, 1, &eyeScissor);
+        }
         if (cuff->drawBelt && beltReady()) {
             for (int i=0;i<3;++i) draw(cuff->belt[i],beltCount_[i],beltFirst_[i],i ? cuff->beltGlow[i-1] : 0.f);
             if (cuff->showStock) for (int i=0;i<2;++i) {
@@ -874,7 +899,7 @@ VkCommandBuffer HandRenderer::recordSecondary(uint32_t frame, uint32_t eye, VkRe
     const VkRect2D scissor{{0, 0}, extent};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    record(cmd, frame, projection, fromTracking, cuff);
+    record(cmd, frame, projection, fromTracking, scissor, cuff);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return VK_NULL_HANDLE;
     return cmd;
 }

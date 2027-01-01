@@ -24,7 +24,7 @@ inline void drawPaired(game::GameHandler& game, const game::Unit& self, const ui
     // Exercise both edges before paging, without changing either physical pose.
     if (vr.fakeHeadset() && core::envFlagEnabled("WOWEE_VR_ATLAS_PROBE", false)) {
         static unsigned step = 0;
-        if (delayBracers() && state.atlasProbe.previewStep < 2) {
+        if (delayBracers() && (state.atlasProbe.previewStep < 2 || bracerPass() != BracerPass::Default)) {
             w.hand[0].open = w.hand[1].open = false;
         } else if (step < 24) {
             w.hand[0].open = w.hand[0].open && step >= 8 && step < 16;

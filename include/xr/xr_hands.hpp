@@ -92,7 +92,7 @@ public:
     /// alpha cleared, then the hands, which leave alpha 1 where they are seen.
     /// `projection` and `fromTracking` are the eye's (see EyeView).
     void record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& projection,
-                const glm::mat4& fromTracking, const Cuff* cuff = nullptr) const;
+                const glm::mat4& fromTracking, const VkRect2D& eyeScissor, const Cuff* cuff = nullptr) const;
 
     /// The same into a secondary buffer of its own, for a pass that takes only
     /// secondaries. Null when there is nothing to draw.
@@ -136,6 +136,7 @@ private:
     } flasks_[2];
     VkPipeline glassPipeline_ = VK_NULL_HANDLE, liquidPipeline_ = VK_NULL_HANDLE;
     VkPipeline cuffPipeline_ = VK_NULL_HANDLE;
+    VkPipeline flatBracerPipeline_ = VK_NULL_HANDLE;
 
     rendering::VkContext* ctx_ = nullptr;
     Mesh mesh_[2];

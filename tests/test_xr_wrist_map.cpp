@@ -385,6 +385,14 @@ int main(int argc, char** argv) {
         check("left", 5000, 1);
         check("right", 5000, 2);
         assert(!BracerTrial::parse("invalid").diagnosticG);
+        constexpr auto left = BracerTrial::parse("left");
+        static_assert(parseBracerPass("normal", true, left) == BracerPass::Normal);
+        static_assert(parseBracerPass("pixel", true, left) == BracerPass::Pixel);
+        static_assert(parseBracerPass("flat", true, left) == BracerPass::Flat);
+        static_assert(parseBracerPass("", true, left) == BracerPass::Default);
+        static_assert(parseBracerPass("flat", false, left) == BracerPass::Default);
+        static_assert(parseBracerPass("pixel", true, BracerTrial::parse("right")) == BracerPass::Default);
+        static_assert(parseBracerPass("flat", true, {}) == BracerPass::Default);
     }
     {
         wowee::xr::WristLayout layout;
