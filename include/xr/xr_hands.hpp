@@ -4,6 +4,7 @@
 #include <vulkan/vulkan.h>
 
 #include <array>
+#include <vector>
 #include <cstdint>
 
 #include "rendering/vk_utils.hpp"
@@ -61,10 +62,25 @@ public:
     bool create(rendering::VkContext* ctx, VkRenderPass pass);
     void destroy();
     [[nodiscard]] bool ready() const { return pipeline_ != VK_NULL_HANDLE; }
+    bool railsReady() const { return cuffReady() && railCount_; }
+    bool beltReady() const { return cuffReady() && beltCount_[2]; }
     struct Cuff {
+        bool showStock = false;
+        bool liveStock = false;
+        glm::mat4 labels[2]{glm::mat4(1), glm::mat4(1)};
+        glm::vec2 stock[2]{}; // count (-1 pending), rounded-up seconds
+        glm::mat4 belt[3]{glm::mat4(1),glm::mat4(1),glm::mat4(1)};
+        glm::vec2 beltGlow{0};
+        int uncorked = -1;
+        float remaining = 1.f;
+        bool drawBelt = false;
         glm::mat4 model{1.0f};
         glm::vec2 levels{0.0f};
+        glm::mat4 rails{1};
+        bool drawPrimary = true, drawRails = false;
+        unsigned bracerMask = 3;
     };
+    void prepareFlasks(uint32_t frame, const Cuff& cuff);
     [[nodiscard]] bool cuffReady() const { return cuffPipeline_ != VK_NULL_HANDLE; }
 
     /// What both eyes of this frame slot draw: the hands' joints and the light
@@ -76,7 +92,7 @@ public:
     /// alpha cleared, then the hands, which leave alpha 1 where they are seen.
     /// `projection` and `fromTracking` are the eye's (see EyeView).
     void record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& projection,
-                const glm::mat4& fromTracking, const Cuff* cuff = nullptr) const;
+                const glm::mat4& fromTracking, const VkRect2D& eyeScissor, const Cuff* cuff = nullptr) const;
 
     /// The same into a secondary buffer of its own, for a pass that takes only
     /// secondaries. Null when there is nothing to draw.
@@ -103,8 +119,24 @@ private:
     bool createCuff(VkRenderPass pass);
     rendering::AllocatedBuffer cuffVertices_{};
     rendering::AllocatedBuffer cuffIndices_{};
-    uint32_t cuffCount_ = 0;
+    uint32_t cuffCount_ = 0, railCount_ = 0;
+    uint32_t beltFirst_[3]{}, beltCount_[3]{};
+    uint32_t labelFirst_ = 0;
+    struct Range { uint32_t first=0, count=0; };
+    struct Flask {
+        Range shell, plug, seal;
+        std::vector<std::array<glm::vec3,3>> hull;
+        glm::vec3 tint{};
+        struct Slice {
+            rendering::AllocatedBuffer buffer{};
+            uint32_t count=0;
+            glm::vec3 up{};
+            float fraction=-1;
+        } slices[kFrames];
+    } flasks_[2];
+    VkPipeline glassPipeline_ = VK_NULL_HANDLE, liquidPipeline_ = VK_NULL_HANDLE;
     VkPipeline cuffPipeline_ = VK_NULL_HANDLE;
+    VkPipeline flatBracerPipeline_ = VK_NULL_HANDLE;
 
     rendering::VkContext* ctx_ = nullptr;
     Mesh mesh_[2];

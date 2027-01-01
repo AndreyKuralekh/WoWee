@@ -14,5 +14,6 @@ when upgrading any dependency so maintainers can track drift.
 | nlohmann/json | 3.11.3 | https://github.com/nlohmann/json | Single header (`extern/nlohmann/json.hpp`) |
 | stb_image | 2.30 | https://github.com/nothings/stb | Single header |
 | stb_image_write | 1.16 | https://github.com/nothings/stb | Single header |
+| stb_vorbis | 1.22 | https://github.com/nothings/stb/blob/2c980bb59875b0d32144a71867fbdebb2f77cd20/stb_vorbis.c | MIT (alternative A), unmodified. Vorbis backend for miniaudio. |
 | Catch2 | amalgamated (Catch2 v3.x) | https://github.com/catchorg/Catch2 | Vendored `catch_amalgamated.{cpp,hpp}` — test build only |
 | Lua | 5.1.5 | https://www.lua.org/ | Intentionally 5.1 for WoW addon API compatibility |

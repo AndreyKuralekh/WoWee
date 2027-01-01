@@ -1034,6 +1034,10 @@ int lua_Region_GetTop(lua_State* L) {
 int lua_Region_IsMouseOver(lua_State* L) {
     const auto* w = widgetOf(L, 1);
     if (!w || !w->visible) { lua_pushboolean(L, 0); return 1; }
+#ifdef WOWEE_VR
+    // A VR replacement can remove the frame from hit testing without OnHide.
+    if (!w->visibleSlot) { lua_pushboolean(L, 0); return 1; }
+#endif
     const float mx = wowee::addons::LuaEngine::lastMouseX();
     const float my = wowee::addons::LuaEngine::lastMouseY();
     const bool inside = mx >= w->left && mx <= w->left + w->rectW &&

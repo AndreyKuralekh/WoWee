@@ -1,6 +1,6 @@
 // The controllers: the OpenXR actions, and what is done with them.
 //
-// Nothing here reaches the game directly. A stick holds down the keys a
+// The optional live belt uses the standard inventory actions. A stick holds down the keys a
 // keyboard would, a turn is the turn a mouse makes, and from there on the
 // client does what it always did with them - the checks that stop a seated
 // character walking or a chat line being typed into the world included.
@@ -16,6 +16,9 @@
 // pick along (Camera::setPickRay), and the click itself is the mouse's.
 
 #include "xr/xr_system.hpp"
+#include "xr/xr_belt.hpp"
+#include "xr/xr_belt_use.hpp"
+#include "xr/xr_belt_inventory.hpp"
 
 #include "core/application.hpp"
 #include "core/input.hpp"
@@ -47,6 +50,7 @@ struct HapticPulse {
     int startMs;
     int durationMs;
     float amplitude;
+    const char* beltEvent = nullptr;
 };
 
 struct XrSystem::InputData {
@@ -668,12 +672,17 @@ void XrSystem::playHaptic(int hand, HapticPattern pattern) {
 void XrSystem::updateCastHaptics(game::GameHandler* game) {
     if (!input_ || session_ == XR_NULL_HANDLE) return;
     InputData& in = *input_;
-    if (!in.hapticLeft || !in.hapticRight) return;
+    if ((!in.hapticLeft || !in.hapticRight) && beltMode()==BeltMode::Off) return;
     const bool casting = game && game->isCasting() && !game->isChanneling();
     const XrAction hands[] = {in.hapticLeft, in.hapticRight};
     const auto now = std::chrono::steady_clock::now();
-    const auto apply = [this](XrAction hand, int64_t durationNs, float amplitude) {
-        if (hapticStrength_ <= 0.0f) return;
+    const auto apply = [this](XrAction hand, int64_t durationNs, float amplitude,
+                              const char* beltEvent = nullptr, int side = -1) {
+        if (!hand || hapticStrength_ <= 0.0f) {
+            if (beltEvent) LOG_INFO("VR belt: haptic=",beltEvent," hand=",side,
+                                    " skipped=",!hand ? "no_action" : "disabled");
+            return;
+        }
         amplitude *= hapticStrength_;
         XrHapticVibration vibration{};
         vibration.type = XR_TYPE_HAPTIC_VIBRATION;
@@ -683,7 +692,9 @@ void XrSystem::updateCastHaptics(game::GameHandler* game) {
         XrHapticActionInfo info{};
         info.type = XR_TYPE_HAPTIC_ACTION_INFO;
         info.action = hand;
-        xrApplyHapticFeedback(session_, &info, reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+        const auto result = xrApplyHapticFeedback(session_, &info, reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+        if (beltEvent) LOG_INFO("VR belt: haptic=",beltEvent," hand=",side," ms=",durationNs/1000000,
+                                " amplitude=",amplitude," xr_result=",int(result));
     };
     // The patterns, each pulse as its time comes. A hand playing one does
     // not hum meanwhile: the pulse would be lost in it.
@@ -693,7 +704,7 @@ void XrSystem::updateCastHaptics(game::GameHandler* game) {
         const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - in.patternStart[h]).count();
         while (in.patternNext[h] < pattern.size() && ms >= pattern[in.patternNext[h]].startMs) {
             const HapticPulse& pulse = pattern[in.patternNext[h]++];
-            apply(hands[h], static_cast<int64_t>(pulse.durationMs) * 1'000'000, pulse.amplitude);
+            apply(hands[h], static_cast<int64_t>(pulse.durationMs) * 1'000'000, pulse.amplitude, pulse.beltEvent, h);
         }
         // Until its last pulse has ended.
         patterned[h] = !pattern.empty() && ms < pattern.back().startMs + pattern.back().durationMs;
@@ -701,7 +712,7 @@ void XrSystem::updateCastHaptics(game::GameHandler* game) {
     if (!casting) {
         if (in.humming) {
             for (int h = 0; h < 2; ++h) {
-                if (patterned[h]) continue;
+                if (patterned[h] || !hands[h]) continue;
                 XrHapticActionInfo info{};
                 info.type = XR_TYPE_HAPTIC_ACTION_INFO;
                 info.action = hands[h];
@@ -788,6 +799,8 @@ bool XrSystem::setControlSetting(const std::string& key, int value) {
 }
 
 void XrSystem::releasePointer() {
+    if (beltMode() != BeltMode::Off) beltFit().suspend();
+    wrist_.menuInput = {};
     if (!input_) return;
     for (size_t i = 0; i < std::size(kMouseButtons); ++i) {
         if (!input_->mouseHeld[i]) continue;
@@ -1012,7 +1025,18 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     // button is down.
     const bool offTrigger =
         button(session_, leftHanded_ ? in.click : in.buttons[static_cast<size_t>(ControlButton::LeftTrigger)]);
-    const bool offGrip = button(session_, leftHanded_ ? in.grab : in.buttons[static_cast<size_t>(ControlButton::LeftGrip)]);
+    const bool rawOffGrip = button(session_, leftHanded_ ? in.grab : in.buttons[static_cast<size_t>(ControlButton::LeftGrip)]);
+    const bool offGrip = rawOffGrip && !(beltMode()!=BeltMode::Off && beltFit().swallow[leftHanded_ ? 1 : 0]);
+    WristLayout::Hit rayKey = WristLayout::None, fingerKey = WristLayout::None;
+    wrist_.hover = WristLayout::None;
+    if (wrist_.strip) {
+        glm::vec3 where, facing;
+        const bool located = focused && inWorld && !anyHeld && !offTrigger && !offGrip &&
+            handRay(pointingHandSpace(), viewSpace_, frameTime(), where, facing);
+        const bool low = located && where.y < -0.27f && where.y < where.z;
+        wrist_.stow(low, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+    wrist_.hot=-1;
     bool rayOnMenu = false;
     bool rayNearMenu = false;
     float menuDistance = 0.0f;
@@ -1048,7 +1072,12 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                                    0.5f - glm::dot(onFace, turn * glm::vec3(0.0f, 1.0f, 0.0f)) / menuSize.height);
                 fingerOver = uv.x >= 0.0f && uv.x <= 1.0f && uv.y >= 0.0f && uv.y <= 1.0f && fingerDepth < kOver &&
                              fingerDepth > -kThrough;
-                fingerAt = pixel(uv);
+                if (wrist_.active) {
+                    fingerKey = wrist_.shown.hit(uv);
+                    if (wrist_.paired() && fingerOver) wrist_.hot=WristLayout::cell(uv);
+                    fingerOver = fingerOver && fingerKey != WristLayout::None;
+                    fingerAt = wrist_.shown.toWindow(uv) * (window / handPanelWindow_);
+                } else fingerAt = pixel(uv);
             }
             if (handRay(offHandSpace(), menuSpace, frameTime(), origin, direction)) {
                 constexpr float kLetGo = 0.03f;  // metres beyond the menu's edge before the ray lets it go
@@ -1057,11 +1086,28 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
                 const glm::vec2 slack(kLetGo / menuSize.width, kLetGo / menuSize.height);
                 rayNearMenu = menuDistance > 0.0f && uv.x >= -slack.x && uv.x <= 1.0f + slack.x &&
                               uv.y >= -slack.y && uv.y <= 1.0f + slack.y;
-                rayAt = pixel(uv);
+                if (wrist_.active) {
+                    rayKey = wrist_.shown.hit(uv);
+                    if (wrist_.paired() && rayOnMenu) wrist_.hot=WristLayout::cell(uv);
+                    rayOnMenu = rayOnMenu && rayKey != WristLayout::None;
+                    rayNearMenu = rayOnMenu;
+                    rayAt = wrist_.shown.toWindow(uv) * (window / handPanelWindow_);
+                } else rayAt = pixel(uv);
             }
         }
     }
-    if (!anyHeld) {
+    if (focused && inWorld && wrist_.paired() && !rayOnMenu && !fingerOver) {
+        XrRect2Di crop{};
+        glm::vec2 uv{};
+        if (handPanelQuad(3,space,quad,size,crop) && handRay(offHandSpace(),space,frameTime(),origin,direction)
+            && meet(quad,size,menuDistance,uv) && glm::distance(uv,glm::vec2(.5f))<.49f) {
+            rayOnMenu=rayNearMenu=true;
+            rayKey=WristLayout::Map;
+            rayAt=in.mouseAt;
+        }
+    }
+    auto& menuInput = wrist_.menuInput;
+    if (!anyHeld && !menuInput.held) {
         const bool wasRay = in.menuRay;
         const bool wasFinger = in.fingerOnMenu;
         in.menuRay = in.menuRay ? rayNearMenu : rayOnMenu && !offTrigger && !offGrip;
@@ -1083,6 +1129,28 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         in.fingerDown = fingerOver && fingerDepth < kRelease;
     }
     const bool menuTaken = in.menuRay || in.fingerOnMenu;
+    if (wrist_.active && menuTaken) wrist_.hover = in.menuRay ? rayKey : fingerKey;
+    // The switch belongs only to this surface. Never forward either edge to
+    // FrameXML, even when the new strip moves under the held trigger.
+    const bool pairedRight=wrist_.paired() && wrist_.shown.hand[1].deck.derived;
+    WristLayout::Button key{};
+    if (pairedRight && menuTaken && !anyHeld && !offGrip && focused && inWorld) {
+        if (wrist_.hover==WristLayout::Map) key.kind=WristLayout::Map;
+        else if (wrist_.hot>=0 && wrist_.hot<14 && wrist_.hover!=WristLayout::None)
+            key=wrist_.shown.buttons[wrist_.hot];
+    }
+    const bool menuPress = pairedRight ? menuInput.pairedSample(key,in.menuRay?offTrigger:in.fingerDown,
+                                                   in.fingerOnMenu,wrist_.shown.target) :
+        directWristMenu() && menuInput.sample(
+        wrist_.menuVisible() && wrist_.hover == WristLayout::Menu && !wrist_.blocked &&
+            !anyHeld && !offGrip && focused && inWorld,
+        in.menuRay ? offTrigger : in.fingerDown, in.fingerOnMenu, wrist_.shown.menuPixel);
+    const bool switching = wrist_.hover == WristLayout::Switch && !anyHeld && !menuPress;
+    const bool wasBlocked = wrist_.blocked;
+    const bool swallowed = menuPress || wrist_.toggle(switching && ((in.menuRay && offTrigger) || in.fingerDown),
+                                          offTrigger || offGrip || (fingerOver && fingerDepth < kRelease));
+    if (debug_ && !wasBlocked && wrist_.blocked)
+        LOG_INFO("VR wrist map: switch to ", wrist_.strip ? "strip" : "map");
 
     // The panels on the wrist and the windows on their own first: they are
     // nearer, and stand in front of the big one. The nearest the ray meets
@@ -1092,10 +1160,18 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     float barDistance = 0.0f;
     int windowHit = -1;
     const char* surface = "none";  // what the pointer is on, for the log
+    int actionRow = 0;
+    int nearRow = 0;
+    float nearMm = 12.0f;
+    glm::vec2 nearUv(0.0f);
+    WristLayout::Button leftKey{};
+    const bool pairedLeft=wrist_.paired() && wrist_.shown.hand[0].deck.derived;
     if (menuTaken) {
         surface = in.menuRay ? "menu by the other ray" : "menu by the finger";
         onPanel = true;
-        at = in.menuRay ? rayAt : fingerAt;
+        at = switching || swallowed ? in.mouseAt : in.menuRay ? rayAt : fingerAt;
+        if (wrist_.active && wrist_.hover == WristLayout::None) at = in.mouseAt;
+        if (pairedRight && key.kind!=WristLayout::Native && key.kind!=WristLayout::Menu) at=in.mouseAt;
         in.beamLength = in.menuRay ? menuDistance : 0.0f;
     } else if (focused && inWorld && windowWidth > 0 && windowHeight > 0) {
         const glm::vec2 window(static_cast<float>(windowWidth), static_cast<float>(windowHeight));
@@ -1113,10 +1189,53 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             XrRect2Di crop{};
             float distance = 0.0f;
             glm::vec2 uv(0.0f);
-            if (handPanelQuad(which, space, quad, size, crop) && aimRay(space, frameTime(), origin, direction) &&
-                meet(quad, size, distance, uv) && distance < nearest) {
-                take(distance, handPanelRect_[which], handPanelWindow_, uv);
-                surface = which == 0 ? "action bar" : "target";
+            if (!handPanelQuad(which, space, quad, size, crop) || !aimRay(space, frameTime(), origin, direction))
+                continue;
+            const bool hit = meet(quad, size, distance, uv);
+            const bool actions = which == 0 || actionRows_.active;
+            // Observe edge misses without extending a hit area into the world.
+            if (debug_ && actions && !hit && distance > 0) {
+                const glm::vec2 outside = uv - glm::clamp(uv, glm::vec2(0), glm::vec2(1));
+                const float mm = 1000 * glm::length(outside * glm::vec2(size.width, size.height));
+                if (mm < nearMm) {
+                    nearMm = mm;
+                    nearRow = static_cast<int>(which) + 1;
+                    nearUv = uv;
+                }
+            }
+            if (hit && distance < nearest && pairedLeft) {
+                const auto& view=wrist_.shown;
+                if (which==1) {
+                    if (glm::distance(uv,glm::vec2(.5f))>=.49f) continue;
+                    leftKey.kind=WristLayout::Player;
+                    nearest=in.beamLength=distance;
+                    onPanel=true;
+                    at=in.mouseAt;
+                    surface="player medallion";
+                } else {
+                    const int row=uv.y>=.5f;
+                    const int col=PairGrid::spellColumn(uv.x);
+                    if (col==6) {
+                        const auto& r=view.arrow[row];
+                        leftKey={WristLayout::Native,row?"ActionBarDownButton":"ActionBarUpButton",
+                                 glm::vec2(r)+glm::vec2(r.z,r.w)*.5f};
+                        take(distance,r,handPanelWindow_,{.5f,.5f});
+                        surface="page";
+                    } else {
+                        actionRow=row+1;
+                        take(distance,actionGrid_.cells[6*row+col],handPanelWindow_,{.5f,.5f});
+                        surface=row?"paired 7-12":"paired 1-6";
+                    }
+                }
+            } else if (hit && distance < nearest) {
+                actionRow = actions ? static_cast<int>(which) + 1 : 0;
+                if (actionRows_.active) {
+                    take(distance, actionRows_.row[which].source, handPanelWindow_, uv);
+                    surface = which == 0 ? "actions 1-6" : "actions 7-12";
+                } else {
+                    take(distance, handPanelRect_[which], handPanelWindow_, uv);
+                    surface = which == 0 ? "action bar" : "target";
+                }
             }
         }
         if (aimRay(localSpace_, frameTime(), origin, direction)) {
@@ -1179,6 +1298,9 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         }
     }
 
+    if (!onPanel || windowHit >= 0 || moving) { actionRow = 0; leftKey={}; }
+    if (anyHeld || !focused || !inWorld) leftKey={};
+    const bool leftTaken=wrist_.leftInput.pairedSample(leftKey,trigger,false,0);
     if (in.pinned && anyHeld && onPanel) {
         // Some twenty pixels of the window: more than a hand shakes on the
         // small wrist panel, less than any drag that means it.
@@ -1197,7 +1319,7 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
             LOG_WARNING("VR: pointer jumped from ", in.mouseAt.x, ",", in.mouseAt.y, " to ", at.x, ",", at.y,
                         " on the ", surface, anyHeld ? ", a button held" : "");
         }
-        if (moved < kSteadyWithin) at = in.mouseAt + (at - in.mouseAt) * 0.5f;
+        if (moved < kSteadyWithin && wrist_.hover != WristLayout::Menu && !wrist_.paired()) at = in.mouseAt + (at - in.mouseAt) * 0.5f;
         if (moved > 1.0f) {
             in.mouseAt = at;
             SDL_WarpMouseInWindow(window, at.x, at.y);
@@ -1227,7 +1349,178 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
     // squeezed on an action bar button puts that button in the glowing frame.
     // Either keeps the grip until it is let go.
     const bool pointGrip = button(session_, leftHanded_ ? leftGrip : in.grab);
-    if (pointGrip && !in.gripWasDown && !menuTaken && !in.mouseHeld[1]) {
+    const bool gripPressed = pointGrip && !in.gripWasDown;
+    const char* result = nullptr;
+    int selected = -1;
+    if (beltMode() != BeltMode::Off) {
+        // Compare to the last displayed loops. Consume the entire winning squeeze,
+        // even if that hand subsequently passes through a wrist menu or sheath.
+        auto& fit = beltFit();
+        const int point = leftHanded_ ? 0 : 1;
+        const int other = 1-point;
+        auto* game = core::Application::getInstance().getGameHandler();
+        const bool useItems=beltUseEnabled() && !fake_;
+        auto& use=beltUse();
+        const auto now=BeltUse::Clock::now();
+        if (useItems && game && inWorld) use.sync(game->getPlayerGuid(),game->isInCombat(),now);
+        const bool live = focused && inWorld && firstPerson() && game && !game->isMounted() &&
+            !game->isInVehicle() && !game->isOnTransport() && !game->isOnTaxiFlight() &&
+            !game->isPlayerDead() && fit.shown && localSpace_ && frameTime();
+        const auto locate = [&](XrSpace source, glm::mat4& pose) {
+            XrSpaceLocation loc{};
+            loc.type = XR_TYPE_SPACE_LOCATION;
+            constexpr auto flags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if (!source || XR_FAILED(xrLocateSpace(source,localSpace_,frameTime(),&loc)) ||
+                (loc.locationFlags & flags) != flags) return false;
+            const auto& p = loc.pose.position;
+            const auto& q = loc.pose.orientation;
+            pose = glm::mat4_cast(glm::quat(q.w,q.x,q.y,q.z));
+            pose[3] = glm::vec4(p.x,p.y,p.z,1);
+            return true;
+        };
+        BeltHand hands[2];
+        hands[point].grip = pointGrip;
+        hands[other].grip = rawOffGrip;
+        glm::mat4 head(1);
+        if (live && locate(viewSpace_,head)) {
+            const bool busy = anyHeld || trigger || offTrigger || moving || menuTaken || wrist_.blocked ||
+                menuPress || swallowed || game->isCasting() || game->isChanneling() ||
+                game->isAwaitingGroundTarget() || in.loadedWanted || (io && io->WantTextInput);
+            // Pick with the palm that belongs to the rendered hand, never the
+            // origin of the controller's pointing ray. Require its live action.
+            for (int h=0;h<2;++h) {
+                glm::mat4 aim(1);
+                hands[h].valid = handsInWorld_.tracked[h] &&
+                    locate(h==point ? pointingHandSpace() : offHandSpace(),aim);
+                if (!hands[h].valid) continue;
+                hands[h].wrist = handsInWorld_.joint[h][XR_HAND_JOINT_WRIST_EXT];
+                hands[h].pose = BeltFit::gripPose(handsInWorld_.joint[h][XR_HAND_JOINT_PALM_EXT]);
+            }
+            hands[point].blocked = busy || rawOffGrip || (onPanel && (overUi || actionRow || windowHit>=0)) ||
+                                   (drawByReach_ && handAtSheath());
+            hands[other].blocked = busy || pointGrip;
+            if (gripPressed && !hands[point].blocked && hands[point].valid) {
+                glm::vec3 from,along;
+                if (pickRay(from,along)) {
+                    rendering::Ray ray{};
+                    ray.origin=from;
+                    ray.direction=along;
+                    hands[point].blocked=ui::pickScene(*game,ray,ui::ScenePickParams{}).resolve()!=0;
+                }
+            }
+        }
+        for (int h=0;h<2;++h) {
+            if (!hands[h].grip || fit.down[h] || !hands[h].valid) continue;
+            const auto dist = [&](int i) {
+                return 1000.f*glm::distance(glm::vec3(hands[h].pose[3]),glm::vec3(fit.resting[i][3]));
+            };
+            LOG_INFO("VR belt: squeeze hand=",h," mana_mm=",dist(0)," life_mm=",dist(1),
+                     " blocked=",hands[h].blocked);
+        }
+        const int oldNear[2]{fit.nearSlot[0],fit.nearSlot[1]};
+        const int oldOwner=fit.owner, oldSlot=fit.slot;
+        const auto previousSince=fit.since;
+        static const bool gripGrace = [] {
+            const char* value = std::getenv("WOWEE_VR_BELT_GRACE");
+            return !value || std::string_view(value) != "0";
+        }();
+        const auto previousTime=fit.last;
+        const auto event=fit.update(hands,glm::vec3(head[3]),-glm::vec3(head[2]),frameTime(),gripGrace,useItems);
+        if (oldOwner>=0 && previousTime && (fit.last<=previousTime || fit.last-previousTime>=BeltFit::sipNs)) {
+            LOG_INFO("VR belt: timing hand=",oldOwner," gap_ms=",double(fit.last-previousTime)/1e6,
+                     " valid=",hands[oldOwner].valid," grip=",hands[oldOwner].grip,
+                     " kept=",fit.owner==oldOwner," confirmed=",fit.confirmed);
+        }
+        for (int h=0;h<2;++h) {
+            if (fit.nearSlot[h]>=0 && oldNear[h]!=fit.nearSlot[h]) {
+                LOG_INFO("VR belt: hover hand=",h," slot=",fit.nearSlot[h]);
+                // Returning a flask near the belt must not cut off a queued double pulse.
+                if (in.patternNext[h]<in.pattern[h].size() && in.pattern[h].back().beltEvent) continue;
+                in.pattern[h] = {{0,26,.32f,"hover"}};
+                in.patternStart[h] = std::chrono::steady_clock::now();
+                in.patternNext[h] = 0;
+            }
+        }
+        if (oldOwner>=0 && fit.owner==oldOwner && !fit.attempted) {
+            static int64_t nextSample = 0;
+            if (fit.last >= nextSample || previousSince != fit.since) {
+                LOG_INFO("VR belt: sip hand=",oldOwner," mm=",int(fit.distance*1000),
+                         " tilt=",fit.tilt," inward=",fit.inward," dwell_ms=",
+                         fit.since ? (fit.last-fit.since)/1000000 : 0);
+                nextSample = fit.last+100000000;
+            }
+        }
+        const auto feedback=[&](int h,bool success) {
+            if (success) in.pattern[h]={{0,95,1.f,"drink1"},{180,120,.95f,"drink2"}};
+            else in.pattern[h]={{0,55,.38f,"refused"}};
+            in.patternStart[h]=now;
+            in.patternNext[h]=0;
+        };
+        if (useItems) {
+            const auto reply=use.poll();
+            if (reply.result!=BeltUse::Reply::None) {
+                const bool success=reply.result==BeltUse::Reply::Success;
+                const bool same=fit.owner==reply.hand && fit.takenAt==reply.grip;
+                LOG_INFO("VR belt: reply=",success ? "success" :
+                         reply.result==BeltUse::Reply::Timeout ? "timeout" : "failed",
+                         " item=",use.request.item," hand=",reply.hand," same_grip=",same,
+                         " combat_lock=",use.combatLock," practice=0");
+                if (same && success) fit.confirmDrink();
+                if (same || (live && fit.owner<0)) feedback(reply.hand,success);
+            }
+        }
+        if (event != BeltFit::Event::None) {
+            const int h = fit.owner>=0 ? fit.owner : oldOwner;
+            const int i = fit.slot>=0 ? fit.slot : oldSlot;
+            const char* action = event==BeltFit::Event::Take ? "take" :
+                event==BeltFit::Event::Request ? "request" :
+                event==BeltFit::Event::Drink ? "drink" : event==BeltFit::Event::Cancel ? "cancel" : "return";
+            LOG_INFO("VR belt: action=",action," hand=",h," slot=",i," practice=",int(!useItems));
+            if (event==BeltFit::Event::Take) {
+                if (useItems) {
+                    const auto potion=beltInventory(*game).slots[i];
+                    use.picked=use.display(now)==0 && !potion.seconds ? findBeltStack(*game,potion) : BeltStack{};
+                    LOG_INFO("VR belt: pickup item=",potion.item," bound=",bool(use.picked.guid),
+                             " category_ms=",use.picked.durationMs);
+                }
+                in.pattern[h]={{0,60,.72f,"take"}};
+                in.patternStart[h]=now;
+                in.patternNext[h]=0;
+            } else if (event==BeltFit::Event::Drink) {
+                LOG_INFO("VR belt: sip confirmed hand=",h," mm=",int(fit.distance*1000),
+                         " tilt=",fit.tilt," inward=",fit.inward," dwell_ms=",(fit.last-fit.since)/1000000);
+                feedback(h,true);
+            } else if (event==BeltFit::Event::Request && useItems && live) {
+                const auto potion=beltInventory(*game).slots[i];
+                const auto player=std::dynamic_pointer_cast<game::Unit>(
+                    game->getEntityManager().getEntity(game->getPlayerGuid()));
+                const bool safe=sessionState_==XR_SESSION_STATE_FOCUSED && !fake_ && hands[h].valid &&
+                    hands[h].grip && !hands[h].blocked && game->getState()==game::WorldState::IN_WORLD &&
+                    game->getSocket() && player && player->getHealth()>0 && !game->isLoggingOut() &&
+                    !game->isRestoring() && !game->isTradeOpen() && !game->isBankOpen() &&
+                    !game->isAwaitingItemTarget() && !game->isAwaitingUnitTarget();
+                const bool needs=player && (i==1 ? player->getHealth()<player->getMaxHealth() :
+                    player->getPowerType()==0 && player->getPowerByType(0)<player->getMaxPowerByType(0));
+                const char* reason=use.sip(*game,findBeltStack(*game,potion),safe,needs,potion.seconds,
+                                           h,fit.takenAt,now);
+                LOG_INFO("VR belt: use=",reason ? reason : "pending"," item=",potion.item,
+                         " spell=",potion.spell," hand=",h," seconds=",potion.seconds," practice=0");
+                if (reason) feedback(h,false);
+            } else if (useItems) {
+                use.picked={};
+            }
+        }
+        if (fit.swallow[point]) {
+            in.gripTaken = true;
+            result = "belt";
+        }
+    }
+    if (gripPressed && !menuTaken && !in.mouseHeld[1] && !result &&
+        (leftKey.kind!=WristLayout::None || leftTaken)) {
+        in.gripTaken=true;
+        result="wrist";
+    }
+    if (gripPressed && !menuTaken && !in.mouseHeld[1] && !result) {
         // Not in the saddle, on a taxi or in a vehicle: no weapon is drawn
         // there, and the grip stays the right button.
         game::GameHandler* game = core::Application::getInstance().getGameHandler();
@@ -1246,16 +1539,26 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         if (drawByReach_ && inWorld && !riding && handAtSheath() && !onSomeone()) {
             sheathToggle_ = true;
             in.gripTaken = true;
+            result = "weapon";
         } else if (onPanel) {
-            for (int i = 0; i < static_cast<int>(actionButtonRects_.size()); ++i) {
-                const glm::vec4& r = actionButtonRects_[static_cast<size_t>(i)];
-                if (r.z > 0.0f && at.x >= r.x && at.x < r.x + r.z && at.y >= r.y && at.y < r.y + r.w) {
-                    loadedSlot_ = i;
-                    in.gripTaken = true;
-                    break;
-                }
+            selected = actionAt(actionButtonRects_, at);
+            if (selected >= 0) {
+                loadedSlot_ = selected;
+                in.gripTaken = true;
+                result = "selected";
             }
         }
+    }
+    if (debug_ && inWorld && gripPressed) {
+        if (!result) result = menuTaken ? "menu" : in.mouseHeld[1] ? "held" :
+                              actionRow ? actionGrid_.miss(at) : nearRow ? "edge" : "outside";
+        const int cell = actionRow ? actionAt(actionGrid_.cells, at) : -1;
+        const bool edge = !actionRow && nearRow && !menuTaken;
+        LOG_INFO("VR action grip: slot=", selected + 1, " page=", actionGrid_.page,
+                 " rows=", actionRows_.active ? 2 : 1, " row=", actionRow, " cell=", cell + 1,
+                 " result=", result, " xy=", at.x, ",", at.y, " surface=", surface,
+                 " nearRow=", edge ? nearRow : 0, " edgeMm=", edge ? nearMm : 0,
+                 " nearUV=", edge ? nearUv.x : 0, ",", edge ? nearUv.y : 0);
     }
     if (!pointGrip) in.gripTaken = false;
     in.gripWasDown = pointGrip;
@@ -1263,7 +1566,8 @@ void XrSystem::updatePointer(SDL_Window* window, bool inWorld) {
         menuTaken ? (in.menuRay && offTrigger) || in.fingerDown : trigger && !moving && (barHit < 0 || in.mouseHeld[0]),
         menuTaken ? in.menuRay && offGrip : pointGrip && !in.gripTaken};
     for (size_t i = 0; i < std::size(kMouseButtons); ++i) {
-        const bool down = wanted[i] && (in.mouseHeld[i] || onPanel || tracked);
+        const bool down = !switching && !swallowed && !leftTaken &&
+            !(pairedRight && menuTaken && !anyHeld) && wanted[i] && (in.mouseHeld[i] || onPanel || tracked);
         if (down == in.mouseHeld[i]) continue;
         if (down && !in.mouseHeld[0] && !in.mouseHeld[1]) {
             in.steady = inWorld && !(onPanel && overUi);
@@ -1408,10 +1712,12 @@ void XrSystem::updateControllers(rendering::CameraController* camera, bool inWor
         down[i] = !typing && button(session_, buttonSource(in.buttons, in.click, in.grab, i, leftHanded_));
         // The other hand's trigger and grip are the mouse's while its ray has
         // the menu on the wrist.
-        if (in.menuRay && (i == static_cast<size_t>(ControlButton::LeftTrigger) ||
+        if ((in.menuRay || wrist_.blocked) && (i == static_cast<size_t>(ControlButton::LeftTrigger) ||
                            i == static_cast<size_t>(ControlButton::LeftGrip))) {
             down[i] = false;
         }
+        if (i == static_cast<size_t>(ControlButton::LeftGrip) && beltMode()!=BeltMode::Off &&
+            beltFit().swallow[leftHanded_ ? 1 : 0]) down[i] = false;
         if (down[i] && isModifierFunction(controls_.plain[i])) modifier = true;
     }
     bool keyWanted[kControlFunctionCount] = {};

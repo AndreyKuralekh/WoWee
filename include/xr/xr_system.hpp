@@ -31,6 +31,8 @@
  */
 
 #include "xr/xr_controls.hpp"
+#include "xr/xr_action_rows.hpp"
+#include "xr/xr_wrist_map.hpp"
 #include "xr/xr_body_capture.hpp"
 #include "xr/xr_hands.hpp"
 #include <glm/glm.hpp>
@@ -70,6 +72,8 @@ struct EyeView {
     /// coordinate in the thousands leaves floats a millimetre to work with
     /// and a hand a foot away shakes by pixels as the head moves.
     glm::mat4 fromTracking{1.0f};
+    // World axes, in yards, BEFORE adding the large character position.
+    glm::vec3 eyeOffset{0.0f};
 };
 
 /// What a stereo frame is drawn from. `center` sees everything either eye
@@ -219,6 +223,13 @@ public:
     /// panel, the windows, the hands and the ray. For this frame only, in
     /// units of a canvas that covers the sheet; no pointer ever meets it.
     /// `texture` as in HeadPicture::set.
+    bool standardWristScale() const { return handPanelSize_ == 1.f; }
+    bool leftRailsWanted() const {
+        return leftRailsMode() && handPanels_ && actionRows_.active && rightHandPoints() && standardWristScale();
+    }
+    const ActionGrid& wristGrid() const { return actionGrid_; }
+    WristState& wristState() { return wrist_; }
+    void setWristPicture(const ImDrawList& list, const WristPicture& picture, VkDescriptorSet atlas);
     void setHeadPicture(const ImDrawList& list, float width, float height, VkDescriptorSet texture);
 
     /// Whether there is such a sheet to draw on. Without it - a runtime that
@@ -407,7 +418,7 @@ public:
     /// frame, in window pixels as x, y, width, height; a zero size where one
     /// is not shown. The grip of the hand that points, squeezed on one, puts
     /// it in the glowing frame.
-    void setActionButtonRects(const std::array<glm::vec4, 12>& rects) { actionButtonRects_ = rects; }
+    void setActionButtonRects(const ActionRects& rects, const ActionRows& rows, const ActionGrid& grid);
     /// Which of them is in the glowing frame, 0 to 11: what the loaded action
     /// (the left trigger, unless rebound) fires.
     [[nodiscard]] int loadedSlot() const { return loadedSlot_; }
@@ -590,7 +601,7 @@ private:
     /// Where the panel stands: the space it is placed in, its pose there and
     /// its size in metres. False before there is a panel.
     [[nodiscard]] bool panelQuad(XrSpace& space, XrPosef& pose, XrExtent2Df& size) const;
-    /// A panel on the hand: 0 the action bar, 1 the target frame. The space is
+    /// A panel on the hand: 0 the action bar, 1 its second row or the target frame. The space is
     /// the off hand's own, so the compositor keeps it on the hand; `crop` is
     /// the part of the panel's image it shows. False while it is not shown.
     [[nodiscard]] bool handPanelQuad(uint32_t which, XrSpace& space, XrPosef& pose, XrExtent2Df& size,
@@ -679,6 +690,9 @@ private:
     float waterCaustics_ = 1.0f;
     bool waterfallMist_ = true;
     bool sheathToggle_ = false;
+    void reportActionRows(const ActionRows& rows) const;
+    ActionRows actionRows_{};
+    ActionGrid actionGrid_{};
     std::array<glm::vec4, 12> actionButtonRects_{};
     int loadedSlot_ = 0;
     bool pointerHasMouse_ = false;
@@ -688,6 +702,8 @@ private:
     bool showHands_ = true;
     float handTone_ = 0.5f;
     bool handPanels_ = true;
+    WristState wrist_;
+    void recordWrist(VkCommandBuffer cmd, VkImage source, VkExtent2D extent);
     float handPanelSize_ = 1.0f;
     glm::vec4 handPanelRect_[3]{};  // the action bar, the target frame, the menu; window pixels
     glm::vec4 barsRect_{};          // the bottom bars with their art; window pixels

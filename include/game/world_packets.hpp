@@ -1930,6 +1930,8 @@ struct ItemQueryResponseData {
     struct ItemSpell {
         uint32_t spellId = 0;
         uint32_t spellTrigger = 0; // 0=Use, 1=Equip, 2=ChanceOnHit, 5=Learn
+        uint32_t spellCategory = 0;
+        int32_t categoryCooldownMs = 0;
     };
     std::array<ItemSpell, 5> spells{};
     uint32_t bindType = 0;      // 0=none, 1=BoP, 2=BoE, 3=BoU, 4=BoQ

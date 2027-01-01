@@ -31,6 +31,9 @@
 #include "rendering/vk_utils.hpp"
 #include "xr/xr_glow.hpp"
 #include "xr/xr_hands.hpp"
+#include "xr/xr_belt.hpp"
+#include "xr/xr_belt_inventory.hpp"
+#include "xr/xr_belt_use.hpp"
 #include "xr/xr_wrist_capture.hpp"
 #include "xr/xr_system.hpp"
 
@@ -93,11 +96,17 @@ struct Renderer::VrEyes {
     bool handsThisFrame = false;
     xr::HandRenderer::Cuff cuff;
     bool cuffVisible = false;
+    bool beltLogged = false;
+    xr::BeltStock beltStock;
+    bool beltEligible[2]{};
+    std::chrono::steady_clock::time_point stockRefresh{};
+    float beltFacing = 0;
     bool cuffReported = false;
     int cuffStep = -1;
     std::chrono::steady_clock::time_point cuffStart{};
 
     xr::StereoViews views;
+    glm::vec3 avatarBase{0};
     bool viewsValid = false;
     bool refusedLogged = false;
     std::chrono::steady_clock::time_point probeStart{};
@@ -324,6 +333,7 @@ bool Renderer::vrEnsureEyeSecondaries() {
 // between them, so the frame's culling and its per-frame data are those of the
 // head rather than of where the game left its camera.
 void Renderer::vrBeginViews() {
+    if (characterRenderer) characterRenderer->clearLateWrist();
     vrWorldInEyes_ = false;
     if (vrEyes_) vrEyes_->viewsValid = false;
     // Until this frame turns out to be seen from the character's eyes.
@@ -487,6 +497,10 @@ void Renderer::vrBeginViews() {
         }
         if (xr::system().firstPerson()) {
             reference = glm::vec3(followed->x + eyeShift.x, followed->y + eyeShift.y, eyeZ);
+            // CameraController follows characterPosition. Keep the difference
+            // before either endpoint has been translated into the world.
+            vrEyes_->avatarBase = glm::vec3(-eyeShift,
+                -cameraController->followedEyeHeight()+vrSeatedEyeDrop_-vrRearShift_.z);
             vrInCharacterEyes_ = true;
             // The body below the eyes, without the head they are in; vrPlaceBody
             // stands it under them.
@@ -557,6 +571,8 @@ void Renderer::vrBeginViews() {
                 static const bool stopProbe = core::envFlagEnabled("WOWEE_VR_STOP_PROBE", false);
                 if (stopProbe) wrist[3].z = -0.34f;
                 static const bool cuffProbe = core::envFlagEnabled("WOWEE_VR_CUFF_PROBE", false);
+                if (hand == 0 && xr::meridianMode() && core::envFlagEnabled("WOWEE_VR_UI_PROBE", false))
+                    wrist[3] = glm::vec4(-.32f,-.30f,-.18f,1);
                 if (hand == 0 && cuffProbe && vrEyes_->hands.cuffReady()) {
                     // Hold out the left wrist and turn the palm up for the eye dumps.
                     const float roll = vrEyes_->cuffStep == 3 ? 135.0f : 180.0f;
@@ -586,8 +602,77 @@ void Renderer::vrBeginViews() {
                     }
                 }
             } else {
+                if (xr::watchMode() == xr::WatchMode::B4 && hand == (xr::system().rightHandPoints() ? 1 : 0))
+                    xr::system().wristState().lateSync = {};
+                if (hand == 0 && xr::leftRailsMode()) xr::system().wristState().railSync = {};
                 vrWristSeen_[hand] = false;
                 continue;
+            }
+            if (xr::opaqueWatch()) {
+                auto& state = xr::system().wristState();
+                if (xr::watchMode() == xr::WatchMode::B4 && hand == (xr::system().rightHandPoints() ? 1 : 0)) {
+                    static const bool probe = core::envFlagEnabled("WOWEE_VR_UI_PROBE", false);
+                    if (hands.fake && probe) {
+                        const float t = float(state.sampleNs % 10'000'000'000LL) * 1e-9f;
+                        if (xr::meridianMode()) {
+                            // Watch gesture across the chest. Turn the face away
+                            // twice to exercise closing and reopening in eye dumps.
+                            static const auto start = std::chrono::steady_clock::now();
+                            const float seconds = std::chrono::duration<float>(
+                                std::chrono::steady_clock::now()-start).count();
+                            const glm::vec3 z(.8f,-.48f,.36f), y(0,.60f,.80f);
+                            wrist = glm::mat4(glm::mat3(glm::cross(y,z),y,z));
+                            const float x = core::envFlagEnabled("WOWEE_VR_RAIL_PROBE",false) ? .105f : -.098f;
+                            wrist[3] = glm::vec4(x,-.26f,-.32f,1.f);
+                            // Leave the face readable for the target/menu trial at 19 s.
+                            const float away = xr::directWristMenu() ? 14.f : 18.f;
+                            if (seconds < 2.4f || (seconds > away && seconds < away + 4.f))
+                                wrist = glm::rotate(wrist,1.50f,glm::vec3(0,0,1));
+                        }
+                        wrist[3].x += .024f * std::sin(3.14159265f*t);
+                        wrist = glm::rotate(wrist, .14f * std::sin(6.2831853f*t), glm::vec3(0,0,1));
+                    }
+                    const auto source = state.lateSync.select(hand,wrist,true,state.sampleNs,
+                                                               xr::watchArms().solvedTime(hand));
+                    auto& late = state.late;
+                    late.prepare(hand,state.sampleNs,source,wrist);
+                    if (late.weight > 0 && (!characterRenderer ||
+                        !characterRenderer->drawLateWrist(characterInstanceId,hand,
+                            glm::mat3(hands.trackingToWorld),late.shift,late.turn))) {
+                        late = {};
+                        late.anchor = source;
+                        late.displayNs = state.sampleNs;
+                        late.side = hand;
+                    }
+                }
+                if (hands.fake && xr::meridianM1() && core::envFlagEnabled("WOWEE_VR_RAIL_PROBE",false)) {
+                    if (hand == 0) {
+                        const glm::vec3 z(-.8f,-.48f,.36f), y(0,.60f,.80f);
+                        wrist = glm::mat4(glm::mat3(glm::cross(y,z),y,z));
+                        wrist[3] = glm::vec4(-.105f,-.265f,-.36f,1.f);
+                    }
+                }
+                if (hand == 0 && xr::leftRailsMode())
+                    state.railAnchor = state.railSync.select(0,wrist,true,state.sampleNs,
+                                                           xr::watchArms().solvedTime(0));
+                xr::watchArms().markWrist(hand, state.sampleNs);
+                if (hands.fake) state.probeWrist[hand] = wrist;
+            }
+            // Offline eye dumps only. The same wrist drives the avatar and the held mesh.
+            if (hands.fake && xr::beltMode()!=xr::BeltMode::Off &&
+                core::envFlagEnabled("WOWEE_VR_BELT_PROBE",false)) {
+                auto& fit = xr::beltFit();
+                const int side = xr::beltMode()==xr::BeltMode::High ? 1 : 0;
+                const float sign = hand ? 1.f : -1.f;
+                static const auto start = std::chrono::steady_clock::now();
+                const float t = std::chrono::duration<float>(std::chrono::steady_clock::now()-start).count();
+                wrist = glm::rotate(glm::mat4(1),-sign*(1.65f+1.16f*std::sin(t)),glm::vec3(0,0,1));
+                wrist[3] = glm::vec4(sign*.235f,-.38f,-.22f,1);
+                if (hand==side) {
+                    wrist[3] = glm::vec4(sign*.105f,-.295f,-.28f,1);
+                    fit.owner = fit.slot = side;
+                    fit.held = xr::BeltFit::carried(wrist,side);
+                }
             }
             vrWristSeen_[hand] = true;
             vrWristOffset_[hand] = glm::vec3(hands.trackingToWorld * wrist[3]) - reference;
@@ -706,6 +791,8 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
     vrBodyOffset_ = glm::vec2(0.0f);
     if (!vrBodyShown_ || !cameraController) return;
     if (animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) return;
+    // The belt follows the upper body, not the strafing legs or the walking bob.
+    if (vrEyes_) vrEyes_->beltFacing = glm::radians(cameraController->getYaw());
     // Strafing, the legs go the way it walks and the chest is turned back by
     // the torso's own twist: the model takes the view's yaw less that.
     characterRenderer->setInstanceRotation(characterInstanceId,
@@ -727,9 +814,19 @@ void Renderer::vrPlaceBody(float torsoYawDeg) {
         const Input input = !vrWristSeen_[hand] ? Input::Lost :
                             !hands.tracked[hand] ? Input::Fake :
                             hands.onController[hand] ? Input::Controller : Input::Tracked;
+        float bent[10];
+        glm::vec3 thumb[2]{};
+        const float* fingers = vrFingerBend_[hand];
+        const glm::vec3* aim = vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr;
+        if (xr::beltMode()!=xr::BeltMode::Off && xr::beltFit().owner==hand && input!=Input::Lost) {
+            std::copy_n(fingers,10,bent);
+            if (aim) std::copy_n(aim,2,thumb);
+            xr::BeltFit::curl(hand,aim ? xr::beltFit().gripWeight() : 1.f,bent,thumb);
+            fingers = bent;
+            aim = thumb;
+        }
         characterRenderer->setInstanceArmReach(characterInstanceId, hand, input,
-                                               eyes + vrWristOffset_[hand], vrWristTurn_[hand], vrFingerBend_[hand],
-                                               vrThumbAimed_[hand] ? vrThumbAim_[hand] : nullptr,
+                                               eyes + vrWristOffset_[hand], vrWristTurn_[hand], fingers, aim,
                                                anchor ? &placement : nullptr);
     }
 }
@@ -1157,7 +1254,20 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
     const uint32_t frame = vkCtx->getCurrentFrame();
     const xr::EyeView& view = vrEyes_->views.eye[eye];
     const auto* cuff = vrEyes_->cuffVisible ? &vrEyes_->cuff : nullptr;
-    const auto& from = cuff ? view.view : view.fromTracking;
+    const bool direct = cuff && xr::meridianM1();
+    const auto& from = cuff && !direct ? view.view : view.fromTracking;
+    if (direct && cuff->drawPrimary) {
+        auto& vr = xr::system();
+        auto reference=cuff->model;
+        if (xr::pairedMeridian()) {
+            // Measure the centre of the right dial in the paired asset's local basis.
+            reference=glm::translate(reference,glm::vec3(.058f,0,0));
+            reference=glm::rotate(reference,glm::radians(-25.f),glm::vec3(1,0,0));
+        }
+        vr.wristState().projections[eye].capture(view.projection,from,reference,view.view,
+            vr.handsInWorld().trackingToWorld,glm::vec2(vrEyes_->extent.width,vrEyes_->extent.height),
+            xr::pairedMeridian() ? xr::PairPose::height : .059f);
+    }
     if (secondaryOnly) {
         const VkCommandBuffer hands =
             vrEyes_->hands.recordSecondary(frame, eye, vkCtx->getImGuiRenderPass(), vrEyes_->framebuffer[eye],
@@ -1173,7 +1283,7 @@ void Renderer::vrRecordHands(uint32_t eye, bool secondaryOnly) {
     VkRect2D scissor{};
     scissor.extent = vrEyes_->extent;
     vkCmdSetScissor(currentCmd, 0, 1, &scissor);
-    vrEyes_->hands.record(currentCmd, frame, view.projection, from, cuff);
+    vrEyes_->hands.record(currentCmd, frame, view.projection, from, scissor, cuff);
 }
 
 // The world, once per eye, before the window's own pass opens.
@@ -1301,7 +1411,64 @@ void Renderer::vrRenderEyes() {
     // fields as UnitHealth and UnitPower("player", 0) once for both eyes.
     vrEyes_->cuffVisible = false;
     auto& cuff = vrEyes_->cuff;
-    if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[0] && vrGameHandler_ &&
+    cuff.drawRails = false;
+    cuff.drawPrimary = true;
+    if (xr::meridianMode()) {
+        auto& vr = xr::system();
+        auto& state = vr.wristState();
+        glm::vec3 arm;
+        if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[1] &&
+            vr.rightHandPoints() && vr.standardWristScale() && state.late.side == 1 &&
+            state.late.anchor.synced && state.late.displayNs == state.sampleNs &&
+            !(animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) &&
+            characterRenderer && characterRenderer->meridianArm(characterInstanceId,arm)) {
+            const auto& world = vr.handsInWorld().trackingToWorld;
+            const glm::mat3 inv = glm::inverse(glm::mat3(world));
+            const auto& center = vrEyes_->views.center;
+            const bool direct = xr::meridianM1();
+            const auto trackingPose = direct ? glm::inverse(center.fromTracking) : glm::mat4(1);
+            const auto eye = direct ? glm::vec3(trackingPose[3]) : inv * (center.position-glm::vec3(world[3]));
+            const auto forward = -glm::normalize(direct ? glm::vec3(trackingPose[2])
+                                                       : inv * glm::vec3(glm::inverse(center.view)[2]));
+            auto axis = glm::normalize(inv*arm);
+            if (direct) axis = state.stability.apply(state.late.anchor.joint,axis,state.sampleNs);
+            state.mount.place(state.late.anchor.joint,axis,eye,forward,
+                              state.active && state.shown.meridian && state.shown.open);
+            if (state.mount.valid) {
+                cuff.model = direct ? state.mount.model : world * state.mount.model;
+                if (xr::pairedMeridian() && vr.leftRailsWanted() && vrEyes_->hands.railsReady()) {
+                    state.pair[1].place(cuff.model,false,eye,forward,state.shown.hand[1].open);
+                    state.mount.open=state.pair[1].open;
+                    state.mount.sheet=state.pair[1].deck;
+                }
+                cuff.levels = {};
+                vrEyes_->cuffVisible = !xr::pairedMeridian() || state.pair[1].deck.derived;
+            }
+        }
+        if (!state.mount.valid) state.stability = {};
+        if (xr::leftRailsMode()) {
+            cuff.drawPrimary = vrEyes_->cuffVisible;
+            if (vr.leftRailsWanted() && vrEyes_->hands.railsReady() && vrBodyShown_ && vrWristSeen_[0] &&
+                state.railAnchor.synced && state.railAnchor.ns == xr::watchArms().solvedTime(0) &&
+                !(animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight())) &&
+                characterRenderer && characterRenderer->meridianArm(characterInstanceId,arm,0)) {
+                const auto& world = vr.handsInWorld().trackingToWorld;
+                const auto axis = glm::inverse(glm::mat3(world))*arm;
+                if (state.rails.place(state.railAnchor,axis)) {
+                    cuff.rails = state.rails.model;
+                    if (xr::pairedMeridian()) {
+                        const auto camera=glm::inverse(vrEyes_->views.center.fromTracking);
+                        cuff.rails[0] *= -1.f;
+                        cuff.rails[2] *= -1.f;
+                        state.pair[0].place(cuff.rails,true,glm::vec3(camera[3]),-glm::normalize(glm::vec3(camera[2])),
+                                            state.shown.hand[0].open);
+                        state.rails.sheet=state.pair[0].deck;
+                    }
+                    cuff.drawRails = vrEyes_->cuffVisible = true;
+                }
+            }
+        }
+    } else if (vrEyes_->hands.cuffReady() && vrBodyShown_ && vrWristSeen_[0] && vrGameHandler_ &&
         characterRenderer && !(animationController_ && (animationController_->isMounted() ||
                                                         animationController_->isTaxiFlight())) &&
         characterRenderer->leftCuffTransform(characterInstanceId, cuff.model)) {
@@ -1336,6 +1503,137 @@ void Renderer::vrRenderEyes() {
         }
     }
 
+    cuff.drawBelt = false;
+    if (xr::beltMode() != xr::BeltMode::Off) {
+        auto& belt = xr::beltFit();
+        const bool ready = vrEyes_->hands.beltReady() && vrBodyShown_ && vrInCharacterEyes_ &&
+            !xr::system().bodyArmsOnly() && vrGameHandler_ && !vrGameHandler_->isPlayerDead() &&
+            !vrGameHandler_->isOnTransport() && !vrGameHandler_->isInVehicle() &&
+            !vrGameHandler_->isMounted() && !vrGameHandler_->isOnTaxiFlight();
+        if (ready) {
+            const auto head = glm::inverse(vrEyes_->views.center.fromTracking);
+            const float yaw = vrEyes_->beltFacing;
+            const glm::vec3 worldAhead(std::cos(yaw),std::sin(yaw),0);
+            const auto world = glm::mat3(xr::system().handsInWorld().trackingToWorld);
+            const bool high = xr::beltMode() == xr::BeltMode::High;
+            static const int height = core::envIntClamped("WOWEE_VR_BELT_DROP_MM",555,380,740);
+            static const int reach = core::envIntClamped("WOWEE_VR_BELT_FORWARD_MM",0,-60,130);
+            belt.place(glm::vec3(head[3]),glm::transpose(world)*worldAhead,high,height*.001f,reach*.001f);
+            cuff.drawPrimary = vrEyes_->cuffVisible && cuff.drawPrimary;
+            cuff.drawBelt = vrEyes_->cuffVisible = true;
+            cuff.belt[0] = belt.base;
+            // Refresh the held model at the same display time as the hands.
+            const auto& tracked = xr::system().handsInWorld();
+            if (belt.owner>=0 && tracked.tracked[belt.owner]) {
+                belt.held = xr::BeltFit::carried(tracked.joint[belt.owner][XR_HAND_JOINT_WRIST_EXT],belt.owner);
+            }
+            for (int i=0;i<2;++i) {
+                cuff.beltGlow[i] = belt.slot==i ? belt.glow() : 0.f;
+                const bool highlight = belt.nearSlot[0]==i || belt.nearSlot[1]==i;
+                cuff.belt[i+1] = belt.slot==i ? belt.held : belt.resting[i];
+                if (highlight) cuff.belt[i+1][3].y += .009f;
+            }
+            cuff.uncorked = belt.slot;
+            cuff.remaining = belt.remaining();
+            static const bool stockEnabled=core::envFlagEnabled("WOWEE_VR_BELT_STOCK",false);
+            const bool realUse=xr::beltUseEnabled() && !tracked.fake && !xr::system().fakeHeadset();
+            const bool preview=tracked.fake && core::envFlagEnabled("WOWEE_VR_BELT_USE_PREVIEW",false);
+            cuff.liveStock=realUse || preview;
+            cuff.showStock = stockEnabled;
+            if (stockEnabled) {
+                static const int percent=core::envIntClamped("WOWEE_VR_BELT_STOCK_PERCENT",80,80,100);
+                const float scale=percent*.01f;
+                // Keep the inner edges 5 mm either side of the buckle. The
+                // plaque quad is 66 x 46 mm at 100%. Never move a grip target.
+                const float inset=.062f+.033f*(1.f-scale);
+                if (!vrEyes_->beltLogged)
+                    LOG_INFO("VR belt: stock_percent=",percent," width_mm=",66.f*scale,
+                             " height_mm=",46.f*scale," gap_mm=10");
+                // One read-only snapshot for both eyes, independent of the practice sip.
+                const auto now=std::chrono::steady_clock::now();
+                auto& stock=vrEyes_->beltStock;
+                if (now>=vrEyes_->stockRefresh) {
+                    const auto next=xr::beltInventory(*vrGameHandler_);
+                    const bool changed=vrEyes_->stockRefresh.time_since_epoch().count()==0 || next!=stock;
+                    if (changed || cuff.liveStock) {
+                        stock=next;
+                        for (int i=0;i<2;++i) {
+                            const auto& p=stock.slots[i];
+                            const auto stack=cuff.liveStock ? xr::findBeltStack(*vrGameHandler_,p) : xr::BeltStack{};
+                            if (!changed && vrEyes_->beltEligible[i]==bool(stack.guid)) continue;
+                            vrEyes_->beltEligible[i]=bool(stack.guid);
+                            LOG_INFO("VR belt: inventory slot=",i," item=",p.item," spell=",p.spell,
+                                     " count=",p.count," seconds=",p.seconds," category=",p.category," pending=",stock.pending,
+                                     " practice=",int(!realUse));
+                            if (cuff.liveStock) {
+                                LOG_INFO("VR belt: eligibility slot=",i," bound=",int(stack.guid!=0),
+                                         " category_ms=",stack.durationMs," preview=",int(preview));
+                            }
+                        }
+                    }
+                    vrEyes_->stockRefresh=now+std::chrono::milliseconds(100);
+                }
+                const int shared=realUse ? xr::beltUse().display(now) : 0;
+                for (int i=0;i<2;++i) {
+                    const auto& p=stock.slots[i];
+                    const bool blocked=realUse && p.count && !vrEyes_->beltEligible[i];
+                    const float seconds=shared<0 || blocked ? -1.f : std::max(float(shared),float(p.seconds));
+                    cuff.stock[i]={!p.item && stock.pending ? -1.f : float(p.count), seconds};
+                    const auto plate=glm::translate(belt.resting[i],glm::vec3(i ? -inset : inset,.065f,.008f));
+                    const auto tilted=glm::rotate(plate,glm::radians(-65.f),glm::vec3(1,0,0));
+                    cuff.labels[i]=glm::scale(tilted,glm::vec3(scale,scale,1.f));
+                }
+            }
+            if (tracked.fake && core::envFlagEnabled("WOWEE_VR_BELT_PROBE",false) &&
+                core::envFlagEnabled("WOWEE_VR_BELT_GLASS",false)) {
+                // Hold each phase for several eye dumps; use the real drain curve.
+                static const auto start=std::chrono::steady_clock::now();
+                const float t=std::chrono::duration<float>(std::chrono::steady_clock::now()-start).count();
+                auto sample=belt;
+                sample.confirmed = t>=4.f;
+                sample.drankAt = sample.last - (t>=8.f ? 450000000 : 225000000);
+                cuff.remaining=sample.remaining();
+                static float previous=-1;
+                if (previous!=cuff.remaining) {
+                    previous=cuff.remaining;
+                    LOG_INFO("VR belt: glass probe remaining=",previous);
+                }
+                if (stockEnabled && preview) {
+                    // Only the display changes. Real stacks are read for diagnostics.
+                    const float state=t<4 ? -1.f : std::max(0.f,std::ceil(9.f-t));
+                    for (auto& label : cuff.stock) label.y=state;
+                    if (!vrEyes_->beltLogged) LOG_INFO("VR belt: use preview, no dispatch");
+                } else if (stockEnabled && core::envFlagEnabled("WOWEE_VR_BELT_STOCK_DEMO",false)) {
+                    // Fake eyes only. Do not touch bag data, cooldowns or the cached snapshot.
+                    cuff.stock[0]={12.f,t<7 ? std::ceil(7.f-t) : 0.f};
+                    cuff.stock[1]=t<4 ? glm::vec2(0) : glm::vec2(5.f,std::ceil(std::max(0.f,15.f-t)));
+                    if (!vrEyes_->beltLogged) LOG_INFO("VR belt: synthetic stock probe, fake eyes only");
+                }
+            }
+            vrEyes_->hands.prepareFlasks(frame,cuff);
+            if (!vrEyes_->beltLogged) {
+                LOG_INFO("VR belt: fitting=",high ? "high" : "buckle"," drop_mm=",height,
+                         " forward_mm=",reach," draw=3 practice=",int(!realUse),
+                         " grip_mm=",belt.entryRadius()*1000.f," leave_mm=",belt.leave*1000.f);
+                if (tracked.fake && belt.owner>=0) LOG_INFO("VR belt: grip probe hand=",belt.owner);
+                vrEyes_->beltLogged = true;
+            }
+        } else {
+            vrEyes_->stockRefresh={};
+            belt.suspend();
+        }
+    }
+
+    cuff.bracerMask = 3;
+    if (xr::delayBracers()) {
+        auto& state = xr::system().wristState();
+        auto& probe = state.atlasProbe;
+        const bool both = state.pair[0].deck.derived && state.pair[1].deck.derived;
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            eyesStart.time_since_epoch()).count();
+        cuff.bracerMask = probe.delay.update(probe.frame, nowMs, both, xr::bracerTrial());
+    }
+
     // Surface and volume controls are independent. A disabled fog mask
     // still permits masked surfaces. Preserve the original halo indices.
     GPUPerFrameData data = currentFrameData;
@@ -1346,6 +1644,24 @@ void Renderer::vrRenderEyes() {
         data.lightSlabs.build(vrEyes_->views.center.position, data.localLightPosRadius, data.localLightMeta.x);
     xr::trace.surfaceLights = data.localLightMeta.x;
     xr::trace.lightMask = data.lightSlabs.originStep.w > 0.f;
+    static const bool localAvatar = core::envFlagEnabled("WOWEE_VR_LOCAL_AVATAR",true);
+    static const bool sampleAvatar = core::envFlagEnabled("WOWEE_VR_AVATAR_PROBE",false);
+    const bool avatarPass = (localAvatar || sampleAvatar) && vrBodyShown_ && vrInCharacterEyes_ &&
+        characterRenderer && characterInstanceId && cameraController && vrGameHandler_ &&
+        cameraController->getFollowTarget() == &characterPosition &&
+        !vrGameHandler_->isOnTransport() && !vrGameHandler_->isInVehicle() &&
+        !(animationController_ && (animationController_->isMounted() || animationController_->isTaxiFlight()));
+    if (avatarPass) {
+        const auto neck = glm::vec2(vrEyes_->views.center.eyeOffset) -
+                          vrHeadForward_ * (.09f * cameraController->followedEyeHeight());
+        characterRenderer->prepareAvatar(characterInstanceId,vrEyes_->avatarBase,vrBodyOffset_,
+                                         neck,localAvatar,sampleAvatar);
+        if (sampleAvatar) for (uint32_t eye = 0; eye < VrEyes::kEyeCount; ++eye) {
+            const auto& v = eyes[eye];
+            characterRenderer->setAvatarProbeEye(eye,v.eyeOffset,v.view,v.projection,
+                glm::vec2(vrEyes_->extent.width,vrEyes_->extent.height));
+        }
+    }
     const bool filterM2 = compareM2 && !compareLeaf ? materials.enabled : m2Mask;
     data.m2Options.x = filterM2 && xr::trace.lightMask ? 6u : 0u;
     xr::trace.m2Mask = data.m2Options.x != 0;
@@ -1363,6 +1679,7 @@ void Renderer::vrRenderEyes() {
         data.view = view.view;
         data.projection = view.projection;
         data.viewPos = glm::vec4(view.position, 1.0f);
+        data.avatarEyeOffset = glm::vec4(view.eyeOffset,0.0f);
         // The fog is built for this eye just before its pass; the ray traced
         // light is built for one camera, the window's.
         data.volumetricParams = vrFogWanted_ ? volumetricFog_->frameParams() : glm::vec4(0.0f);
@@ -1439,7 +1756,9 @@ void Renderer::vrRenderEyes() {
             vkCmdSetScissor(currentCmd, 0, 1, &scissor);
         }
 
+        if (avatarPass) characterRenderer->beginAvatarEye(eye);
         renderWorld(nullptr, vrGameHandler_);
+        if (avatarPass) characterRenderer->endAvatarEye();
         vrRecordHands(eye, threaded);
 
         vkCmdEndRenderPass(currentCmd);
@@ -1450,6 +1769,14 @@ void Renderer::vrRenderEyes() {
         vrFinishEye(eye);
     }
 
+    if (xr::skipClosedAtlas()) {
+        auto& probe = xr::system().wristState().atlasProbe;
+        // The avatar includes both hands. Mark tracked wrists on its eye pass,
+        // not visibility of individual pixels after clipping and depth tests.
+        if (vrBodyShown_) probe.hands = (vrWristSeen_[0] ? 1u : 0u) | (vrWristSeen_[1] ? 2u : 0u);
+        if (vrEyes_->cuffVisible)
+            probe.cuffs = cuff.bracerMask & ((cuff.drawRails ? 1u : 0u) | (cuff.drawPrimary ? 2u : 0u));
+    }
     // WOWEE_FRAME_PROFILE: what the two eyes cost the main thread together.
     static const bool profile = [] {
         const char* v = std::getenv("WOWEE_FRAME_PROFILE");

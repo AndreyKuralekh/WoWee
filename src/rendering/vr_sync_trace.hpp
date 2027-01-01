@@ -1,6 +1,7 @@
 #pragma once
 
 #include "xr/frame_trace.hpp"
+#include "xr/xr_wrist_map.hpp"
 #include "xr/trace_writer.hpp"
 #include "xr/frame_waits.hpp"
 #include "rendering/vk_context.hpp"
@@ -131,7 +132,9 @@ public:
         for (unsigned eye = 0; eye < 2; ++eye)
             for (auto name : {"wmo", "m2", "cutout", "foliage"})
                 csv_ << ",fs" << eye << '_' << name;
-        csv_ << ",upload_submitted,upload_retired,upload_pending,upload_buffers,upload_wait\n";
+        csv_ << ",upload_submitted,upload_retired,upload_pending,upload_buffers,upload_wait";
+        if (xr::frameQueueTrial() != xr::FrameQueueTrial::Off) csv_ << ",prior_wait_ms";
+        csv_ << '\n';
         LOG_INFO("VR trace: GPU calibration=", calibrate_ != nullptr, " file=", path);
         // Only this worker touches the stream and the calibration pair from
         // here until close(). No queue, command buffer or pool crosses threads.
@@ -240,7 +243,9 @@ private:
             if (f.fragmentMask & (1u << i)) csv_ << f.fragments[i];
         }
         csv_ << ',' << f.uploadSubmitted << ',' << f.uploadRetired << ',' << f.uploadPending
-             << ',' << f.uploadBuffers << ',' << int(f.uploadWait) << '\n';
+             << ',' << f.uploadBuffers << ',' << int(f.uploadWait);
+        if (xr::frameQueueTrial() != xr::FrameQueueTrial::Off) csv_ << ',' << f.priorWaitMs;
+        csv_ << '\n';
         if ((f.id & 127) == 0) csv_.flush();
     }
 };

@@ -29,6 +29,10 @@
 #include "xr/xr_system.hpp"
 #include "xr/xr_chat_gate.hpp"
 #include "xr/xr_combat_crescents.hpp"
+#include "xr/xr_target_panel.hpp"
+#include "xr/xr_action_panel.hpp"
+#include "xr/xr_wrist_display.hpp"
+#include "xr/xr_target_probe.hpp"
 #include "xr/xr_effect_icons.hpp"
 #include "xr/xr_combat_hud.hpp"
 #include "xr/frame_waits.hpp"
@@ -3898,14 +3902,16 @@ float swingReadiness(const game::GameHandler& game) {
 // Updated alongside the wrist effects, consumed by the shared OpenXR panel.
 // Never used by input, the strike gate, or the spell queue.
 xr::combat::Display combatDisplay;
+xr::combat::TargetPanel targetPanel;
+xr::combat::TargetTrial targetTrial;
 
-xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui, bool weaponOut) {
+xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui, bool weaponOut, bool realTarget) {
     using namespace xr::combat;
     Display d;
     auto& vr = xr::system();
     if (!game.isInWorld() || (!vr.sessionRunning() && !vr.fakeHeadset())) return d;
     static const bool probe = envFlagEnabled("WOWEE_VR_UI_PROBE") && std::getenv("WOWEE_VR_WRIST_CAPTURE");
-    if (probe && vr.fakeHeadset()) {
+    if (probe && vr.fakeHeadset() && !realTarget) {
         static const auto start = std::chrono::steady_clock::now();
         return sample(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     }
@@ -3944,6 +3950,18 @@ xr::combat::Display readCombatDisplay(game::GameHandler& game, ui::UIManager* ui
         // The server's word as well: isInCombat() knows only the player's own
         // swings and those who hit them.
         active |= (self->getUnitFlags() & game::UNIT_FLAG_IN_COMBAT) != 0;
+        if (singleTarget() && d.target) {
+            d.info.dead = game::isUnitCorpseState(target->getHealth(), target->getMaxHealth(),
+                                                  target->getDynamicFlags());
+            d.info.reaction = game.unitReactionToPlayer(*target);
+            d.info.level = target->getLevel();
+            if (target->getType() == game::ObjectType::UNIT)
+                d.info.rank = game.getCreatureRank(target->getEntry());
+            // Casting a utility spell in town does not turn a vendor into an enemy.
+            d.info.encounter = attackable(*target, guid) || game.isInCombat() || game.isAutoAttacking() ||
+                               (self->getUnitFlags() & game::UNIT_FLAG_IN_COMBAT) != 0;
+            d.info.view = d.info.dead ? TargetView::Frame : TargetView::Plate;
+        }
         if (active && !game.isPlayerDead() && !game.isPlayerGhost()) {
             d.vitality = resource(self->getHealth(), self->getMaxHealth());
             // Rage, energy and the rest would lie in mana's blue.
@@ -4465,7 +4483,9 @@ void Application::updateInGame(float deltaTime, const char*& updateCheckpoint) {
         if (xr::combat::layout() != xr::combat::Layout::Off) {
             const bool weaponOut = appearanceComposer_ && !appearanceComposer_->isWeaponsSheathed() &&
                 !gameHandler->getInventory().getEquipSlot(game::EquipSlot::MAIN_HAND).empty();
-            combatDisplay = readCombatDisplay(*gameHandler, uiManager.get(), weaponOut);
+            const bool realTarget = targetTrial.run(*gameHandler);
+            combatDisplay = readCombatDisplay(*gameHandler, uiManager.get(), weaponOut, realTarget);
+            if (realTarget && !targetTrial.finished && targetTrial.elapsed >= 17) combatDisplay.info.encounter = true;
             xr::combat::resolveIcons(combatDisplay.effects,
                                      [this](uint32_t spell) { return gameHandler->getSpellIconPath(spell); },
                                      assetManager.get(), window->getVkContext());
@@ -4743,6 +4763,9 @@ void Application::update(float deltaTime) {
     if (uiManager) {
         const auto uiUpdateStart = std::chrono::steady_clock::now();
         try {
+#ifdef WOWEE_VR
+            targetTrial.sendInput();
+#endif
             uiManager->update(deltaTime);
             noteStageTime("uiManager->update", std::chrono::duration<float, std::milli>(
                                                    std::chrono::steady_clock::now() - uiUpdateStart).count());
@@ -5272,6 +5295,9 @@ void Application::render() {
                 // short - five frames name the player in all of FrameXML - so
                 // this costs a handful of lookups rather than a scan.
                 const uint64_t playerFace = unitPortrait_.textureId();
+#ifdef WOWEE_VR
+                if (combatDisplay.info.sample) combatDisplay.info.portrait = playerFace;
+#endif
                 for (uint32_t id : widgets.playerPortraits()) {
                     if (ui::Widget* w = widgets.get(id)) {
                         w->externalTexture = playerFace;
@@ -5333,16 +5359,24 @@ void Application::render() {
                     const auto& claimed = widgets.portraitsFor(face.unit);
                     const auto& alsoClaimed = face.alias
                         ? widgets.portraitsFor(face.alias) : kNoAlias;
-                    if (claimed.empty() && alsoClaimed.empty()) continue;
+                    const bool hasFrame = !claimed.empty() || !alsoClaimed.empty();
+#ifdef WOWEE_VR
+                    const bool forPlate = face.portrait == &targetPortrait_ && face.guid &&
+                        face.guid == combatDisplay.target && !combatDisplay.info.sample &&
+                        combatDisplay.info.view == xr::combat::TargetView::Plate;
+                    if (!hasFrame && !forPlate) continue;
+#else
+                    if (!hasFrame) continue;
+#endif
 
                     bool built = false;
                     face.portrait->setFraming(ui::UnitPortrait::Framing::Face);
                     // Sized for the circle it is drawn into rather than for the
                     // paperdoll - the shape as much as the scale, since a
                     // portrait frame is square and the old target was not.
-                    sizeFor(*face.portrait,
-                            widgets.get(claimed.empty() ? alsoClaimed.front()
-                                                        : claimed.front()));
+                    if (hasFrame) sizeFor(*face.portrait,
+                        widgets.get(claimed.empty() ? alsoClaimed.front() : claimed.front()));
+                    else face.portrait->setTargetSize(96, 96);
 
                     // A player first, because a player has a display id too and
                     // it is the wrong thing to draw them from: it names the
@@ -5435,6 +5469,10 @@ void Application::render() {
                         }
                     }
                     const uint64_t drawn = built ? face.portrait->textureId() : 0;
+#ifdef WOWEE_VR
+                    // A pending model can still expose the previous unit's texture.
+                    if (forPlate && !face.portrait->isPending()) combatDisplay.info.portrait = drawn;
+#endif
                     for (uint32_t id : claimed) {
                         if (ui::Widget* w = widgets.get(id)) w->externalTexture = drawn;
                     }
@@ -5459,8 +5497,10 @@ void Application::render() {
             runRenderStage("addonWidgets/layout", [&] {
 #ifdef WOWEE_VR
             // A headset frame draws the world twice and has nothing to spare.
-            widgetRenderer_.setSolveInterval(
-                xr::system().sessionRunning() || xr::system().fakeHeadset() ? 3 : 1);
+            const bool vrUi = xr::system().sessionRunning() || xr::system().fakeHeadset();
+            const bool changed = targetPanel.prepare(engine->widgets(), combatDisplay,
+                gameHandler && xr::combat::singleTarget() ? gameHandler->getInteractNpcGuid() : 0, vrUi);
+            widgetRenderer_.setSolveInterval(vrUi && !changed ? 3 : 1);
             // Likewise the portraits: each is a character pass of its own.
             ui::UnitPortrait::setRedrawInterval(
                 xr::system().sessionRunning() || xr::system().fakeHeadset() ? 3 : 1);
@@ -5582,6 +5622,19 @@ void Application::render() {
             engine->updateScrollRanges();
             });
 
+#ifdef WOWEE_VR
+            glm::vec2 wristAt{};
+            bool wristClick=false;
+            if (gameHandler && (xr::directWristMenu() || xr::pairedMeridian())) {
+                auto& state=xr::system().wristState();
+                const bool busy=overClientUi || engine->holdsMousePress() ||
+                    ImGui::IsMouseDown(0) || ImGui::IsMouseDown(1) || ImGui::IsMouseDown(2);
+                wristClick=xr::takeWristMenu(*gameHandler,engine->widgets(),busy,targetPanel,wristAt,state.menuInput);
+                if (!wristClick)
+                    wristClick=xr::takeWristMenu(*gameHandler,engine->widgets(),busy,targetPanel,wristAt,state.leftInput);
+                else state.leftInput.consume(false);
+            }
+#endif
             // A click that never reaches the interface and a click whose
             // handler does nothing look the same from the chair. Said once a
             // second while a button is actually held, so it costs nothing and
@@ -5607,8 +5660,27 @@ void Application::render() {
                 buttons.left   = ImGui::IsMouseDown(ImGuiMouseButton_Left);
                 buttons.right  = ImGui::IsMouseDown(ImGuiMouseButton_Right);
                 buttons.middle = ImGui::IsMouseDown(ImGuiMouseButton_Middle);
-                engine->dispatchMouse(io.MousePos.x, io.MousePos.y,
-                                      io.DisplaySize.y, buttons);
+#ifdef WOWEE_VR
+                if (xr::combat::singleTarget() && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+                    auto& tree = engine->widgets();
+                    const auto* hit = tree.get(tree.hitTest(io.MousePos.x / tree.uiScale(),
+                        (io.DisplaySize.y - io.MousePos.y) / tree.uiScale()));
+                    if (hit && hit->name == "MainMenuMicroButton")
+                        LOG_INFO("VR target menu: micro button released guid=", combatDisplay.target);
+                }
+#endif
+                float mouseX = io.MousePos.x, mouseY = io.MousePos.y;
+#ifdef WOWEE_VR
+                if (wristClick) {
+                    // Only a completed gesture reaches FrameXML. Deliver both
+                    // edges at the validated widget, without a world mouse event.
+                    const auto at = wristAt;
+                    mouseX = at.x;
+                    mouseY = at.y;
+                    engine->dispatchMouse(mouseX, mouseY, io.DisplaySize.y, {true, false, false});
+                }
+#endif
+                engine->dispatchMouse(mouseX, mouseY, io.DisplaySize.y, buttons);
 
                 // Letting a carried item go over the world is how an item is
                 // destroyed. The C client raises DELETE_ITEM_CONFIRM for it and
@@ -5684,18 +5756,28 @@ void Application::render() {
             {
                 auto& widgets = addonManager_->getLuaEngine()->widgets();
                 const ImGuiIO& io = ImGui::GetIO();
-                if (gameHandler && state == AppState::IN_GAME && xr::protectChat()) {
+                const bool chatButton = xr::protectChat();
+                const bool inspect = targetPanel.canInspect;
+                if (gameHandler && state == AppState::IN_GAME && (chatButton || inspect)) {
                     static uint32_t menuId = 0;
                     const auto* menu = widgets.get(menuId);
                     if (!menu || menu->name != "GameMenuFrame") {
                         menu = widgets.findByName("GameMenuFrame");
                         menuId = menu ? menu->id : 0;
                     }
+                    const bool menuShown = menu && menu->visible && menu->shown;
+                    if (xr::combat::singleTarget() && menuShown != targetPanel.gameMenuShown) {
+                        targetPanel.gameMenuShown = menuShown;
+                        targetPanel.pressedTarget = 0;
+                        LOG_INFO("VR target menu: open=", menuShown, " inspect=", inspect,
+                                 " guid=", gameHandler->getTargetGuid());
+                    }
+                    targetTrial.aimAtMenu(widgets, menuShown);
                     const auto openChat = [&] {
                         gameHandler->runInterfaceCommand("GameMenuFrame:Hide() ChatFrame_OpenChat(\"\")");
                     };
                     static const bool probe = envFlagEnabled("WOWEE_VR_UI_PROBE") && std::getenv("WOWEE_VR_WRIST_CAPTURE");
-                    if (probe && xr::system().fakeHeadset() && menu && gameHandler->isInWorld()) {
+                    if (chatButton && probe && xr::system().fakeHeadset() && menu && gameHandler->isInWorld()) {
                         static const double start = ImGui::GetTime();
                         static int step = 0;
                         const double t = ImGui::GetTime() - start;
@@ -5747,15 +5829,18 @@ void Application::render() {
                         }
                         menu = widgets.get(menuId);
                     }
-                    static const bool logged = [] { LOG_INFO("VR chat: pointer guard active"); return true; }();
-                    (void)logged;
-                    if (menu && menu->visible && menu->rectW > 0 && menu->rectH > 0) {
+                    if (chatButton) {
+                        static const bool logged = [] { LOG_INFO("VR chat: pointer guard active"); return true; }();
+                        (void)logged;
+                    }
+                    if (menu && menu->visible && menu->shown && menu->rectW > 0 && menu->rectH > 0) {
                         const float scale = widgets.uiScale();
-                        const float width = std::max(150.0f, menu->rectW * scale * 0.78f);
+                        const float width = std::max(inspect ? 230.0f : 150.0f, menu->rectW * scale * 0.78f);
                         const float x = (menu->left + menu->rectW * 0.5f) * scale;
-                        const float y = std::min(io.DisplaySize.y - 58.0f, io.DisplaySize.y - menu->bottom * scale + 8);
+                        const float height = inspect && chatButton ? 92.0f : 52.0f;
+                        const float y = std::min(io.DisplaySize.y - height - 6, io.DisplaySize.y - menu->bottom * scale + 8);
                         ImGui::SetNextWindowPos(ImVec2(x, y), ImGuiCond_Always, ImVec2(0.5f, 0));
-                        ImGui::SetNextWindowSize(ImVec2(width, 52));
+                        ImGui::SetNextWindowSize(ImVec2(width, height));
                         const bool visible = ImGui::Begin("##VRChatCommand", nullptr, ImGuiWindowFlags_NoDecoration |
                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoNav);
                         // Button activates on release. FrameXML already processed this frame's pointer.
@@ -5766,11 +5851,29 @@ void Application::render() {
                         ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.5f);
                         const char* locale = std::getenv("WOWEE_LOCALE");
                         const bool russian = locale && std::string_view(locale) == "ruRU";
-                        const bool open = visible && ImGui::Button(russian ? "Чат" : "Chat", ImVec2(-1, -1));
+                        const bool open = visible && chatButton &&
+                            ImGui::Button(russian ? "Чат" : "Chat", ImVec2(-1, inspect ? 36 : -1));
+                        const char* caption = targetPanel.selection.details
+                            ? (russian ? "Свернуть цель" : "Compact target")
+                            : (russian ? "Подробности цели" : "Target details");
+                        bool toggle = false;
+                        if (visible && inspect) {
+                            const bool released = ImGui::Button(caption, ImVec2(-1, -1));
+                            if (ImGui::IsItemActivated()) targetPanel.pressedTarget = combatDisplay.target;
+                            targetTrial.aimAtCommand();
+                            toggle = released && targetPanel.pressedTarget == combatDisplay.target &&
+                                     combatDisplay.target && combatDisplay.target == gameHandler->getTargetGuid();
+                        }
                         ImGui::PopStyleVar();
                         ImGui::PopStyleColor(4);
                         ImGui::End();
                         if (open) openChat();
+                        if (toggle) {
+                            targetPanel.selection.details = targetPanel.selection.details ? 0 : combatDisplay.target;
+                            LOG_INFO("VR target command: details=", targetPanel.selection.details != 0,
+                                     " guid=", combatDisplay.target);
+                            gameHandler->runInterfaceCommand("HideUIPanel(GameMenuFrame)");
+                        }
                     }
                 }
                 // The headset shows the action bar and the target frame again
@@ -5870,6 +5973,7 @@ void Application::render() {
                         float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
                         const auto add = [&](const ui::Widget* w, const glm::vec4& inset, bool evenHidden = false) {
                             if (!w || w->rectW <= 0.0f || w->rectH <= 0.0f) return;
+                            if (w->visible && !w->visibleSlot) return; // VR-only presentation mask
                             if (!w->visible) {
                                 const ui::Widget* parent = evenHidden ? widgets.get(w->parent) : nullptr;
                                 if (!parent || !parent->visible) return;
@@ -5902,8 +6006,7 @@ void Application::render() {
                                                    y1 - y0 + 2.0f * kMargin)
                                        : glm::vec4(0.0f);
                     };
-                    xr::system().setHandPanelRects(unionOf(barButtons), unionOf(targetFrames), unionOf(menuButtons),
-                                                   io.DisplaySize.x, io.DisplaySize.y);
+                    glm::vec4 bar = unionOf(barButtons);
                     xr::system().setBarsRect(unionOf(bottomBars));
                     // The main bar's twelve buttons one by one, for the grip
                     // that loads one, and the glowing frame round the one
@@ -5914,12 +6017,20 @@ void Application::render() {
                         actionButtons[i] = unionOf(one);
                         barButtons[i] = one[0];
                     }
-                    xr::system().setActionButtonRects(actionButtons);
+                    const int page = uiManager ? uiManager->getGameScreen().actionBarPanel().getMainActionBarPage() : 1;
+                    xr::updateActionRows(widgets, barButtons, bar, io.DisplaySize.y, actionButtons, page, gameHandler.get());
+                    const auto menuBar = unionOf(menuButtons);
+                    xr::system().setHandPanelRects(bar, unionOf(targetFrames), menuBar,
+                                                   io.DisplaySize.x, io.DisplaySize.y);
+                    if (xr::wristPreview() && gameHandler && gameHandler->isInWorld() && renderer->getMinimap()) {
+                        xr::drawWrist(*gameHandler, widgets.get(minimapWidgetId_), widgets.get(portraitWidgetId_),
+                                      widgets.get(menuButtons[8].id), widgets, menuBar, renderer->getMinimap()->isSquareShape(),
+                                      envFlagEnabled("WOWEE_VR_TARGET_PROBE"), targetPanel.canInspect);
+                    }
                     // The slot its key casts, as the number keys find it.
                     if (uiManager) {
                         xr::system().setLoadedBarSlot(ui::ActionBarPanel::actionSlotForPage(
-                            uiManager->getGameScreen().actionBarPanel().getMainActionBarPage(),
-                            xr::system().loadedSlot()));
+                            page, xr::system().loadedSlot()));
                     }
                     const glm::vec4 loaded = actionButtons[static_cast<size_t>(xr::system().loadedSlot())];
                     if (loaded.z > 0.0f) {

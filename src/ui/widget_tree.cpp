@@ -259,7 +259,15 @@ void WidgetTree::hideOrphanedTooltips() {
         // Gone outright, or hidden with the panel it sat in. visibleChain is
         // the one that answers the second: a loot button is still shown in its
         // own right after LootFrame hides above it.
-        if (owner && owner->visibleChain) continue;
+        if (owner && owner->visibleChain) {
+#ifdef WOWEE_VR
+            // The target is still running its Lua handlers while its picture
+            // is replaced. A detached tooltip must not outlive that picture.
+            if (!targetOccluded_ || !owner->visible || owner->visibleSlot) continue;
+#else
+            continue;
+#endif
+        }
         tip->shown = false;
         setVisible(*tip, false);
         tip->visibleChain = false;
@@ -383,6 +391,16 @@ void WidgetTree::setVisible(Widget& w, bool visible) {
         w.visible = visible;
         visibilityChanges_.push_back(w.id);
     }
+#ifdef WOWEE_VR
+    // The Lua visibility above must survive VR presentation changes. Removing
+    // a still-visible widget only from the paint/pick list avoids OnHide (and
+    // its lost-target feedback). Parents enter the list before their children.
+    if (targetOccluded_ && visible) {
+        const Widget* parent = get(w.parent);
+        if (w.name == "TargetFrame" || w.name == "TargetFrameToT" ||
+            (parent && parent->visible && !parent->visibleSlot)) visible = false;
+    }
+#endif
     // The painter sorts independently and hit testing breaks ties by
     // creation order. Swapping the tail into a vacated slot is safe.
     if (visible && !w.visibleSlot) {
@@ -1046,7 +1064,8 @@ void WidgetTree::layoutWidgetSelf(uint32_t id, float screenW, float screenH) {
     // anchored child of an unanchored frame has nowhere to be either, because
     // the thing it is anchored to has no position. Deriving this from the
     // chain instead put those children back on screen.
-    setVisible(*w, w->shown && (!parent || parent->visible) && !unanchoredFrame);
+    const bool drawn = w->shown && (!parent || parent->visible) && !unanchoredFrame;
+    setVisible(*w, drawn);
     // Clipping is inherited: anything under a scroll frame is bounded by it,
     // however deep, because a scroll child holds frames of its own.
     //

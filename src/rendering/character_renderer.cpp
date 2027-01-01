@@ -18,6 +18,9 @@
 #include "rendering/character_renderer.hpp"
 #ifdef WOWEE_VR
 #include "xr/xr_wrist_capture.hpp"
+#include "xr/xr_wrist_anchor.hpp"
+#include "xr/xr_avatar.hpp"
+#include "xr/xr_belt.hpp"
 #endif
 #include "rendering/m2_renderer.hpp"
 #include "rendering/pom_quality.hpp"
@@ -261,8 +264,9 @@ struct CharPush {
     glm::vec4 roomAmbient;
     glm::vec4 roomDirect;
     glm::vec4 roomToLight;
+    glm::vec4 relativeOrigin{0.0f};
 };
-static_assert(sizeof(CharPush) == 112, "CharPush must match the shaders' push block");
+static_assert(sizeof(CharPush) == 128, "CharPush must match the shaders' push block");
 
 // CharMaterial UBO layout (matches character.frag.glsl set=1 binding=1)
 struct CharMaterialUBO {
@@ -469,7 +473,7 @@ bool CharacterRenderer::initialize(VkContext* ctx, VkDescriptorSetLayout perFram
 
     // --- Pipeline layout ---
     // set 0 = perFrame, set 1 = material, set 2 = bones
-    // Push constant: CharPush - the model matrix and the room's light, 112 bytes
+    // Push constant: CharPush - model, room light and optional eye-relative origin, 128 bytes
     {
         VkDescriptorSetLayout setLayouts[] = {perFrameLayout, materialSetLayout_, boneSetLayout_};
         VkPushConstantRange pushRange{};
@@ -3049,6 +3053,8 @@ void CharacterRenderer::reachArms(CharacterInstance& instance) const {
                 LOG_INFO("VR wrist twist: active, side ", arm);
             }
         }
+        if (xr::opaqueWatch())
+            xr::watchArms().publish(arm, xr::watchForearm(instance.armReachTurn[arm], elbow - wrist));
         xr::captureWristPose({arm, upper, fore, hand, stretch, shoulder, elbow, wrist,
                               target, foreTurn, handTurn, instance.armReachTurn[arm],
                               instance.cachedModel->data, instance.activeGeosets, rig.descendants,
@@ -3257,6 +3263,13 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
 
         // Skip invisible instances (e.g., player in first-person mode)
         if (!instance.visible) continue;
+#ifdef WOWEE_VR
+        // Practice flasks only replace the held visual during the eye pass.
+        if (avatarDrawing_ && instance.hasOverrideModelMatrix && xr::beltMode()!=xr::BeltMode::Off &&
+            std::any_of(avatarParts_.begin(),avatarParts_.end(),[&](const AvatarPart& part) {
+                return part.inOccupiedHand && part.id == instance.id;
+            })) continue;
+#endif
 
         // Character instance culling: test both distance and frustum visibility
         if (!instance.hasOverrideModelMatrix && !instance.isSceneModel) {
@@ -3294,10 +3307,15 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             ? instance.overrideModelMatrix
             : getModelMatrix(instance);
 
+#ifdef WOWEE_VR
+        if (instance.hasOverrideModelMatrix) lateItem(instance.id,modelMat);
+#endif
         // Push the model matrix and the room it stands in
         CharPush charPush{modelMat, instance.roomAmbient, instance.roomDirect, instance.roomToLight};
         charPush.roomToLight.w = 0;
 #ifdef WOWEE_VR
+        if (avatarDrawing_ && (instance.id == avatarParts_.front().id || instance.hasOverrideModelMatrix))
+            charPush.relativeOrigin = avatarOrigin(instance.id,modelMat);
         if (instance.reachRig && instance.reachRig->uploadTwist(instance.boneMapped[frameIndex]))
             charPush.roomToLight.w = 1;
 #endif
@@ -3315,6 +3333,9 @@ void CharacterRenderer::render(VkCommandBuffer cmd, VkDescriptorSet perFrameSet,
             if (instance.boneMapped[frameIndex]) {
                 memcpy(instance.boneMapped[frameIndex], instance.boneMatrices.data(),
                        numBones * sizeof(glm::mat4));
+#ifdef WOWEE_VR
+                uploadLateWrist(instance.id,instance.boneMapped[frameIndex]);
+#endif
             }
 
             // Bind bone descriptor set (set 2)
@@ -4139,10 +4160,14 @@ void CharacterRenderer::renderShadow(VkCommandBuffer cmd, const glm::mat4& light
             0, 2, sets, 0, nullptr);
         currentTexSet = shadowParams_.set;
 
+#ifdef WOWEE_VR
+        if (inst.hasOverrideModelMatrix) lateItem(inst.id,modelMat);
+#endif
         ShadowPush push{.lightSpaceModel = lightSpaceMatrix * modelMat};
 #ifdef WOWEE_VR
         if (inst.reachRig && inst.reachRig->uploadTwist(inst.boneMapped[frameIndex]))
             push.sway.x = 1;
+        uploadLateWrist(inst.id,inst.boneMapped[frameIndex]);
 #endif
         vkCmdPushConstants(cmd, shadowPipelineLayout_, VK_SHADER_STAGE_VERTEX_BIT,
                            0, sizeof(ShadowPush), &push);
@@ -4575,6 +4600,156 @@ void CharacterRenderer::buildArmIndices(M2ModelGPU& gpuModel) {
     gpuModel.armIndexAlloc = ib.allocation;
 }
 
+bool CharacterRenderer::drawLateWrist(uint32_t owner, int side, const glm::mat3& trackingToWorld,
+                                      glm::vec3 shift, const glm::mat3& turn) {
+    const auto it = instances.find(owner);
+    if (!owner || it == instances.end() || side < 0 || side > 1) return false;
+    const auto& instance = it->second;
+    if (!instance.cachedModel || !instance.reachRig || instance.hasOverrideModelMatrix ||
+        instance.armInput[side] == ArmInput::Lost) return false;
+    const auto& rig = instance.reachRig->arms[side];
+    const auto& bones = instance.cachedModel->data.bones;
+    const auto& m = instance.boneMatrices;
+    if (rig.hand < 0 || rig.fore < 0 || m.size() != bones.size() || m.size() > MAX_BONES ||
+        size_t(rig.hand) >= m.size() || size_t(rig.fore) >= m.size()) return false;
+    const auto model = getModelMatrix(instance);
+    // Use differences in local space, without subtracting large world positions.
+    const glm::mat3 local = glm::inverse(glm::mat3(model)) * trackingToWorld;
+    auto pivot = [&](int i) { return glm::vec3(m[i] * glm::vec4(bones[i].pivot,1)); };
+    xr::DisplayArm pose;
+    lateTwist_ = instance.reachRig->twist[side];
+    if (!pose.fit(pivot(rig.fore),pivot(rig.hand),local * shift,
+                  local * turn * glm::inverse(local),lateTwist_)) return false;
+
+    lateBones_ = m;
+    auto branch = [&](int i) {
+        for (size_t depth = 0; depth < m.size() && i >= 0 && size_t(i) < m.size(); ++depth) {
+            if (i == rig.hand || i == rig.fore) return i;
+            i = bones[i].parentBone;
+        }
+        return -1;
+    };
+    for (int i : rig.descendants) {
+        const int root = branch(i);
+        if (root >= 0) lateBones_[i] = (root == rig.hand ? pose.hand : pose.fore) * m[i];
+    }
+    for (const auto& wa : instance.weaponAttachments) {
+        if (wa.boneIndex >= m.size() || branch(wa.boneIndex) != rig.hand) continue;
+        const auto item = model * lateBones_[wa.boneIndex] *
+                          glm::translate(glm::mat4(1), wa.offset) * wa.localTransform;
+        lateItems_.emplace_back(wa.weaponInstanceId,item);
+        for (const auto& fx : wa.effects)
+            lateItems_.emplace_back(fx.effectInstanceId, item * glm::translate(glm::mat4(1),fx.offset));
+    }
+    if (!lateItems_.empty()) {
+        static const bool logged = [] { LOG_INFO("VR B4: hand attachment follows display pose"); return true; }();
+        (void)logged;
+    }
+    lateSide_ = side;
+    lateOwner_ = owner;
+    return true;
+}
+
+void CharacterRenderer::prepareAvatar(uint32_t owner, glm::vec3 base, glm::vec2 bodyOffset,
+                                      glm::vec2 neck, bool local, bool measure) {
+    avatarDrawing_ = false;
+    avatarParts_.clear();
+    if (!owner || (!local && !measure)) return;
+    const auto found = instances.find(owner);
+    if (found == instances.end()) return;
+    const auto& a = found->second;
+    if (!a.cachedModel || a.hasOverrideModelMatrix) return;
+    const glm::mat3 linear(getModelMatrix(a));
+    // Re-evaluate only the final horizontal root placement, before rounding the
+    // neck in world space. Never feed the display correction back to the IK.
+    if (a.reachRig) {
+        const int head = a.reachRig->head;
+        if (head >= 0 && size_t(head) < a.boneMatrices.size() && size_t(head) < a.cachedModel->data.bones.size()) {
+            const auto pivot = glm::vec4(a.cachedModel->data.bones[head].pivot,1);
+            const auto posed = linear * glm::vec3(a.boneMatrices[head]*pivot);
+            const auto precise = ArmPlacement::within(neck - glm::vec2(posed));
+            if (glm::distance(precise,bodyOffset) < .005f) bodyOffset = precise;
+        }
+    }
+    const auto root = base + glm::vec3(bodyOffset,0);
+    avatarParts_.push_back({owner,root,-1});
+    for (const auto& wa : a.weaponAttachments) {
+        const bool late = lateOwner_ == owner && std::any_of(lateItems_.begin(),lateItems_.end(),
+            [&](const auto& item) { return item.first == wa.weaponInstanceId; });
+        const auto& bones = late ? lateBones_ : a.boneMatrices;
+        const auto bone = wa.boneIndex < bones.size() ? bones[wa.boneIndex] : glm::mat4(1);
+        const auto item = xr::avatarAttachment(linear,bone,wa.offset,wa.localTransform,
+                                              !late && wa.attachmentId == 12 ? wa.sheathPush : 0.f);
+        const int hand = xr::beltMode()!=xr::BeltMode::Off ? xr::beltFit().owner : -1;
+        const bool hide = hand >= 0 && wa.attachmentId == (hand ? 1u : 2u);
+        avatarParts_.push_back({wa.weaponInstanceId,root+glm::vec3(item[3]),int(wa.attachmentId),hide});
+        for (const auto& fx : wa.effects)
+            avatarParts_.push_back({fx.effectInstanceId,root+glm::vec3(item*glm::vec4(fx.offset,1)),-2,hide});
+    }
+    avatarLocal_ = local;
+    ++avatarFrame_;
+    avatarSample_ = measure && avatarFrame_ % 10 == 1;
+    if (avatarSample_)
+        LOG_INFO("VR avatar: frame=",avatarFrame_," local=",local," parts=",avatarParts_.size());
+}
+
+void CharacterRenderer::setAvatarProbeEye(uint32_t eye, glm::vec3 offset, const glm::mat4& view,
+                                          const glm::mat4& projection, glm::vec2 extent) {
+    avatarProbeEyes_[eye] = {view,projection,offset};
+    avatarExtent_ = extent;
+}
+
+glm::vec4 CharacterRenderer::avatarOrigin(uint32_t id, const glm::mat4& model) const {
+    const auto part = std::find_if(avatarParts_.begin(),avatarParts_.end(),
+                                   [id](const AvatarPart& p) { return p.id == id; });
+    if (part == avatarParts_.end()) return {};
+    if (avatarSample_ && avatarEye_ == 0) {
+        const auto& a = instances.at(id);
+        const auto report = [&](const char* name, glm::vec3 point) {
+            // Evaluate both projections from the same draw, also in shared command mode.
+            for (unsigned eye = 0; eye < 2; ++eye) {
+                const auto& probe = avatarProbeEyes_[eye];
+                const auto error = xr::avatarError(probe.projection,probe.view,model,part->origin,
+                                                   probe.offset,point,avatarExtent_);
+                LOG_INFO("VR avatar point: frame=",avatarFrame_," eye=",eye," id=",id," slot=",part->slot,
+                         " point=",name," world_px=",error.world," local_px=",error.local);
+            }
+        };
+        if (a.cachedModel && part->slot == -1 && a.reachRig) {
+            const auto& matrices = lateOwner_ == id ? lateBones_ : a.boneMatrices;
+            const auto pivot = [&](const char* name, int i) {
+                if (i >= 0 && size_t(i) < matrices.size() && size_t(i) < a.cachedModel->data.bones.size())
+                    report(name,glm::vec3(matrices[i]*glm::vec4(a.cachedModel->data.bones[i].pivot,1)));
+            };
+            pivot("neck",a.reachRig->head);
+            pivot("left",a.reachRig->arms[0].hand);
+            pivot("right",a.reachRig->arms[1].hand);
+        } else if (a.cachedModel && part->slot >= 0) {
+            report("socket",glm::vec3(0));
+            // Some items have zero bounds. Probe a real distal model vertex.
+            const auto& vertices = a.cachedModel->data.vertices;
+            const auto tip = std::max_element(vertices.begin(),vertices.end(),[](const auto& l, const auto& r) {
+                return glm::dot(l.position,l.position) < glm::dot(r.position,r.position);
+            });
+            if (tip != vertices.end()) report("tip",tip->position);
+        }
+    }
+    return avatarLocal_ ? glm::vec4(part->origin,1) : glm::vec4(0);
+}
+
+void CharacterRenderer::lateItem(uint32_t id, glm::mat4& model) const {
+    for (const auto& [item, pose] : lateItems_)
+        if (item == id) { model = pose; break; }
+}
+
+void CharacterRenderer::uploadLateWrist(uint32_t owner, void* mapped) const {
+    if (!lateOwner_ || owner != lateOwner_ || !mapped) return;
+    std::memcpy(mapped,lateBones_.data(),lateBones_.size()*sizeof(glm::mat4));
+    if (lateTwist_.params[0].w)
+        std::memcpy(static_cast<char*>(mapped) + (xr::kTwistFirst + 4*lateSide_)*sizeof(glm::mat4),
+                    &lateTwist_,sizeof(lateTwist_));
+}
+
 void CharacterRenderer::nudgeInstance(uint32_t instanceId, const glm::vec3& by) {
     auto it = instances.find(instanceId);
     if (it == instances.end()) return;
@@ -4666,6 +4841,22 @@ void CharacterRenderer::setInstanceArmReach(uint32_t instanceId, int arm, ArmInp
     const glm::mat4 model = instance.hasOverrideModelMatrix ? instance.overrideModelMatrix : getModelMatrix(instance);
     instance.armReachAt[arm] = glm::vec3(glm::inverse(model) * glm::vec4(wrist, 1.0f));
     instance.armReachTurn[arm] = glm::transpose(turnOf(model)) * wristTurn;
+}
+
+bool CharacterRenderer::meridianArm(uint32_t owner, glm::vec3& toElbow, int side) const {
+    const auto it = instances.find(owner);
+    if ((side != 0 && side != 1) || !owner || it == instances.end()) return false;
+    const auto& a = it->second;
+    if (!a.reachRig || !a.reachRig->twistEnabled || a.hasOverrideModelMatrix ||
+        a.armInput[side] == ArmInput::Lost || !a.activeGeosets.count(401)) return false;
+    for (auto g : a.activeGeosets)
+        if (g / 100 == 4 && g != 401) return false;
+    const auto& skin = lateOwner_ == owner && lateSide_ == side ? lateTwist_ : a.reachRig->twist[side];
+    if (!skin.params[0].w) return false;
+    const auto m = glm::mat3(getModelMatrix(a));
+    if (std::abs(glm::length(m[0])-1.f) > .01f) return false;
+    toElbow = -m * glm::vec3(skin.params[3]);
+    return true;
 }
 
 bool CharacterRenderer::leftCuffTransform(uint32_t instanceId, glm::mat4& out) const {

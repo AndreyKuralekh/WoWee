@@ -160,6 +160,7 @@ public:
     /// and as its bones were last posed. False if it has no such bone.
     bool getInstanceKeyBoneWorld(uint32_t instanceId, int32_t keyBoneId, glm::vec3& out) const;
     /// GLB metres to the settled left forearm, only on the fitted glove and rig.
+    bool meridianArm(uint32_t owner, glm::vec3& toElbow, int side = 1) const;
     bool leftCuffTransform(uint32_t instanceId, glm::mat4& out) const;
     /// Has an arm (0 left, 1 right) reach for a wrist in the world, turned as
     /// an OpenXR wrist joint is - -Z to the fingers, +Y the back of the hand -
@@ -185,6 +186,16 @@ public:
     void setInstanceArmsOnly(uint32_t instanceId, bool armsOnly);
     /// Moves the instance and what it holds by `by`, its bones as they are:
     /// a last placement after they are posed, once the head is known.
+    // Read-only snapshot during both eye passes. No changes to simulation transforms.
+    void prepareAvatar(uint32_t owner, glm::vec3 base, glm::vec2 bodyOffset, glm::vec2 neck,
+                       bool local, bool measure);
+    void setAvatarProbeEye(uint32_t eye, glm::vec3 offset, const glm::mat4& view,
+                           const glm::mat4& projection, glm::vec2 extent);
+    void beginAvatarEye(uint32_t eye) { avatarDrawing_ = !avatarParts_.empty(); avatarEye_ = eye; }
+    void endAvatarEye() { avatarDrawing_ = false; }
+    void clearLateWrist() { lateOwner_ = 0; lateItems_.clear(); }
+    bool drawLateWrist(uint32_t owner, int side, const glm::mat3& trackingToWorld,
+                       glm::vec3 shift, const glm::mat3& turn);
     void nudgeInstance(uint32_t instanceId, const glm::vec3& by);
 #endif
     void removeInstance(uint32_t instanceId);
@@ -341,6 +352,30 @@ private:
     };
 
 #ifdef WOWEE_VR
+    // One display-frame snapshot shared by both eyes and shadow passes.
+    struct AvatarPart {
+        uint32_t id;
+        glm::vec3 origin;
+        int slot; // -1 body, -2 item visual, otherwise attachment ID
+        bool inOccupiedHand = false;
+    };
+    std::vector<AvatarPart> avatarParts_;
+    struct AvatarProbeEye {
+        glm::mat4 view{1}, projection{1};
+        glm::vec3 offset{};
+    } avatarProbeEyes_[2];
+    glm::vec2 avatarExtent_{};
+    uint32_t avatarEye_ = 0, avatarFrame_ = 0;
+    bool avatarDrawing_ = false, avatarLocal_ = false, avatarSample_ = false;
+    glm::vec4 avatarOrigin(uint32_t id, const glm::mat4& model) const;
+    uint32_t lateOwner_ = 0;
+    int lateSide_ = 0;
+    std::vector<glm::mat4> lateBones_;
+    xr::TwistPalette lateTwist_;
+    std::vector<std::pair<uint32_t,glm::mat4>> lateItems_;
+    void uploadLateWrist(uint32_t owner, void* mapped) const;
+    void lateItem(uint32_t id, glm::mat4& model) const;
+
     // Only the tracked avatar needs the arm hierarchy. Its model is fixed
     // for the lifetime of the instance, while the wrist targets change.
     struct ReachRig {

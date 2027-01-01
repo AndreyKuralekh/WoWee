@@ -619,8 +619,8 @@ bool ItemQueryResponseParser::parse(network::Packet& packet, ItemQueryResponseDa
         data.spells[i].spellTrigger = packet.readUInt32();
         packet.readUInt32(); // SpellCharges
         packet.readUInt32(); // SpellCooldown
-        packet.readUInt32(); // SpellCategory
-        packet.readUInt32(); // SpellCategoryCooldown
+        data.spells[i].spellCategory = packet.readUInt32();
+        data.spells[i].categoryCooldownMs = static_cast<int32_t>(packet.readUInt32());
     }
 
     // Bonding type (0=none, 1=BoP, 2=BoE, 3=BoU, 4=BoQ)

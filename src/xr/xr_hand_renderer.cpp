@@ -1,6 +1,10 @@
 // The player's hands in the eyes. See xr/xr_hands.hpp.
 
 #include "xr/xr_hands.hpp"
+#include "xr/xr_belt.hpp"
+#include "xr/xr_fluid.hpp"
+#include "xr/xr_wrist_anchor.hpp"
+#include "xr/xr_wrist_map.hpp"
 
 #include "core/logger.hpp"
 #include "core/env_flag.hpp"
@@ -26,6 +30,12 @@
 namespace wowee::xr {
 
 namespace {
+
+struct CuffVertex {
+    glm::vec3 position, normal;
+    glm::vec4 pigment;
+    float u;
+};
 
 struct HandVertex {
     float position[3];
@@ -344,51 +354,114 @@ bool HandRenderer::loadMesh(uint32_t hand, const char* path) {
 bool HandRenderer::createCuff(VkRenderPass pass) {
     // The static, single-node GLB exported by tools/blender/cuff.py. Bake its
     // material slots into the vertex stream so the entire cuff takes one draw.
-    struct Vertex {
-        glm::vec3 position, normal;
-        glm::vec4 pigment;
-        float u;
-    };
+    using Vertex = CuffVertex;
+    const bool glass = meridianM1() && beltMode()!=BeltMode::Off &&
+                       core::envFlagEnabled("WOWEE_VR_BELT_GLASS",false);
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
-    Glb glb;
-    if (!glb.load("assets/vr/northstar.glb")) return false;
-    try {
-        const auto& doc = glb.json();
-        const auto& primitives = doc.at("meshes").at(0).at("primitives");
-        if (primitives.size() != 7 || doc.at("nodes").size() != 1) return false;
-        unsigned gauges = 0;
-        for (const auto& primitive : primitives) {
-            if (primitive.value("mode", 4) != 4) return false;
-            const auto& material = doc.at("materials").at(primitive.at("material").get<size_t>());
-            const auto& color = material.at("pbrMetallicRoughness").at("baseColorFactor");
-            const auto& name = material.at("name");
-            const unsigned meter = name == "Health" ? 1u : name == "Mana" ? 2u : 0u;
-            gauges |= meter;
-            const glm::vec4 pigment(color.at(0).get<float>(), color.at(1).get<float>(),
-                                    color.at(2).get<float>(), float(meter));
-            const auto& attr = primitive.at("attributes");
-            std::vector<float> pos, normal, uv;
-            std::vector<uint32_t> tris;
-            uint32_t size = 0;
-            const uint32_t index = primitive.at("indices").get<uint32_t>();
-            const auto type = doc.at("accessors").at(index).at("componentType").get<unsigned>();
-            if ((type != 5123 && type != 5125) || !glb.read(index, tris, size) || size != 1 || tris.size()%3 ||
-                !glb.read(attr.at("POSITION").get<uint32_t>(), pos, size) || size != 3 ||
-                !glb.read(attr.at("NORMAL").get<uint32_t>(), normal, size) || size != 3 ||
-                !glb.read(attr.at("TEXCOORD_0").get<uint32_t>(), uv, size) || size != 2 ||
-                normal.size() != pos.size() || uv.size()/2 != pos.size()/3) return false;
-            const uint32_t base = static_cast<uint32_t>(vertices.size());
-            for (uint32_t i : tris) {
-                if (i >= pos.size()/3) return false;
-                indices.push_back(base + i);
+    const bool meridian = meridianMode();
+    const auto append = [&](bool left, const char* asset = nullptr, uint32_t triangles = 0,
+                            Flask* bottle = nullptr) {
+        std::vector<uint32_t> shell, stopper, seal;
+        Glb glb;
+        const size_t first = indices.size();
+        const bool paired = pairedMeridian() && !asset;
+        const std::string file = paired ? (left ? "assets/vr/PairLeft.glb" : "assets/vr/PairRight.glb") : asset ? std::string("assets/vr/")+asset+".glb" :
+            left ? "assets/vr/left-rails.glb" : meridian ? "assets/vr/meridian.glb" : "assets/vr/northstar.glb";
+        if (!glb.load(file.c_str())) return false;
+        try {
+            const auto& doc = glb.json();
+            const auto& primitives = doc.at("meshes").at(0).at("primitives");
+            if (primitives.size() != (paired ? (left ? 13u : 14u) : bottle || (meridian && !left && !asset) ? 8u : 7u) || doc.at("nodes").size() != 1) return false;
+            if (meridian && doc.at("nodes").at(0).value("name","") != (paired ? (left ? "PairLeft" : "PairRight") : asset ? asset : left ? "LeftRails401" : "Meridian401")) return false;
+            unsigned gauges = 0;
+            for (const auto& primitive : primitives) {
+                if (primitive.value("mode", 4) != 4) return false;
+                const auto& material = doc.at("materials").at(primitive.at("material").get<size_t>());
+                const auto& color = material.at("pbrMetallicRoughness").at("baseColorFactor");
+                const auto& name = material.at("name");
+                const unsigned meter = name == "Health" ? 1u : name == "Mana" ? 2u : 0u;
+                gauges |= meter;
+                glm::vec4 pigment(color.at(0).get<float>(), color.at(1).get<float>(),
+                                        color.at(2).get<float>(), float(meter));
+                // Lift the untextured leather and patinated metal in the cuff shader's dim light.
+                if (meridian) pigment = glm::vec4(glm::pow(glm::vec3(pigment),glm::vec3(.64f)),0.f);
+                const auto& attr = primitive.at("attributes");
+                std::vector<float> pos, normal, uv;
+                std::vector<uint32_t> tris;
+                uint32_t size = 0;
+                const uint32_t index = primitive.at("indices").get<uint32_t>();
+                const auto type = doc.at("accessors").at(index).at("componentType").get<unsigned>();
+                if ((type != 5123 && type != 5125) || !glb.read(index, tris, size) || size != 1 || tris.size()%3 ||
+                    !glb.read(attr.at("POSITION").get<uint32_t>(), pos, size) || size != 3 ||
+                    !glb.read(attr.at("NORMAL").get<uint32_t>(), normal, size) || size != 3 ||
+                    normal.size() != pos.size()) return false;
+                if (!meridian && (!glb.read(attr.at("TEXCOORD_0").get<uint32_t>(), uv, size) ||
+                                  size != 2 || uv.size()/2 != pos.size()/3)) return false;
+                const uint32_t base = static_cast<uint32_t>(vertices.size());
+                for (uint32_t i : tris) if (i >= pos.size()/3) return false;
+                if (bottle && name=="Elixir") {
+                    bottle->tint = glm::vec3(color.at(0).get<float>(), color.at(1).get<float>(), color.at(2).get<float>());
+                    for (size_t i=0;i<tris.size();i+=3)
+                        bottle->hull.push_back({glm::make_vec3(&pos[3*tris[i]]),
+                            glm::make_vec3(&pos[3*tris[i+1]]),glm::make_vec3(&pos[3*tris[i+2]])});
+                    continue;
+                }
+                auto& target = !bottle ? indices : name=="Crystal" ? shell :
+                               name=="Stopper" ? stopper : name=="Seal" ? seal : indices;
+                for (uint32_t i : tris) target.push_back(base+i);
+                for (size_t i = 0; i < pos.size()/3; ++i)
+                    vertices.push_back({glm::make_vec3(&pos[3*i]), glm::make_vec3(&normal[3*i]), pigment, meridian ? 0.f : uv[2*i]});
             }
-            for (size_t i = 0; i < pos.size()/3; ++i)
-                vertices.push_back({glm::make_vec3(&pos[3*i]), glm::make_vec3(&normal[3*i]), pigment, uv[2*i]});
+            if (bottle) {
+                if (shell.empty() || stopper.empty() || seal.empty() || bottle->hull.empty() ||
+                    indices.size()-first + shell.size()+stopper.size()+seal.size()+3*bottle->hull.size()!=3*triangles ||
+                    !(fluid::volume(bottle->hull,{0,1,0},1.f)>0)) return false;
+                const auto store = [&](Range& r,const auto& list) {
+                    r={uint32_t(indices.size()),uint32_t(list.size())};
+                    indices.insert(indices.end(),list.begin(),list.end());
+                };
+                store(bottle->shell,shell);
+                store(bottle->plug,stopper);
+                store(bottle->seal,seal);
+                return true;
+            }
+            if (gauges != (meridian ? 0u : 3u) || indices.size()-first != (paired ? 6360u : asset ? triangles : left ? 4864u : meridian ? 3960u : 2788u)*3) return false;
+            if (meridian && !asset) LOG_INFO(left ? "VR rails: geometry loaded, triangles=" : "VR Meridian: geometry loaded, triangles=", (indices.size()-first)/3);
+        } catch (const nlohmann::json::exception&) {
+            return false;
         }
-        if (gauges != 3 || indices.size() != 2788 * 3) return false;
-    } catch (const nlohmann::json::exception&) {
-        return false;
+        return true;
+    };
+    if (!append(false)) return false;
+    cuffCount_ = static_cast<uint32_t>(indices.size());
+    if (leftRailsMode()) {
+        const size_t count = vertices.size();
+        if (!append(true)) {
+            vertices.resize(count);
+            indices.resize(cuffCount_);
+            LOG_WARNING("VR rails: using original rows, invalid or missing GLB");
+        }
+    }
+    railCount_ = static_cast<uint32_t>(indices.size()) - cuffCount_;
+    if (meridianM1() && beltMode() != BeltMode::Off) {
+        const char* names[]{beltMode()==BeltMode::High ? "BeltHigh" : "BeltLow",
+                            glass ? "GlassMana" : "BeltMana", glass ? "GlassLife" : "BeltLife"};
+        const uint32_t triangles[]{7952,glass ? 858u : 932u,glass ? 1674u : 1352u};
+        for (int i=0;i<3;++i) {
+            beltFirst_[i] = static_cast<uint32_t>(indices.size());
+            auto* bottle = glass && i ? &flasks_[i-1] : nullptr;
+            if (!append(false,names[i],triangles[i],bottle)) {
+                LOG_WARNING("VR belt: disabling fitting, invalid ",names[i]);
+                break;
+            }
+            beltCount_[i] = (bottle ? bottle->shell.first : uint32_t(indices.size()))-beltFirst_[i];
+        }
+        labelFirst_ = static_cast<uint32_t>(indices.size());
+        const auto base = static_cast<uint32_t>(vertices.size());
+        for (float y : {-1.f,1.f}) for (float x : {-1.f,1.f})
+            vertices.push_back({{x*.033f,y*.023f,0},{x,y,0},{0,0,0,0},0});
+        for (auto idx : {0,1,2,2,1,3}) indices.push_back(base+idx);
     }
     const VkDevice device = ctx_->getDevice();
     rendering::VkShaderModule vert, frag;
@@ -403,9 +476,9 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
     };
     if (!upload(cuffVertices_, vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) ||
         !upload(cuffIndices_, indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT)) return false;
-    cuffCount_ = static_cast<uint32_t>(indices.size());
     const VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    cuffPipeline_ = rendering::PipelineBuilder()
+    const auto pipeline = [&](bool transparent) {
+        return rendering::PipelineBuilder()
         .setShaders(vert.stageInfo(VK_SHADER_STAGE_VERTEX_BIT), frag.stageInfo(VK_SHADER_STAGE_FRAGMENT_BIT))
         .setVertexInput({binding}, {
             {0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(Vertex, position)},
@@ -414,12 +487,47 @@ bool HandRenderer::createCuff(VkRenderPass pass) {
             {3, 0, VK_FORMAT_R32_SFLOAT, offsetof(Vertex, u)}})
         .setTopology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST)
         .setRasterization(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE)
-        .setDepthTest(true, true, VK_COMPARE_OP_LESS_OR_EQUAL)
-        .setColorBlendAttachment(rendering::PipelineBuilder::blendDisabled())
+        .setDepthTest(true, !transparent, VK_COMPARE_OP_LESS_OR_EQUAL)
+        .setColorBlendAttachment(transparent ? rendering::PipelineBuilder::blendAlpha() :
+                                               rendering::PipelineBuilder::blendDisabled())
         .setMultisample(VK_SAMPLE_COUNT_1_BIT)
         .setLayout(layout_).setRenderPass(pass)
         .setDynamicStates(rendering::viewportAndScissorDynamic())
         .build(device, ctx_->getPipelineCache());
+    };
+    cuffPipeline_ = pipeline(false);
+    if (bracerPass() == BracerPass::Flat) {
+        if (!frag.loadFromFile(device, "assets/shaders/vr_bracer_flat.frag.spv") ||
+            !(flatBracerPipeline_ = pipeline(false))) {
+            LOG_ERROR("VR bracers H: flat pipeline unavailable, discard this run");
+            return false;
+        }
+    }
+    if (bracerPass() != BracerPass::Default && cuffPipeline_ && railCount_) {
+        LOG_INFO("VR bracers H: pass=", bracerPass() == BracerPass::Flat ? "flat" :
+                 bracerPass() == BracerPass::Pixel ? "pixel" : "normal",
+                 " indices=", railCount_, " first=", cuffCount_);
+    }
+    if (glass && beltReady()) {
+        const auto setup = [&]() {
+            if (!vert.loadFromFile(device,"assets/shaders/vr_flask.vert.spv") ||
+                !frag.loadFromFile(device,"assets/shaders/vr_flask.frag.spv")) return false;
+            liquidPipeline_ = pipeline(false);
+            glassPipeline_ = pipeline(true);
+            if (!liquidPipeline_ || !glassPipeline_) return false;
+            for (auto& f : flasks_) for (auto& slice : f.slices) {
+                // Each clipped face generates at most two wall triangles and one lid triangle.
+                slice.buffer = rendering::createBuffer(ctx_->getAllocator(),9*f.hull.size()*sizeof(Vertex),
+                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,VMA_MEMORY_USAGE_CPU_TO_GPU);
+                if (!slice.buffer.info.pMappedData) return false;
+            }
+            return true;
+        };
+        if (!setup()) {
+            beltCount_[2]=0;
+            LOG_WARNING("VR belt: disabling fitting, glass resources unavailable");
+        } else LOG_INFO("VR belt: glass active, separate liquid surfaces");
+    }
     return cuffReady();
 }
 
@@ -554,8 +662,8 @@ bool HandRenderer::create(rendering::VkContext* ctx, VkRenderPass pass) {
         return false;
     }
     LOG_INFO("VR hands: ", mesh_[0].indexCount / 3, " and ", mesh_[1].indexCount / 3, " triangles");
-    if (core::envFlagEnabled("WOWEE_VR_CUFF", false) && !createCuff(pass))
-        LOG_WARNING("VR cuff: unavailable, check Northstar GLB and shaders");
+    if ((meridianMode() || core::envFlagEnabled("WOWEE_VR_CUFF", false)) && !createCuff(pass))
+        LOG_WARNING("VR cuff: unavailable, check the selected GLB and shaders");
     return true;
 }
 
@@ -578,13 +686,23 @@ void HandRenderer::destroy() {
         if (mesh.indices.buffer) rendering::destroyBuffer(allocator, mesh.indices);
         mesh = {};
     }
+    for (auto& f : flasks_) {
+        for (auto& slice : f.slices) if (slice.buffer.buffer) rendering::destroyBuffer(allocator,slice.buffer);
+        f={};
+    }
+    if (glassPipeline_) vkDestroyPipeline(device,glassPipeline_,nullptr);
+    if (liquidPipeline_) vkDestroyPipeline(device,liquidPipeline_,nullptr);
+    glassPipeline_=liquidPipeline_=VK_NULL_HANDLE;
     if (cuffPipeline_) vkDestroyPipeline(device, cuffPipeline_, nullptr);
     cuffPipeline_ = VK_NULL_HANDLE;
+    if (flatBracerPipeline_) vkDestroyPipeline(device, flatBracerPipeline_, nullptr);
+    flatBracerPipeline_ = VK_NULL_HANDLE;
     if (cuffVertices_.buffer) rendering::destroyBuffer(allocator, cuffVertices_);
     if (cuffIndices_.buffer) rendering::destroyBuffer(allocator, cuffIndices_);
     cuffVertices_ = {};
     cuffIndices_ = {};
-    cuffCount_ = 0;
+    cuffCount_ = railCount_ = 0;
+    for (auto& count : beltCount_) count = 0;
     if (pipeline_) vkDestroyPipeline(device, pipeline_, nullptr);
     if (maskPipeline_) vkDestroyPipeline(device, maskPipeline_, nullptr);
     maskPipeline_ = VK_NULL_HANDLE;
@@ -640,21 +758,103 @@ bool HandRenderer::prepare(uint32_t frame, const HandPoses& poses, const glm::ve
     return true;
 }
 
+void HandRenderer::prepareFlasks(uint32_t frame, const Cuff& cuff) {
+    if (frame>=kFrames || !glassPipeline_ || !beltReady()) return;
+    for (int i=0;i<2;++i) {
+        auto& bottle = flasks_[i];
+        auto& slice = bottle.slices[frame];
+        const auto& m = cuff.belt[i+1];
+        const glm::vec3 up = glm::normalize(glm::vec3(m[0].y,m[1].y,m[2].y));
+        const float fraction = .74f*(cuff.uncorked==i ? cuff.remaining : 1.f);
+        if (fraction==slice.fraction && glm::length(up-slice.up)<1e-5f) continue;
+        slice.up=up;
+        slice.fraction=fraction;
+        slice.count=0;
+        auto* out=static_cast<CuffVertex*>(slice.buffer.info.pMappedData);
+        fluid::surface(bottle.hull,up,fraction,[&](auto a,auto b,auto c,auto normal,bool cap){
+            for (auto p : {a,b,c})
+                out[slice.count++]={p,normal,glm::vec4(bottle.tint,1),cap ? 2.f : 1.f};
+        });
+        if (slice.count && vmaFlushAllocation(ctx_->getAllocator(),slice.buffer.allocation,0,
+                                              slice.count*sizeof(CuffVertex))!=VK_SUCCESS) {
+            slice.count=0;
+            slice.fraction=-1;
+        }
+    }
+}
+
 void HandRenderer::record(VkCommandBuffer cmd, uint32_t frame, const glm::mat4& projection,
-                          const glm::mat4& fromTracking, const Cuff* cuff) const {
+                          const glm::mat4& fromTracking, const VkRect2D& eyeScissor, const Cuff* cuff) const {
     if (!ready() || frame >= kFrames) return;
     if (cuff) {
         if (!cuffReady()) return;
-        // With avatar arms this is world-to-eye. Keep world depth and alpha,
-        // bypassing the controller hand mask and its separate compositor layer.
-        const HandPush push{projection * (fromTracking * cuff->model), glm::vec4(cuff->levels, 0, 0)};
+        // M1 uses tracking metres directly, other cuffs use world yards.
+        // In both cases keep scene depth and bypass the controller hand mask.
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cuffPipeline_);
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(push), &push);
+        const auto draw = [&](const glm::mat4& model, uint32_t count, uint32_t start, float glow = 0.f) {
+            const HandPush push{projection * (fromTracking * model), glm::vec4(cuff->levels, glow, 0)};
+            vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(push), &push);
+            vkCmdDrawIndexed(cmd, count, 1, start, 0, 0);
+        };
         const VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(cmd, 0, 1, &cuffVertices_.buffer, &offset);
         vkCmdBindIndexBuffer(cmd, cuffIndices_.buffer, 0, VK_INDEX_TYPE_UINT32);
-        vkCmdDrawIndexed(cmd, cuffCount_, 1, 0, 0, 0);
+        if (cuff->drawPrimary && (cuff->bracerMask & 2u)) draw(cuff->model, cuffCount_, 0);
+        if (cuff->drawRails && railCount_ && (cuff->bracerMask & 1u)) {
+            // Keep the same indexed draw in all H trials. Limit the scissor to
+            // the top-left pixel or substitute only the fragment shader.
+            const bool pixel = bracerPass() == BracerPass::Pixel;
+            const VkRect2D onePixel{eyeScissor.offset, {1, 1}};
+            if (pixel) vkCmdSetScissor(cmd, 0, 1, &onePixel);
+            if (flatBracerPipeline_) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, flatBracerPipeline_);
+            draw(cuff->rails, railCount_, cuffCount_);
+            if (flatBracerPipeline_) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, cuffPipeline_);
+            if (pixel) vkCmdSetScissor(cmd, 0, 1, &eyeScissor);
+        }
+        if (cuff->drawBelt && beltReady()) {
+            for (int i=0;i<3;++i) draw(cuff->belt[i],beltCount_[i],beltFirst_[i],i ? cuff->beltGlow[i-1] : 0.f);
+            if (cuff->showStock) for (int i=0;i<2;++i) {
+                const HandPush push{projection * (fromTracking * cuff->labels[i]),
+                                    glm::vec4(cuff->stock[i],float(i),cuff->liveStock ? 2.f : 1.f)};
+                vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                   0,sizeof(push),&push);
+                vkCmdDrawIndexed(cmd,6,1,labelFirst_,0,0);
+            }
+            if (glassPipeline_) {
+                for (int i=0;i<2;++i) {
+                    const auto& bottle=flasks_[i];
+                    if (cuff->uncorked!=i) {
+                        draw(cuff->belt[i+1],bottle.plug.count,bottle.plug.first);
+                        draw(cuff->belt[i+1],bottle.seal.count,bottle.seal.first);
+                    }
+                }
+                const auto bindView = [&](int i){
+                    const glm::mat4 localView=fromTracking*cuff->belt[i+1];
+                    const HandPush push{projection*localView,
+                        glm::vec4(glm::vec3(glm::inverse(localView)[3]),cuff->beltGlow[i])};
+                    vkCmdPushConstants(cmd,layout_,VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                                       0,sizeof(push),&push);
+                };
+                vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,liquidPipeline_);
+                for (int i=0;i<2;++i) {
+                    const auto& s=flasks_[i].slices[frame];
+                    if (!s.count) continue;
+                    bindView(i);
+                    vkCmdBindVertexBuffers(cmd,0,1,&s.buffer.buffer,&offset);
+                    vkCmdDraw(cmd,s.count,1,0,0);
+                }
+                vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_GRAPHICS,glassPipeline_);
+                vkCmdBindVertexBuffers(cmd,0,1,&cuffVertices_.buffer,&offset);
+                // The held flask normally lies in front of the belt.
+                for (int slot=0;slot<2;++slot) {
+                    const int i = cuff->uncorked==0 ? 1-slot : slot;
+                    bindView(i);
+                    const auto& shell=flasks_[i].shell;
+                    vkCmdDrawIndexed(cmd,shell.count,1,shell.first,0,0);
+                }
+            }
+        }
         return;
     }
     const glm::mat4 viewProjection = projection * fromTracking;
@@ -699,7 +899,7 @@ VkCommandBuffer HandRenderer::recordSecondary(uint32_t frame, uint32_t eye, VkRe
     const VkRect2D scissor{{0, 0}, extent};
     vkCmdSetViewport(cmd, 0, 1, &viewport);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
-    record(cmd, frame, projection, fromTracking, cuff);
+    record(cmd, frame, projection, fromTracking, scissor, cuff);
     if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return VK_NULL_HANDLE;
     return cmd;
 }

@@ -48,6 +48,8 @@ public:
     bool settingsInit = false;
 
     // ---- Pending video / graphics settings ----
+    // A session-only window must not replace the user's saved display settings.
+    bool temporaryDisplayMode = false;
     bool pendingFullscreen = false;
     bool pendingVsync = true;
     int pendingResIndex = 0;

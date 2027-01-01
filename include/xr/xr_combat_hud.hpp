@@ -3,6 +3,7 @@
 #include "core/env_flag.hpp"
 #include "core/logger.hpp"
 #include "xr/xr_combat.hpp"
+#include "xr/xr_target_ui.hpp"
 #include "xr/xr_combat_effects.hpp"
 #include "xr/xr_system.hpp"
 #include <imgui.h>
@@ -29,6 +30,7 @@ struct Display {
     // The player's own, layout C. Negative: not known, or not this resource.
     float mana = -1, vitality = -1;
     Effects effects;  // the target's, layout C
+    TargetInfo info;
 };
 
 inline const char* label(Phase p) {
@@ -49,6 +51,14 @@ inline Display sample(double time) {
     d.name = "Тренировочная цель";
     d.health = 0.71f;
     d.target = 1;
+    if (singleTarget()) {
+        d.info.view = TargetView::Plate;
+        d.info.sample = true;
+        d.info.encounter = true;
+        d.info.level = time < 6.2 ? 30 : 32;
+        d.info.rank = time < 6.2 ? 0 : 1;
+        d.info.reaction = time < 6.2 ? 2 : time < 8.9 ? 4 : 5;
+    }
     d.spellId = 133;
     d.mana = 0.90f;
     d.vitality = 0.60f;
@@ -159,15 +169,34 @@ inline Flash updateSignals(const Display& d, double now) {
     return {star, blade};
 }
 
+inline float targetHalfWidth(const Display& d, float s) {
+    if (d.info.view != TargetView::Plate) return 164*s;
+    // Reserve the same space for 1% and 100% so taking damage never moves the face.
+    const float name = ImGui::GetFont()->CalcTextSizeA(20*s, 1000*s, 0, d.name.c_str()).x;
+    return std::clamp((name + 96*s)*0.5f, 164*s, 226*s);
+}
+
+inline void targetColours(const TargetInfo& info, ImU32& top, ImU32& low) {
+    if (info.view != TargetView::Plate) return;
+    if (info.reaction >= 5) {
+        top = IM_COL32(31, 150, 83, 255);
+        low = IM_COL32(10, 64, 37, 255);
+    } else if (info.reaction == 4) {
+        top = IM_COL32(210, 153, 32, 255);
+        low = IM_COL32(115, 65, 8, 255);
+    }
+}
+
 inline void drawTarget(ImDrawList& dl, const Display& d, float x, float y, float s) {
     if (d.target) {
-        const float half = 164*s;
+        const float half = targetHalfWidth(d, s);
         const ImVec2 lo(x-half,y-16*s), hi(x+half,y+16*s);
         dl.AddRectFilled(lo,hi,IM_COL32(27, 16, 21, 244),6*s);
         if (d.health > 0) {
             const ImVec2 end(lo.x + 2*half*d.health,hi.y);
-            dl.AddRectFilledMultiColor(lo,end,IM_COL32(192,47,26,255),IM_COL32(192,47,26,255),
-                                      IM_COL32(89,12,13,255),IM_COL32(89,12,13,255));
+            ImU32 top = IM_COL32(192,47,26,255), low = IM_COL32(89,12,13,255);
+            targetColours(d.info, top, low);
+            dl.AddRectFilledMultiColor(lo,end,top,top,low,low);
         }
         dl.AddRect(lo,hi,IM_COL32(233,186,103,255),6*s,0,2*s);
         const float fontSize = 20*s;

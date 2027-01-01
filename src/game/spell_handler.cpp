@@ -1,4 +1,7 @@
 #include "game/spell_handler.hpp"
+#ifdef WOWEE_VR
+#include "xr/xr_belt_use.hpp"
+#endif
 #include "addons/lua_api_registrations.hpp"
 #include "game/protocol_constants.hpp"
 #include "game/gather_spells.hpp"
@@ -1998,6 +2001,9 @@ void SpellHandler::handleCastFailed(network::Packet& packet) {
     bool ok = owner_.getPacketParsers() ? owner_.getPacketParsers()->parseCastFailed(packet, data)
                                     : CastFailedParser::parse(packet, data);
     if (!ok) return;
+#ifdef WOWEE_VR
+    if (xr::beltUseEnabled()) xr::beltUse().failed(owner_.getPlayerGuid(),data.spellId);
+#endif
 
     if (spellclass::isFishingCast(data.spellId)) {
         const auto& movement = owner_.movementInfoRef();
@@ -2210,6 +2216,13 @@ void SpellHandler::handleSpellStart(network::Packet& packet) {
 void SpellHandler::handleSpellGo(network::Packet& packet) {
     SpellGoData data;
     if (!owner_.getPacketParsers()->parseSpellGo(packet, data)) return;
+#ifdef WOWEE_VR
+    if (xr::beltUseEnabled() && data.casterUnit==owner_.getPlayerGuid()) {
+        const bool hit=std::find(data.hitTargets.begin(),data.hitTargets.end(),data.casterUnit)!=data.hitTargets.end();
+        xr::beltUse().spellGo(data.casterUnit,data.casterGuid,data.spellId,hit,
+                              owner_.isInCombat(),xr::BeltUse::Clock::now());
+    }
+#endif
     const bool rangedWeaponAttack = spellclass::isRangedWeaponAutoAttack(data.spellId);
 
     if (data.casterUnit == owner_.getPlayerGuid()) {
@@ -2519,8 +2532,18 @@ void SpellHandler::handleSpellCooldown(network::Packet& packet) {
 void SpellHandler::handleCooldownEvent(network::Packet& packet) {
     if (!packet.hasRemaining(4)) return;
     uint32_t spellId = packet.readUInt32();
-    if (packet.hasRemaining(8))
-        packet.readUInt64();
+    if (packet.hasRemaining(8)) {
+        [[maybe_unused]] const auto caster=packet.readUInt64();
+#ifdef WOWEE_VR
+        if (xr::beltUseEnabled() && caster==owner_.getPlayerGuid()) {
+            auto& use=xr::beltUse();
+            const bool previous=use.sawCooldown;
+            use.cooldown(caster,spellId,xr::BeltUse::Clock::now());
+            if (!previous && use.sawCooldown)
+                LOG_INFO("VR belt: server cooldown spell=",spellId," category_ms=",use.request.durationMs);
+        }
+#endif
+    }
     spellCooldowns_.erase(spellId);
     spellCooldownTotals_.erase(spellId);
     for (auto& slot : owner_.actionBarRef()) {
