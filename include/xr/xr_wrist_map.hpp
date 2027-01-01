@@ -65,6 +65,24 @@ inline BracerPass bracerPass() {
     return pass;
 }
 
+// I compares two submission depths with H's unmodified left material.
+enum class FrameQueueTrial { Off, Control, Single };
+
+constexpr FrameQueueTrial parseFrameQueueTrial(std::string_view value, BracerPass pass) {
+    if (pass != BracerPass::Normal) return FrameQueueTrial::Off;
+    if (value == "control") return FrameQueueTrial::Control;
+    if (value == "single") return FrameQueueTrial::Single;
+    return FrameQueueTrial::Off;
+}
+
+inline FrameQueueTrial frameQueueTrial() {
+    static const auto trial = [] {
+        const char* value = std::getenv("WOWEE_VR_FRAME_QUEUE_TRIAL");
+        return value ? parseFrameQueueTrial(value, bracerPass()) : FrameQueueTrial::Off;
+    }();
+    return trial;
+}
+
 // Count only consecutive frames with both mounts. Decide once for both
 // eyes, then keep drawing normally even if either controller goes to sleep.
 struct BracerDelay {
@@ -267,6 +285,7 @@ struct WristState {
         bool skipped = false;
         BracerDelay delay;
         int64_t sampleStartMs = -1;
+        uint64_t slotWaitNs = 0, priorWaitNs = 0, priorWaitCount = 0;
         unsigned previewStep = 0;
     } atlasProbe;
     WristLayout shown{};

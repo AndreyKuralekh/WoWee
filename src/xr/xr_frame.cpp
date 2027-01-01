@@ -1978,14 +1978,23 @@ void XrSystem::endFrame(bool submitted) {
         const unsigned state = probe.hands | (probe.cuffs << 2) | (open << 4) |
                                (presented << 6) | (drawn << 8) | (probe.skipped << 9) |
                                (delayBracers() ? mounts << 10 : 0u) | (unsigned(probe.delay.reached) << 12);
+        // I also emits cumulative counters on Quest. Deltas use the same
+        // interval as the frame count, including any wait before submission.
+        const auto queueTrial = frameQueueTrial();
         // Fake XR has no submission trace. Record elapsed time and frame numbers
         // once per second and at the boundary, even for the zero-mask control.
-        if (fake_ && delayBracers() && bracerTrial().diagnosticG && mounts == 3) {
+        if ((fake_ || queueTrial != FrameQueueTrial::Off) &&
+            delayBracers() && bracerTrial().diagnosticG && mounts == 3) {
             const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
             if (probe.sampleStartMs < 0 || probe.last != state || now - probe.sampleStartMs >= 1000) {
                 LOG_INFO("VR G sample: frame=", probe.frame, " timeMs=", now,
                          " reached=", probe.delay.reached, " cuffs=", probe.cuffs, " open=", open);
+                if (queueTrial != FrameQueueTrial::Off)
+                    LOG_INFO("VR queue I: frame=", probe.frame, " submitId=", trace.id,
+                             " mode=", queueTrial == FrameQueueTrial::Single ? "single" : "control",
+                             " slotNs=", probe.slotWaitNs, " priorNs=", probe.priorWaitNs,
+                             " waits=", probe.priorWaitCount);
                 probe.sampleStartMs = now;
             }
         }

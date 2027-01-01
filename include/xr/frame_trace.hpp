@@ -57,6 +57,7 @@ struct FrameTrace {
     double slotReady = 0, acquireMs = 0, imagesMs = 0;
     unsigned terrainChunks = 0, wmoDraws = 0, m2Draws = 0;
     double slotMs = 0, uploadMs = 0, waitMs = 0, beginMs = 0, releaseMs = 0;
+    double priorWaitMs = 0;
     uint64_t uploadSubmitted = 0, uploadRetired = 0;
     uint32_t uploadPending = 0, uploadBuffers = 0;
     bool uploadWait = false;

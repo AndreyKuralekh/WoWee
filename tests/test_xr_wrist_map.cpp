@@ -393,6 +393,12 @@ int main(int argc, char** argv) {
         static_assert(parseBracerPass("flat", false, left) == BracerPass::Default);
         static_assert(parseBracerPass("pixel", true, BracerTrial::parse("right")) == BracerPass::Default);
         static_assert(parseBracerPass("flat", true, {}) == BracerPass::Default);
+        static_assert(parseFrameQueueTrial("control", BracerPass::Normal) == FrameQueueTrial::Control);
+        static_assert(parseFrameQueueTrial("single", BracerPass::Normal) == FrameQueueTrial::Single);
+        static_assert(parseFrameQueueTrial("single", BracerPass::Default) == FrameQueueTrial::Off);
+        static_assert(parseFrameQueueTrial("single", BracerPass::Pixel) == FrameQueueTrial::Off);
+        static_assert(parseFrameQueueTrial("single", BracerPass::Flat) == FrameQueueTrial::Off);
+        static_assert(parseFrameQueueTrial("unexpected", BracerPass::Normal) == FrameQueueTrial::Off);
     }
     {
         wowee::xr::WristLayout layout;

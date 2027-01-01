@@ -2950,6 +2950,17 @@ static void recordUploadDependency(VkCommandBuffer cmd) {
     cmdPipelineBarrier2(cmd, dep);
 }
 
+static VkResult waitForFrameCompletion(VkDevice device, VkSemaphore timeline, const FrameData& frame) {
+    constexpr uint64_t timeoutNs = 5000000000ULL;
+    if (!timeline) return vkWaitForFences(device, 1, &frame.inFlightFence, VK_TRUE, timeoutNs);
+    VkSemaphoreWaitInfo waitInfo{};
+    waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    waitInfo.semaphoreCount = 1;
+    waitInfo.pSemaphores = &timeline;
+    waitInfo.pValues = &frame.timelineValue;
+    return vkWaitSemaphores(device, &waitInfo, timeoutNs);
+}
+
 VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     // Failed acquisition or missing timestamps must not repeat a previous sample.
     gpuTimings_.clear();
@@ -2961,18 +2972,13 @@ VkCommandBuffer VkContext::beginFrame(uint32_t& imageIndex) {
     // Wait for this frame's fence (with timeout to detect GPU hangs)
     static int beginFrameCounter = 0;
     beginFrameCounter++;
-    VkResult fenceResult;
     const auto slotWaitStart = std::chrono::steady_clock::now();
-    if (frameTimeline_ != VK_NULL_HANDLE) {
-        VkSemaphoreWaitInfo waitInfo{};
-        waitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
-        waitInfo.semaphoreCount = 1;
-        waitInfo.pSemaphores = &frameTimeline_;
-        waitInfo.pValues = &frame.timelineValue;
-        fenceResult = vkWaitSemaphores(device, &waitInfo, 5000000000ULL); // 5 second timeout
-    } else {
-        fenceResult = vkWaitForFences(device, 1, &frame.inFlightFence, VK_TRUE, 5000000000ULL); // 5 second timeout
-    }
+    const VkResult fenceResult = waitForFrameCompletion(device, frameTimeline_, frame);
+#ifdef WOWEE_VR
+    if (xr::frameQueueTrial() != xr::FrameQueueTrial::Off)
+        xr::system().wristState().atlasProbe.slotWaitNs += std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - slotWaitStart).count();
+#endif
     noteFrameWait(FrameWait::Slot, slotWaitStart);
 #if defined(WOWEE_VR) && defined(_WIN32)
     vrTrace.begin(currentFrame, std::chrono::duration<double, std::milli>(
@@ -3148,7 +3154,31 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
     const std::vector<uint64_t> waitValues(waitSemaphores.size(), 0);
     VkTimelineSemaphoreSubmitInfo timelineSubmit{};
 
-    if (frameTimeline_ != VK_NULL_HANDLE) {
+    VkResult priorResult = VK_SUCCESS;
+#ifdef WOWEE_VR
+    // I keeps both slots and the normal CPU recording overlap. The slot
+    // advances only on successful submission. At startup and after a sync
+    // reset all slots are already satisfied. Never wait on the current
+    // slot here: its fence was reset on acquisition.
+    if (xr::frameQueueTrial() == xr::FrameQueueTrial::Single &&
+        (xr::system().fakeHeadset() || xr::system().sessionRunning())) {
+        static_assert(MAX_FRAMES_IN_FLIGHT > 1);
+        const auto& prior = frames[(currentFrame + MAX_FRAMES_IN_FLIGHT - 1) % MAX_FRAMES_IN_FLIGHT];
+        const auto start = std::chrono::steady_clock::now();
+        priorResult = waitForFrameCompletion(device, frameTimeline_, prior);
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - start).count();
+        auto& probe = xr::system().wristState().atlasProbe;
+        probe.priorWaitNs += ns;
+        ++probe.priorWaitCount;
+#ifdef _WIN32
+        if (xr::trace.id) xr::trace.priorWaitMs = ns / 1e6;
+#endif
+    }
+#endif
+    // A failed wait must not reserve a timeline value. Use the failed-submit
+    // recovery below to retire the acquired image and reset synchronization.
+    if (priorResult == VK_SUCCESS && frameTimeline_ != VK_NULL_HANDLE) {
         signalSemaphores.push_back(frameTimeline_);
         signalValues.push_back(++frameTimelineValue_);
         timelineSubmit.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
@@ -3164,9 +3194,8 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
 #if defined(WOWEE_VR) && defined(_WIN32)
     if (xr::trace.id) xr::trace.submit = xr::traceNowMs();
 #endif
-    VkResult submitResult = vkQueueSubmit(graphicsQueue, 1, &submitInfo,
-                                          frameTimeline_ != VK_NULL_HANDLE ? VK_NULL_HANDLE
-                                                                           : frame.inFlightFence);
+    const VkResult submitResult = priorResult != VK_SUCCESS ? priorResult :
+        vkQueueSubmit(graphicsQueue, 1, &submitInfo, frameTimeline_ ? VK_NULL_HANDLE : frame.inFlightFence);
 #if defined(WOWEE_VR) && defined(_WIN32)
     if (xr::trace.id) xr::trace.submitted = xr::traceNowMs();
 #endif
@@ -3177,8 +3206,9 @@ void VkContext::endFrame(VkCommandBuffer cmd, uint32_t imageIndex) {
         frame.timelineValue = signalValues.back();
     }
     if (submitResult != VK_SUCCESS) {
-        LOG_ERROR("endFrame[", endFrameCounter, "] vkQueueSubmit FAILED: ", static_cast<int>(submitResult));
-        noteDeviceLost("endFrame vkQueueSubmit", submitResult);
+        const char* operation = priorResult == VK_SUCCESS ? "vkQueueSubmit" : "VR queue I prior wait";
+        LOG_ERROR("endFrame[", endFrameCounter, "] ", operation, " FAILED: ", static_cast<int>(submitResult));
+        noteDeviceLost(operation, submitResult);
         // And no present. renderSem is signalled by the submission that just
         // failed, so presenting on it queues a wait that nothing will ever
         // satisfy - the same trap the timeline value above is withheld to
